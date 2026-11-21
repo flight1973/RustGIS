@@ -70,6 +70,10 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
     let mut refused = REFUSED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     pending.remove(&id);
     refused.remove(&id);
+    // Written, refused or failing here, it is no longer a retry that failed.
+    if done != Ok(Updated::Busy) {
+        FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+    }
     match done {
         // Left to save: tried again once the other copy lets go of the lock.
         Ok(Updated::Busy) => {
@@ -138,8 +142,25 @@ fn newer_notice_once_in(path: &Path, key: &str) -> Option<String> {
 /// Writes again what [`write`] left to save. `wait` bounds how long it waits for another copy
 /// to let go of the lock: zero on the UI thread (it never waits there), a second or two at exit.
 /// Returns what each write tried came to (to report), and whether any is still left.
-pub fn retry_pending(wait: std::time::Duration) -> (Vec<Result<Option<PathBuf>, String>>, bool) {
-    retry_pending_in(None, wait)
+pub fn retry_pending(wait: std::time::Duration) -> (Vec<Result<Option<PathBuf>, String>>, Option<Left>) {
+    let (said, left) = retry_pending_in(None, wait);
+    (said, left.then(left_why))
+}
+
+/// Why values are still left to save after [`retry_pending`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Left {
+    /// Another copy of RustGIS kept its preferences busy (for one of them at least).
+    Busy,
+    /// Writing them failed.
+    Failed,
+}
+
+/// Why what is left to save is left: busy unless every value left failed its last retry.
+fn left_why() -> Left {
+    let pending = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let failed = FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !pending.is_empty() && pending.keys().all(|id| failed.contains(id)) { Left::Failed } else { Left::Busy }
 }
 
 /// [`retry_pending`], of the file at `only` alone when given (a test folder in tests).
@@ -297,20 +318,25 @@ fn lock(path: &Path) -> Result<Locked, String> {
     let dir = path.parent().ok_or("the settings folder isn't available")?;
     // Never through a link (the open itself refuses one on Unix), only a regular file, its
     // owner's alone.
-    let file = std::fs::create_dir_all(dir)
-        .and_then(|_| rustgis_data::io::open_lock_file(&lock_path, true, 0o600))
-        .map_err(|error| format!("could not save preferences: couldn't open {}: {error}", lock_path.display()))?;
+    // Saved without the lock where it can't be had (some network folders, a lock file that isn't
+    // a regular file of this user's or can't be opened), as before the lock: logged once a
+    // session, as every save would log it again.
+    let unlockable = |why: String| {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!("preferences saved without a lock: {why}");
+        }
+        Ok(Locked::Unlockable)
+    };
+    std::fs::create_dir_all(dir).map_err(|error| format!("could not save preferences: couldn't create {}: {error}", dir.display()))?;
+    let file = match rustgis_data::io::open_lock_file(&lock_path, true, 0o600) {
+        Ok(file) => file,
+        Err(error) => return unlockable(format!("couldn't open {}: {error}", lock_path.display())),
+    };
     match file.try_lock() {
         Ok(()) => Ok(Locked::Held(Lock(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(Locked::Busy),
-        Err(std::fs::TryLockError::Error(error)) => {
-            // Said once a session: every save would say it again.
-            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::warn!("preferences saved without a lock: couldn't lock {}: {error}", lock_path.display());
-            }
-            Ok(Locked::Unlockable)
-        }
+        Err(std::fs::TryLockError::Error(error)) => unlockable(format!("couldn't lock {}: {error}", lock_path.display())),
     }
 }
 
@@ -743,6 +769,47 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A value whose retry failed, then written directly, is no longer counted as failed: failing
+    /// again later is said again. A lock file that can't be opened (a folder in its place) doesn't
+    /// stop saving: written without the lock, as where locking isn't possible (#1962).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_direct_write_clears_a_failed_retry_and_an_unopenable_lock_still_saves() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-failed-then-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        std::fs::write(&path, "{}").unwrap();
+        let fail_once = |path: &Path| {
+            let held = lock(path).unwrap();
+            assert_eq!(write_in(path, "theme", "dark").unwrap(), Updated::Busy);
+            drop(held);
+            let kept = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            std::fs::create_dir(path).unwrap();
+            let (said, left) = retry_pending_in(Some(path), std::time::Duration::ZERO);
+            std::fs::remove_dir(path).unwrap();
+            std::fs::write(path, kept).unwrap();
+            (said, left)
+        };
+        let (said, left) = fail_once(&path);
+        assert!(said.iter().any(Result::is_err) && left, "{said:?}");
+        assert_eq!(write_in(&path, "theme", "light").unwrap(), Updated::Saved(None));
+        assert!(!FAILED.lock().unwrap().contains(&(path.clone(), "theme".to_string())));
+        let (said, _) = fail_once(&path);
+        assert!(said.iter().any(Result::is_err), "said again after a direct write: {said:?}");
+        forget_values(&path);
+
+        // The lock file's place taken by a folder: the save goes on without the lock.
+        let lock_path = path.with_extension("json.lock");
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path).unwrap();
+        assert_eq!(write_in(&path, "theme", "blue").unwrap(), Updated::Saved(None));
+        assert_eq!(read_at(&path).unwrap().get("theme").and_then(Value::as_str), Some("blue"));
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Drops what this test folder left in the session-wide sets.
     fn forget_values(path: &Path) {
         PENDING.lock().unwrap().retain(|(p, _), _| p != path);
@@ -803,13 +870,14 @@ mod tests {
         // A value given back as none leaves the preference as it was.
         assert_eq!(update_file(&path, "k", |_| None).unwrap(), Updated::Unchanged);
         assert_eq!(read_at(&path).unwrap().get("k").and_then(Value::as_str), Some("v"));
-        // A link in the lock's place is refused, never followed.
+        // A link in the lock's place is never followed: the preferences are saved without the lock,
+        // as where locking isn't possible.
         #[cfg(unix)]
         {
             let lock_path = path.with_extension("json.lock");
             std::fs::remove_file(&lock_path).unwrap();
             std::os::unix::fs::symlink(dir.join("elsewhere"), &lock_path).unwrap();
-            assert!(lock(&path).is_err());
+            assert!(matches!(lock(&path), Ok(Locked::Unlockable)));
             assert!(!dir.join("elsewhere").exists());
         }
         std::fs::remove_dir_all(dir).unwrap();
