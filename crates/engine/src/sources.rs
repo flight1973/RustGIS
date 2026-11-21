@@ -348,7 +348,12 @@ impl Sources {
             let Ok(incoming) = stored.list_mut(list).map(std::mem::take) else { continue };
             let Ok(now) = self.list_mut(list) else { continue };
             for source in incoming {
-                if now.iter().any(|n| same(n, &source)) {
+                if let Some(mine) = now.iter().find(|n| same(n, &source)) {
+                    // This session's own details win; kept details from a newer RustGIS were about
+                    // the stored ones, so they go when this session's differ (as keep and note do).
+                    if mine.extra != source.extra {
+                        stored.kept.extra.remove(&key_of(list, &source));
+                    }
                     continue;
                 }
                 if now.len() < cap {
@@ -1925,6 +1930,27 @@ MIIE
         assert_eq!(rows, 1, "{:?}", s.kept.rows);
         assert_eq!(s.kept.over, 2, "/{MAX_KEPT}.csv and /z.csv");
         assert_eq!(s.to_json().matches("/z.csv").count(), 1);
+    }
+
+    /// Reading what is stored over a session that already lists a source with other details: the
+    /// details a newer RustGIS kept beside the stored ones go, as they were about those (no WMS
+    /// layers on a WMTS source); with the same details they stay (#1962).
+    #[test]
+    fn a_merge_drops_kept_details_of_a_source_listed_with_other_details() {
+        let stored = json!({"favourites": [{"kind": "service", "name": "S", "address": "https://h/wms", "extra": {"type": "wms", "layers": ["a", "b"]}}]})
+            .to_string();
+        let source =
+            |kind: &str| Source { kind: "service".into(), name: "S".into(), address: "https://h/wms".into(), extra: json!({"type": kind}) };
+        let mut s = Sources::default();
+        s.keep("favourites", source("wmts")).unwrap();
+        s.merge(Sources::from_json(&stored));
+        let written: Value = serde_json::from_str(&s.to_json()).unwrap();
+        assert_eq!(written["favourites"][0]["extra"], json!({"type": "wmts"}), "{written}");
+        let mut s = Sources::default();
+        s.keep("favourites", source("wms")).unwrap();
+        s.merge(Sources::from_json(&stored));
+        let written: Value = serde_json::from_str(&s.to_json()).unwrap();
+        assert_eq!(written["favourites"][0]["extra"], json!({"type": "wms", "layers": ["a", "b"]}), "{written}");
     }
 
     /// A source this session lists keeps its login binding through a save that lays its changes
