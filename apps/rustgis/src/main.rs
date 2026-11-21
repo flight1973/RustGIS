@@ -113,10 +113,13 @@ mod prefs {
     /// Writes again the settings left to save while another copy of RustGIS saved its own,
     /// waiting up to `wait` for it (none on the UI thread); what they came to is kept as
     /// [`saved`] keeps it. Whether any is still left.
-    pub fn retry_saves(wait: std::time::Duration) -> bool {
+    pub fn retry_saves(wait: std::time::Duration) -> Option<rustgis_ui_egui::PrefsLeft> {
         let (results, left) = rustgis_engine::prefs::retry_pending(wait);
         results.into_iter().for_each(saved);
-        left
+        left.map(|why| match why {
+            rustgis_engine::prefs::Left::Busy => rustgis_ui_egui::PrefsLeft::Busy,
+            rustgis_engine::prefs::Left::Failed => rustgis_ui_egui::PrefsLeft::Failed,
+        })
     }
 
     /// The problems since the last call, oldest first.
@@ -129,11 +132,6 @@ mod prefs {
     pub fn repaint_if_pending(ctx: &egui::Context) {
         if !notices().is_empty() {
             ctx.request_repaint();
-        }
-        // A setting left to save while another copy saves its own is tried again on a frame a
-        // quarter second on, which an idle window wouldn't otherwise draw.
-        if rustgis_engine::prefs::has_pending() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 

@@ -198,7 +198,8 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
         (crate::PrefUpdate::Saved, Some((sources, text))) => {
             state.retry.done();
             (state.busy_since, state.refusal_said, state.last_written, state.refused_at) = (None, false, Some(text), None);
-            state.said.retain(|(kind, _)| *kind != "busy");
+            // Saved: a later busy spell or refusal is said again.
+            state.said.retain(|(kind, _)| *kind != "busy" && *kind != "newer-format");
             app.session.sources = sources;
             app.ui.sources_saved = app.session.sources.generation;
             say_unread(app);
@@ -247,12 +248,17 @@ pub fn save_prefs_at_exit(app: &mut RustGisApp, wait: std::time::Duration) {
     let deadline = web_time::Instant::now() + wait;
     save_sources_at_exit(app, deadline);
     if let Some(retry) = &app.services.retry_prefs
-        && retry(deadline.saturating_duration_since(web_time::Instant::now()))
+        && let Some(left) = retry(deadline.saturating_duration_since(web_time::Instant::now()))
     {
-        log::warn!("some settings changed in this session weren't saved: another copy of RustGIS kept its preferences busy");
-        app.session.warn(crate::tl!(
-            "Some settings changed in this session weren't saved as RustGIS closed: another copy of RustGIS kept its preferences busy."
-        ));
+        let (why, said) = match left {
+            crate::PrefsLeft::Busy => {
+                ("another copy of RustGIS kept its preferences busy", crate::tl!("another copy of RustGIS kept its preferences busy"))
+            }
+            crate::PrefsLeft::Failed => ("they couldn't be written", crate::tl!("they couldn't be written")),
+        };
+        log::warn!("some settings changed in this session weren't saved: {why}");
+        app.session
+            .warn(crate::i18n::fmt("Some settings changed in this session weren't saved as RustGIS closed: {why}.", &[("why", said)]));
     }
 }
 
@@ -276,6 +282,10 @@ fn save_sources_at_exit(app: &mut RustGisApp, deadline: web_time::Instant) {
                     "a newer RustGIS saved them in a form this version can't read",
                     crate::tl!("a newer RustGIS saved them in a form this version can't read"),
                 ),
+                // Never written over what is stored while it can't be read.
+                Some(crate::PrefUpdate::Unchanged) => {
+                    ("the stored sources couldn't be read", crate::tl!("the stored sources couldn't be read"))
+                }
                 _ => ("they couldn't be written", crate::tl!("they couldn't be written")),
             };
             log::warn!("the data sources changed in this session weren't saved: {why}");
@@ -299,27 +309,24 @@ pub fn retry_in(app: &RustGisApp) -> Option<std::time::Duration> {
     app.ui.sources.retry.wait(web_time::Instant::now())
 }
 
-/// How often frames look for other settings left to save while none is known to be.
-const PREFS_IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// Saves again the app's other preferences left to save while another copy saved its own
-/// (`Services::retry_prefs`), when due: with nothing left, looked for once a second, not every
-/// frame; with something left, tried after a quarter second, doubling up to five seconds, so a
-/// long-held lock doesn't cost every frame either. How soon it is tried again, if anything is
-/// left (none: no frame is asked for).
+/// (`Services::retry_prefs`): with nothing left, looked for each frame (which reads no file and
+/// takes no lock), so one a save this frame left is tried at once; with something left, tried
+/// after a quarter second, doubling up to five seconds, so a long-held lock or a failing write
+/// doesn't cost every frame, nor wake an idle window more often. How soon it is tried again, if
+/// anything is left (none: no frame is asked for).
 pub fn retry_prefs(app: &mut RustGisApp) -> Option<std::time::Duration> {
     let retry = app.services.retry_prefs.as_ref()?;
     let now = web_time::Instant::now();
     let state = &mut app.ui.sources.prefs_retry;
     if !state.due(now) {
-        return (state.failures > 0).then(|| state.wait(now)).flatten();
+        return state.wait(now);
     }
-    if retry(std::time::Duration::ZERO) {
+    if retry(std::time::Duration::ZERO).is_some() {
         state.failed(now, std::time::Duration::from_millis(250), std::time::Duration::from_secs(5));
         state.wait(now)
     } else {
         state.done();
-        state.after(now, PREFS_IDLE_CHECK);
         None
     }
 }

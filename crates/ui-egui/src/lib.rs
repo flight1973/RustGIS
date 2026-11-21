@@ -380,6 +380,15 @@ pub fn parse_extent(text: &str) -> Option<[f64; 4]> {
     Some([e.min_x, e.min_y, e.max_x, e.max_y])
 }
 
+/// Why settings are still left to save after [`Services::retry_prefs`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrefsLeft {
+    /// Another copy of the app kept its preferences busy.
+    Busy,
+    /// Writing them failed (the hook said why).
+    Failed,
+}
+
 /// What a [`Services::update_pref`] came to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PrefUpdate {
@@ -429,7 +438,7 @@ pub struct Services {
     /// preferences (the desktop's), waiting up to the given time for it (none during the run,
     /// a little as the app closes); whether any is still left. `None` where nothing is ever
     /// left (the browser).
-    pub retry_prefs: Option<Box<dyn Fn(std::time::Duration) -> bool>>,
+    pub retry_prefs: Option<Box<dyn Fn(std::time::Duration) -> Option<PrefsLeft>>>,
     /// The system's secret store (see `docs/architecture.md` › Secrets): the desktop's keychain.
     /// `None` in the browser and on the command line, where secrets last for the session only.
     pub secrets: Option<std::sync::Arc<dyn rustgis_engine::data::secrets::SecretStore>>,

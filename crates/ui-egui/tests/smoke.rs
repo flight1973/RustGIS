@@ -1692,6 +1692,42 @@ fn data_sources_left_to_save_are_saved_at_exit() {
     assert!(!stored_favorites(&store).contains(&"/late.csv".to_string()));
 }
 
+/// A refusal said, then a save that happens, then a refusal again: said again. At exit, data
+/// sources that weren't saved because the stored ones can't be read say so, and settings left
+/// because writing them failed say that, not that another copy was busy.
+#[test]
+fn refusals_after_a_save_and_why_at_exit_are_said() {
+    use rustgis_ui_egui::PrefUpdate;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), json!({"favourites": []}).to_string())])));
+    let outcomes = PrefOutcomes::default();
+    let mut app = window_over(&store, &outcomes);
+    let refusals =
+        |app: &RustGisApp| app.session.notices_since(0).iter().filter(|n| n.text.contains("a newer RustGIS saved them in a form")).count();
+    outcomes.lock().unwrap().push_back(PrefUpdate::Refused);
+    app.run("sources.favourite", json!({"kind": "file", "address": "/one.csv"})).unwrap();
+    assert_eq!(refusals(&app), 1);
+    app.run("sources.favourite", json!({"kind": "file", "address": "/two.csv"})).unwrap();
+    assert!(stored_favorites(&store).contains(&"/two.csv".to_string()));
+    outcomes.lock().unwrap().push_back(PrefUpdate::Refused);
+    app.run("sources.favourite", json!({"kind": "file", "address": "/three.csv"})).unwrap();
+    assert_eq!(refusals(&app), 2, "said again after a save");
+
+    let bad = "[\"not\", \"an object\"]".to_string();
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), bad)])));
+    let mut app = window_over(&store, &PrefOutcomes::default());
+    app.services.retry_prefs = Some(Box::new(|_| Some(rustgis_ui_egui::PrefsLeft::Failed)));
+    app.run("sources.favourite", json!({"kind": "file", "address": "/x.csv"})).unwrap();
+    app.save_prefs_at_exit(std::time::Duration::from_millis(100));
+    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("weren't saved as RustGIS closed: the stored sources couldn't be read")), "{said:?}");
+    assert!(
+        said.iter().any(|t| t.contains("Some settings changed in this session weren't saved as RustGIS closed: they couldn't be written")),
+        "{said:?}"
+    );
+}
+
 /// The data sources and the other settings share one deadline at exit: however long the data
 /// sources wait for another copy, the other settings get only what is left of it, and what
 /// isn't saved of either is said.
@@ -1707,7 +1743,7 @@ fn settings_left_to_save_share_one_deadline_at_exit() {
     let log = given.clone();
     app.services.retry_prefs = Some(Box::new(move |wait| {
         log.lock().unwrap().push(wait);
-        true
+        Some(rustgis_ui_egui::PrefsLeft::Busy)
     }));
     outcomes.lock().unwrap().extend(std::iter::repeat_n(PrefUpdate::Busy, 1000));
     app.run("sources.favourite", json!({"kind": "file", "address": "/x.csv"})).unwrap();
