@@ -117,11 +117,6 @@ pub fn pending(key: &str) -> Option<String> {
     pending_in(&dir.join(FILE), key)
 }
 
-/// Whether any value is left to save ([`write`] found another copy saving).
-pub fn has_pending() -> bool {
-    !PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
-}
-
 fn pending_in(path: &Path, key: &str) -> Option<String> {
     let id = (path.to_path_buf(), key.to_string());
     let pending = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
