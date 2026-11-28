@@ -2838,6 +2838,51 @@ fn refusals_after_a_save_and_why_at_exit_are_said() {
     );
 }
 
+/// A setting left to save by a save during `ui` (a pane's toggle, while another copy saves) is
+/// tried again in that frame's `ui`, not only at the next frame's `logic`, which an idle window
+/// might never draw; then not again until its backoff has passed.
+#[test]
+fn a_setting_left_to_save_during_ui_is_retried_after_it() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let store: PrefStore = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let mut app = window_over(&store, &PrefOutcomes::default());
+    let pending = Arc::new(AtomicBool::new(false));
+    let tried = Arc::new(AtomicUsize::new(0));
+    let (left, count) = (pending.clone(), tried.clone());
+    app.services.retry_prefs = Some(Box::new(move |_| {
+        if !left.load(Ordering::SeqCst) {
+            return None;
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(rustgis_ui_egui::PrefsLeft::Busy)
+    }));
+    let during_ui = Arc::new(AtomicBool::new(false));
+    let during = during_ui.clone();
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_max_steps(64).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            // A pane's save while the window draws, after `logic`'s look.
+            if during.load(Ordering::SeqCst) {
+                pending.store(true, Ordering::SeqCst);
+            }
+            app.ui(ui);
+        },
+        app,
+    );
+    // The first frames only install fonts.
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(tried.load(Ordering::SeqCst), 0, "nothing left: nothing tried");
+    during_ui.store(true, Ordering::SeqCst);
+    h.step();
+    assert_eq!(tried.load(Ordering::SeqCst), 1, "left during ui: tried after it");
+    h.step();
+    assert_eq!(tried.load(Ordering::SeqCst), 1, "not again before its backoff");
+}
+
 /// The data sources and the other settings share one deadline at exit: however long the data
 /// sources wait for another copy, the other settings get only what is left of it, and what
 /// isn't saved of either is said.
