@@ -35,7 +35,10 @@ mod complete;
 #[cfg(test)]
 mod legacy;
 
-pub use complete::{Call, Completion, Place, complete_at};
+pub use complete::{
+    Call, Completion, FieldValue, FieldValues, Follows, Place, VALUE_CHARS, VALUES_READ, brackets, complete_at, field_values, follows,
+    literal,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -392,10 +395,10 @@ impl Func {
             ),
             Func::Floor => ("floor", 1, 1, "floor(x)", "Rounded down", "floor(2.7)"),
             Func::Ceil => ("ceil", 1, 1, "ceil(x)", "Rounded up", "ceil(2.1)"),
-            Func::Sqrt => ("sqrt", 1, 1, "sqrt(x)", "Square root", "sqrt(16)"),
-            Func::Exp => ("exp", 1, 1, "exp(x)", "e to the power x", "exp(1)"),
-            Func::Ln => ("ln", 1, 1, "ln(x)", "Natural logarithm", "ln(10)"),
-            Func::Log10 => ("log10", 1, 1, "log10(x)", "Base-10 logarithm", "log10(1000)"),
+            Func::Sqrt => ("sqrt", 1, 1, "sqrt(x)", "Square root; null for a negative number", "sqrt(16)"),
+            Func::Exp => ("exp", 1, 1, "exp(x)", "e to the power x; null when too large to represent", "exp(1)"),
+            Func::Ln => ("ln", 1, 1, "ln(x)", "Natural logarithm; null for zero or a negative number", "ln(10)"),
+            Func::Log10 => ("log10", 1, 1, "log10(x)", "Base-10 logarithm; null for zero or a negative number", "log10(1000)"),
             Func::Pi => ("pi", 0, 0, "pi()", "π", "pi()"),
             Func::Min => {
                 ("min", 1, MAX_ARGS, "min(a, b, …)", "The smallest number; values that aren't numbers are skipped", "min(3, 1, 2)")
@@ -417,7 +420,7 @@ impl Func {
                 6,
                 6,
                 "scale_exp(x, d0, d1, r0, r1, exponent)",
-                "As scale_linear, along a curve: 0.5 grows fast then slowly, 2 slowly then fast",
+                "As scale_linear, along a curve: 0.5 grows fast then slowly, 2 slowly then fast; null with a negative exponent at the domain's start",
                 "scale_exp(50, 0, 100, 2, 12, 0.5)",
             ),
             Func::ToString => ("to_string", 1, 1, "to_string(x)", "x as text", "to_string(42)"),
@@ -649,6 +652,12 @@ struct Lexed {
 /// `@` or `$` that is the last character, ends it instead of being an error. Anything else that
 /// can't be read is an error either way.
 fn lex_spans(s: &str, tolerant: bool) -> Result<Lexed, String> {
+    lex_first(s, tolerant, usize::MAX)
+}
+
+/// As [`lex_spans`], reading no more than the first `most` tokens: what comes after them, which
+/// may not read (`'a'#`), isn't looked at.
+fn lex_first(s: &str, tolerant: bool, most: usize) -> Result<Lexed, String> {
     if s.chars().count() > MAX_LEN {
         return Err("the expression is too long".into());
     }
@@ -664,7 +673,9 @@ fn lex_spans(s: &str, tolerant: bool) -> Result<Lexed, String> {
         }
         cs.get(st..*i).map(|s| s.iter().collect()).unwrap_or_default()
     };
-    while let Some(&c) = cs.get(i) {
+    while let Some(&c) = cs.get(i)
+        && out.len() < most
+    {
         let start = i;
         let before = out.len();
         match c {
@@ -819,6 +830,13 @@ struct Probe {
     call: Option<(Option<Func>, usize, usize)>,
     /// The field a value at the end is compared with (`name = ▮`, `name IN (▮`).
     field: Option<usize>,
+    /// Whether that value is a `LIKE` / `ILIKE` pattern (`name LIKE ▮`).
+    pattern: bool,
+    /// Whether the value at the end is compared, whatever the left side is (`upper(name) = ▮`).
+    compared: bool,
+    /// Where the last compared value starts (a token), with `field` and `pattern` for it: a
+    /// bracket opened there compares the value just inside it too (`name = (▮`).
+    compared_from: Option<(usize, Option<usize>, bool)>,
 }
 
 /// How a token is written, for the symbols [`Probe`] notes.
@@ -862,10 +880,35 @@ impl Parser<'_> {
             what(&mut p);
         }
     }
-    /// Notes that a value at the end would be compared with `l`, when `l` is a field.
+    /// Notes that a value at the end would be compared with `l`, and with which field when `l` is
+    /// one.
     fn note_compared(&self, l: &Expr) {
-        if let Expr::Field(f) = l {
-            self.note(self.pos, |p| p.field = Some(*f));
+        self.note_compared_as(l, false);
+    }
+    /// As [`note_compared`](Self::note_compared), the value a `LIKE` pattern when `pattern`.
+    fn note_compared_as(&self, l: &Expr, pattern: bool) {
+        let field = if let Expr::Field(f) = l { Some(*f) } else { None };
+        self.note_compared_at(self.pos, field, pattern);
+    }
+    /// Notes that the value starting at token `i` is compared, with `field` when one.
+    fn note_compared_at(&self, i: usize, field: Option<usize>, pattern: bool) {
+        if let Some(probe) = &self.probe {
+            probe.borrow_mut().compared_from = Some((i, field, pattern));
+        }
+        self.note(i, |p| {
+            p.compared = true;
+            p.field = field;
+            p.pattern = pattern;
+        });
+    }
+    /// Notes, for a bracket at token `open` where a compared value starts, that the value just
+    /// inside it is compared as well (`name = (▮`, `pop > ((▮`).
+    fn note_compared_within(&self, open: usize) {
+        let from = self.probe.as_ref().and_then(|p| p.borrow().compared_from);
+        if let Some((at, field, pattern)) = from
+            && at == open
+        {
+            self.note_compared_at(open + 1, field, pattern);
         }
     }
     fn probing(&self) -> bool {
@@ -971,7 +1014,7 @@ impl Parser<'_> {
         }
         let negate = self.eat_kw(Kw::Not);
         if self.eat_kw(Kw::Like) || self.eat_kw(Kw::Ilike) {
-            self.note_compared(&l);
+            self.note_compared_as(&l, true);
             let p = self.concat()?;
             return Ok(match (l, p) {
                 (Expr::Field(field), Expr::Lit(Value::Text(pattern))) => Expr::Like { field, pattern, negate },
@@ -1126,6 +1169,11 @@ impl Parser<'_> {
         let date =
             compact(b).and_then(|t| Some((self.date_field(a)?, t))).or_else(|| compact(a).and_then(|t| Some((self.date_field(b)?, t))));
         match date {
+            // Text with a time part is a date-time, whose form is another.
+            Some((f, t)) if t.contains(':') => Err(format!(
+                "'{}' holds dates: write the date-time as ISO 8601 ('2026-03-05T14:30:00+02:00', seconds to at most 6 decimals), not '{t}'",
+                f.name
+            )),
             Some((f, t)) => Err(format!("'{}' holds dates: write the date as YYYY-MM-DD ('2026-01-01'), not '{t}'", f.name)),
             None => Ok(()),
         }
@@ -1240,6 +1288,7 @@ impl Parser<'_> {
         self.note(self.pos, |p| p.operand = true);
         match self.next() {
             Some(Tok::LParen) => {
+                self.note_compared_within(self.pos.saturating_sub(1));
                 let e = self.or()?;
                 self.note(self.pos, |p| p.symbols.push(")"));
                 if self.next() != Some(Tok::RParen) {
@@ -1602,10 +1651,24 @@ pub fn matches(e: &Expr, ds: &Dataset, row: usize, env: &Env) -> bool {
 
 /// Tests a row in a chunk whose first row has `offset` preceding rows in the source.
 pub(crate) fn eval_in_chunk(e: &Expr, ds: &Dataset, row: usize, offset: usize) -> bool {
-    let env = Env::default();
-    let mut eval = Eval::new(ds, row, &env);
+    matches_at(e, ds, row, &Env::default(), offset)
+}
+
+/// [`matches`] for a row of `ds` that has `offset` rows before `ds`'s first in its layer, so
+/// `@row_number` reads its place there: a chunk of a source, or a copy of one row (#2837).
+pub fn matches_at(e: &Expr, ds: &Dataset, row: usize, env: &Env, offset: usize) -> bool {
+    let mut eval = Eval::new(ds, row, env);
     eval.row_offset = offset;
     eval.cond(e) == Some(true)
+}
+
+/// [`value_or_fault`] at `offset`, as [`matches_at`] reads a row.
+pub fn value_or_fault_at(e: &Expr, ds: &Dataset, row: usize, env: &Env, offset: usize) -> (Value, Option<Fault>) {
+    let mut eval = Eval::new(ds, row, env);
+    eval.row_offset = offset;
+    let v = eval.value(e).into_owned();
+    let fault = if v.is_null() { eval.fault.get() } else { None };
+    (v, fault)
 }
 
 /// The expression's value for one row.
@@ -1618,10 +1681,7 @@ pub fn value(e: &Expr, ds: &Dataset, row: usize, env: &Env) -> Value {
 /// or `CASE` condition only picks the branch, so it isn't the result's. Where several errors
 /// reach the result, the first one met is given.
 pub fn value_or_fault(e: &Expr, ds: &Dataset, row: usize, env: &Env) -> (Value, Option<Fault>) {
-    let eval = Eval::new(ds, row, env);
-    let v = eval.value(e).into_owned();
-    let fault = if v.is_null() { eval.fault.get() } else { None };
-    (v, fault)
+    value_or_fault_at(e, ds, row, env, 0)
 }
 
 /// Whether a value counts as true: a non-zero number, non-empty text; null is unknown.

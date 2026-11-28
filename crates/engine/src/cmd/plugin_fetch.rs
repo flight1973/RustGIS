@@ -116,19 +116,28 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
     CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "testing", debug_assertions)))]
 thread_local! {
     /// Tests: let the plugin fetch from this computer (a test server) and, when `wait` is off,
     /// fetch as the browser does (pending, then run again).
     pub(crate) static TEST: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, true)) };
 }
 
+/// Tests in other crates: lets the plugins this thread runs reach this computer (their test
+/// server), with `host.fetch` and the addresses they give commands, as the engine's own tests do.
+/// Only in a test build: the `testing` feature with debug assertions, never a release build.
+#[cfg(all(feature = "testing", debug_assertions))]
+#[doc(hidden)]
+pub fn plugins_reach_this_computer() {
+    TEST.with(|t| t.set((true, t.get().1)));
+}
+
 fn allow_local() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
     {
         TEST.with(|t| t.get().0)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, all(feature = "testing", debug_assertions))))]
     {
         false
     }
@@ -163,12 +172,87 @@ pub fn checked(url: &str) -> Result<String, String> {
     let url = url.split('#').next().unwrap_or(url);
     address::check(url, None)?;
     if address::reach(url) != address::Reach::Public && !allow_local() {
-        return Err(crate::sources::message_with_address(
-            url,
-            "plugins fetch only from the internet, not this computer or the local network",
-        ));
+        return Err(crate::sources::message_with_address(url, INTERNET_ONLY));
     }
     Ok(url.to_string())
+}
+
+/// Why a plugin can't reach an address: plugins reach only the internet.
+const INTERNET_ONLY: &str = "plugins fetch only from the internet, not this computer or the local network";
+
+impl Session {
+    /// The widest reach a service or catalogue the caller names (`url`, the address discovery
+    /// starts from) is read within. A plugin reaches only the internet, as its own `host.fetch`
+    /// does: under its authority an address on this computer or the local network is refused,
+    /// and one on the internet starts discovery within the internet, so the documents read from
+    /// it, the text the plugin supplies for it and everything they name are held there too. Any
+    /// other caller's address is its own choice, held only by what the app recorded of it.
+    pub(crate) fn named_reach(&self, url: &str) -> Result<address::Reach, String> {
+        if !self.policy_plugin() {
+            return Ok(crate::render::rustgis_tiles::cache::ceiling_for(url));
+        }
+        match address::check_reach(url, address::Reach::Public) {
+            Ok(()) => Ok(address::Reach::Public),
+            Err(e) if address::is_refusal(&e) => Err(crate::sources::message_with_address(url, INTERNET_ONLY)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether what runs now is held to the internet: a plugin's authority is in the scope (as
+    /// for [`Self::named_reach`]), unless a test lets it reach its server on this computer.
+    pub(crate) fn plugin_held(&self) -> bool {
+        self.policy_plugin() && !allow_local()
+    }
+
+    /// Holds the web addresses a plugin gives a command that connects as [`Self::named_reach`]
+    /// holds the service it names, with its wording: each one among the command's parameters
+    /// (not inside the contents of a file it gives, `data` or `text`) on this computer or the local
+    /// network is refused, naming it, before anything is read. The rest are recorded as reaching
+    /// only the internet ([`cache::restrict_to_public`]), wherever their names resolve, so the
+    /// reads made of them later or elsewhere (a download left to the app, a tile layer drawn)
+    /// are held there too; while the command runs, all its requests are
+    /// ([`cache::held_to_public`]). Any other caller's addresses are its own choice, as before.
+    ///
+    /// [`cache::restrict_to_public`]: crate::render::rustgis_tiles::cache::restrict_to_public
+    /// [`cache::held_to_public`]: crate::render::rustgis_tiles::cache::held_to_public
+    pub(crate) fn hold_plugin_addresses(&self, params: &Value) -> Result<(), String> {
+        if !self.plugin_held() {
+            return Ok(());
+        }
+        let named = web_addresses(params);
+        for url in &named {
+            // An address wrong some other way (spaces in it) is the command's to judge; it is
+            // held to the internet below all the same.
+            if let Err(e) = address::check_reach(url, address::Reach::Public)
+                && address::is_refusal(&e)
+            {
+                return Err(crate::sources::message_with_address(url, INTERNET_ONLY));
+            }
+        }
+        for url in named {
+            crate::render::rustgis_tiles::cache::restrict_to_public(url);
+        }
+        Ok(())
+    }
+}
+
+/// The web addresses among a command's own parameters, not inside the contents of a file it
+/// gives (`data`, `text`).
+fn web_addresses(params: &Value) -> Vec<&str> {
+    let Some(o) = params.as_object() else { return Vec::new() };
+    o.iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "data" | "text"))
+        .filter_map(|(_, v)| v.as_str().map(str::trim))
+        .filter(|v| is_web_address(v))
+        .collect()
+}
+
+/// Whether `v` is a web address the app fetches (`http://`, `https://` or `s3://`), as given or
+/// marked with a saved login, an S3 connection or an anonymous read.
+fn is_web_address(v: &str) -> bool {
+    let plain = crate::render::rustgis_tiles::s3::split_anonymous(v).0;
+    let plain = rustgis_data::login_address::inner(rustgis_data::s3_address::inner(plain)).to_ascii_lowercase();
+    ["http://", "https://", "s3://"].iter().any(|scheme| plain.starts_with(scheme))
 }
 
 /// The answer for a fetched document: `{url, text}`, and `json` when the text is a JSON object
@@ -463,9 +547,15 @@ const MAX_EXPIRED: usize = 1024;
 /// asked for: the same address (spaces around it set aside), and every other key it gave that
 /// the front end passes on, with the same value. What the front end leaves out or sets itself,
 /// and what the app adds of its own (`id`), don't count. Another import of the same address
-/// (other columns, another name) isn't it.
+/// (other columns, another name) isn't it. A byte range of a GRIB file (`"bytes"`) comes back as
+/// the address the front end downloads, with the range marked in it
+/// ([`crate::cmd::layer::ranged_address`]), and its rows of a box (`"bbox"`) with the box too.
 fn asked_by(asked: &Value, params: &Value) -> bool {
     let Some(o) = asked.as_object() else { return false };
+    let range = match asked.get("bytes").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([a, b]) => a.as_u64().zip(b.as_u64()),
+        _ => None,
+    };
     // What the front end passes on to a download's own `layer.addUrl` (the desktop app's
     // `ui.addUrl`): only these come back, and must come back the same. Any other key (`whole`,
     // `cog`, `dates`, a `name` that isn't text…) it leaves out. `zoom` it passes on, but may change
@@ -478,12 +568,30 @@ fn asked_by(asked: &Value, params: &Value) -> bool {
         _ => false,
     };
     let given = o.iter().all(|(k, v)| match k.as_str() {
-        "url" => v.as_str().map(str::trim) == params["url"].as_str().map(str::trim),
+        "url" => {
+            let (u, given) = (v.as_str(), params["url"].as_str().map(str::trim));
+            // The desktop app marks a range on the address as asked, spaces and all; it may come
+            // marked on it trimmed too.
+            u.map(str::trim) == given
+                || u.zip(range)
+                    .is_some_and(|(u, r)| [u, u.trim()].iter().any(|u| given == Some(crate::cmd::layer::ranged_address(u, r).trim())))
+        }
         _ if passed_on(k, v) => params.get(k) == Some(v),
         _ => true,
     });
+    // The rows of a box of a range (`"bbox"` with `"bytes"`, #3055) come back with their box marked
+    // (`"window"`, as the app reads them off the frame), or as asked: the range with another box,
+    // or with none (the whole record), isn't it, nor is a box for a range asked without one.
+    let boxed = |q: &Value| {
+        q.get("window")
+            .and_then(|w| w.get("bbox"))
+            .or_else(|| q.get("bbox"))
+            .filter(|b| !b.is_null() && b.as_bool() != Some(false))
+            .cloned()
+    };
+    let boxes = range.is_none() || boxed(asked) == boxed(params);
     // ... and nothing it passes on that wasn't asked for (another import of the address).
-    given && params.as_object().is_none_or(|p| p.iter().all(|(k, v)| k == "url" || !passed_on(k, v) || o.get(k) == Some(v)))
+    given && boxes && params.as_object().is_none_or(|p| p.iter().all(|(k, v)| k == "url" || !passed_on(k, v) || o.get(k) == Some(v)))
 }
 
 impl UrlWaits {
@@ -595,11 +703,12 @@ impl UrlWaits {
         let slot: Arc<Mutex<Option<Result<Vec<u8>, String>>>> = Arc::default();
         let land = slot.clone();
         let url = asked["url"].as_str().unwrap_or("").to_string();
-        crate::render::rustgis_tiles::cache::download_within(
+        let read = url.clone();
+        crate::render::rustgis_tiles::cache::download_within_with_origin(
             &url,
             MAX_DOCUMENT,
             DOCUMENT_TIMEOUT,
-            Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r)),
+            Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(document_read(&read, r))),
         );
         self.reading.push((n, url, slot));
     }
@@ -660,6 +769,21 @@ impl UrlWaits {
             .collect();
         self.owners.retain(|n, _| retained.contains(n));
     }
+}
+
+/// The bytes of a service's document read off the frame from `url`. One that came from the
+/// internet, wherever its name pointed, is recorded so ([`cache::restrict_to_public`]): the
+/// command, run again, reads the documents it links to and adds the layers it lists only from
+/// there, as it does for a document it fetches itself.
+///
+/// [`cache::restrict_to_public`]: crate::render::rustgis_tiles::cache::restrict_to_public
+pub(crate) fn document_read(url: &str, read: Result<crate::render::rustgis_tiles::cache::Fetched, String>) -> Result<Vec<u8>, String> {
+    read.map(|fetched| {
+        if fetched.origin.reach() == address::Reach::Public {
+            crate::render::rustgis_tiles::cache::restrict_to_public(url);
+        }
+        fetched.bytes
+    })
 }
 
 /// A download request without its number: what a command asked for.
@@ -1229,6 +1353,53 @@ mod tests {
         assert!(asked_by(&json!({"url": u, "connection": "c1"}), &json!({"url": u, "connection": "c1"})));
         assert!(!asked_by(&json!({"url": u, "connection": "c1"}), &json!({"url": u, "connection": "c2"})));
         assert!(!asked_by(&json!({"url": u}), &json!({"url": u, "connection": "c1"})));
+    }
+
+    /// A byte range of a GRIB file lands under the address the front end downloads, the range
+    /// marked in it: that is what was asked, and another range of the same file isn't (#2428).
+    #[test]
+    fn a_byte_range_lands_under_its_marked_address() {
+        let u = "https://x.org/model.grb";
+        let asked = json!({"url": u, "bytes": [100, 199], "format": "grib", "name": "rain", "anonymous": true});
+        let ranged = crate::cmd::layer::ranged_address(u, (100, 199));
+        assert!(asked_by(&asked, &json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3})));
+        let other = crate::cmd::layer::ranged_address(u, (200, 299));
+        assert!(!asked_by(&asked, &json!({"url": other, "name": "rain", "anonymous": true, "id": 3})));
+        // An address asked with spaces around it: the app marks the range on it as given.
+        let spaced = json!({"url": format!("{u} "), "bytes": [100, 199], "name": "rain", "anonymous": true});
+        let marked = crate::cmd::layer::ranged_address(&format!("{u} "), (100, 199));
+        assert!(asked_by(&spaced, &json!({"url": marked, "name": "rain", "anonymous": true, "id": 3})));
+        assert!(asked_by(&spaced, &json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3})));
+        // Without a range asked, the marked address is another download.
+        assert!(!asked_by(
+            &json!({"url": u, "name": "rain", "anonymous": true}),
+            &json!({"url": ranged, "name": "rain", "anonymous": true})
+        ));
+    }
+
+    /// The rows of a box of a range (#3055) land with their box marked (`"window"`, as the app
+    /// reads them off the frame), or as asked: the range with another box, or with none, isn't
+    /// what was asked, nor are the rows of a box what a range asked without one is.
+    #[test]
+    fn the_rows_of_a_box_land_only_with_their_box() {
+        let u = "https://x.org/model.grb";
+        let bbox = json!([-51.45, -23.32, -39.46, -13.83]);
+        let asked = json!({"url": u, "bytes": [100, 199], "bbox": bbox, "name": "rain", "anonymous": true});
+        let ranged = crate::cmd::layer::ranged_address(u, (100, 199));
+        let landed = |window: Value| json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3, "window": window});
+        assert!(asked_by(&asked, &landed(json!({"bbox": bbox}))));
+        assert!(!asked_by(&asked, &landed(json!({"bbox": [-50, -23, -40, -14]}))));
+        assert!(!asked_by(&asked, &json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3})), "the whole record");
+        // A failure the app says with the parameters asked.
+        assert!(asked_by(&asked, &asked));
+        // "view" stays "view": the box it was is the request's own.
+        let view = json!({"url": u, "bytes": [100, 199], "bbox": "view", "anonymous": true});
+        assert!(asked_by(&view, &json!({"url": ranged, "anonymous": true, "window": {"bbox": "view"}})));
+        // A range asked without a box: its whole record lands it, the rows of a box don't.
+        let whole = json!({"url": u, "bytes": [100, 199], "name": "rain", "anonymous": true});
+        assert!(asked_by(&whole, &json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3})));
+        assert!(!asked_by(&whole, &landed(json!({"bbox": bbox}))));
+        assert!(asked_by(&json!({"url": u, "bytes": [100, 199], "bbox": false}), &json!({"url": ranged})), "a false box is none");
     }
 
     fn load_test_plugin(id: &str) -> String {

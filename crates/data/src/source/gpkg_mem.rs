@@ -3,7 +3,7 @@
 //! SQLite (`gpkg`), which uses the R-tree index; here a read scans the table, testing the envelope
 //! in each geometry's header before decoding it.
 
-use super::{Batch, FeatureSource, Reproject, Request, Sampler, Shared, SourceInfo, clamp_limit, in_request};
+use super::{Batch, FeatureSource, Reproject, Request, Sampler, Shared, SourceInfo, clamp_limit};
 use crate::sqlite::{Db, Table, Val};
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use rustgis_geom::Extent;
@@ -158,7 +158,7 @@ impl GpkgMemSource {
                 .ok_or_else(|| DataError::Format(format!("no feature table '{l}' (tables: {})", tables.join(", "))))?,
             None => tables.first().cloned().ok_or_else(|| DataError::Format("the GeoPackage has no feature tables".into()))?,
         };
-        let mut notes = Vec::new();
+        let mut notes = crate::loss::Notes::new();
         if layer.is_none() && tables.len() > 1 {
             notes.push(format!("the first of {} feature tables ({})", tables.len(), tables.join(", ")));
         }
@@ -191,13 +191,18 @@ impl GpkgMemSource {
             .ok_or_else(|| DataError::Format(format!("GeoPackage: no column '{geom}' in {table_name}")))?;
         let mut fields = Vec::new();
         let mut field_cols = Vec::new();
+        // The columns with no field type (BLOB), which reading leaves out.
+        let mut left_out = Vec::new();
         for (i, c) in table.columns.iter().enumerate() {
             if i == geom_col || Some(i) == table.rowid_column {
                 continue;
             }
-            if let Some(ty) = super::gpkg_blob::field_type(&c.decl) {
-                fields.push(Field::new(c.name.clone(), ty));
-                field_cols.push(i);
+            match super::gpkg_blob::field_type(&c.decl) {
+                Some(ty) => {
+                    fields.push(Field::new(c.name.clone(), ty));
+                    field_cols.push(i);
+                }
+                None => left_out.push((c.name.clone(), "binary".to_string())),
             }
         }
         let contents = meta_rows(&db, &schema, "gpkg_contents").unwrap_or_default();
@@ -211,7 +216,7 @@ impl GpkgMemSource {
             "POLYGON" | "MULTIPOLYGON" | "SURFACE" | "MULTISURFACE" => GeometryType::Polygon,
             _ => GeometryType::None,
         };
-        let info = SourceInfo {
+        let mut info = SourceInfo {
             name: table_name,
             format: "GeoPackage",
             geometry_type,
@@ -225,6 +230,10 @@ impl GpkgMemSource {
             notes,
             zm_dropped: false,
         };
+        info.note_columns(
+            &left_out,
+            ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
+        );
         let mut src = GpkgMemSource { info, db, table, geom_col, field_cols, reproject };
         // The extent the file declares, else the envelopes in the geometry headers.
         let native = match declared.filter(|e| !e.is_empty()) {
@@ -245,7 +254,7 @@ impl GpkgMemSource {
             match src.peek_zm() {
                 Some(true) => src.info.drop_zm(None),
                 Some(false) => {}
-                None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep".into()),
+                None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep"),
             }
         }
         Ok(src)
@@ -326,6 +335,7 @@ fn value(v: &Val, ty: FieldType, unread: &mut Vec<usize>, rounded: &mut Vec<usiz
         (Val::Real(f), FieldType::Integer) if f.fract() == 0.0 && f.abs() < 9e15 => Value::Int(*f as i64),
         (Val::Real(f), _) => Value::Float(*f),
         (Val::Text(t), FieldType::Text) => Value::Text(t.clone()),
+        (Val::Text(t), FieldType::Boolean) => super::yes_no_text(t, unread, k),
         (Val::Text(t), ty) => Value::parse_source(t, ty),
     }
 }
@@ -335,11 +345,20 @@ impl FeatureSource for GpkgMemSource {
         &self.info
     }
 
+    fn reads_own_box(&self) -> bool {
+        true
+    }
+
+    /// Its own system, in which it gives its features as the file holds them.
+    fn coord_crs(&self) -> crate::raster::Crs {
+        self.reproject.crs()
+    }
+
     /// Keeps rows without geometry in whole reads; they have no location to match an extent.
     /// Counts scanned records and checks Cancel between them.
     fn read(&self, req: &Request) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
-        let native = req.extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
+        let native = self.reproject.request_box(req);
         // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
         if limit == 0 && req.extent.is_some() && native.is_none() {
             return Err(super::unbounded_count());
@@ -389,13 +408,14 @@ impl FeatureSource for GpkgMemSource {
                 if known && !sample.wants() {
                     return ControlFlow::Continue(());
                 }
-                let Some(geometry) = wkb::decode(body).and_then(|g| self.reproject.geometry(g)) else {
+                let Some(placed) = wkb::decode(body).and_then(|g| self.reproject.place(g, req)) else {
                     skipped += 1;
                     return ControlFlow::Continue(());
                 };
-                if !in_request(&geometry, req) || (!known && !sample.wants()) {
+                if !placed.inside || (!known && !sample.wants()) {
                     return ControlFlow::Continue(());
                 }
+                let geometry = placed.geometry;
                 // Integer keys, negative ones too, map to distinct ids.
                 sample.keep(Feature {
                     id: rowid as u64,
@@ -416,7 +436,8 @@ impl FeatureSource for GpkgMemSource {
             unread_dates,
             rounded_dates,
             null_text: Vec::new(),
-            notes: Vec::new(),
+            notes: Default::default(),
+            not_utf8: Vec::new(),
         })
     }
 
@@ -429,7 +450,7 @@ impl FeatureSource for GpkgMemSource {
     /// and a Cancel check between records.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
-        let req = Request { extent, limit: usize::MAX };
+        let req = Request { extent, limit: usize::MAX, own: None };
         let native = extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
         let mut out = Batch { complete: true, ..Batch::default() };
         // The visitor's error, which stops the scan.
@@ -452,14 +473,14 @@ impl FeatureSource for GpkgMemSource {
                         {
                             return ControlFlow::Continue(());
                         }
-                        let Some(geometry) = wkb::decode(body).and_then(|g| self.reproject.geometry(g)) else {
+                        let Some(placed) = wkb::decode(body).and_then(|g| self.reproject.place(g, &req)) else {
                             out.skipped += 1;
                             return ControlFlow::Continue(());
                         };
-                        if !in_request(&geometry, &req) {
+                        if !placed.inside {
                             return ControlFlow::Continue(());
                         }
-                        Some(geometry)
+                        Some(placed.geometry)
                     }
                     // Without geometry (NULL, or an empty one): kept unless an extent is asked for.
                     Some(Val::Null | Val::Blob(_)) | None if req.extent.is_none() => None,
