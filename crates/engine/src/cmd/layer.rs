@@ -370,7 +370,11 @@ pub fn commands() -> Vec<C> {
                 return Err("this works on point layers".into());
             }
             if let Some(f) = &field {
-                let fi = l.dataset.field_index(f).ok_or_else(|| format!("no field named '{f}'"))?;
+                // The field it turns by already, as stored, or one named anew (a case twin's
+                // name refused, as it would read the first twin; #1955).
+                let own = l.marker_rotation.as_ref().is_some_and(|r| r.field == *f);
+                let fi = if own { l.dataset.field_index(f) } else { super::edit::kept_field(&l.dataset, f, "marker rotation")? }
+                    .ok_or_else(|| format!("no field named '{f}'"))?;
                 if !l.dataset.fields.get(fi).is_some_and(|fd| fd.ty.is_numeric()) {
                     return Err(format!("'{f}' is not a numeric field"));
                 }
@@ -515,7 +519,12 @@ pub fn commands() -> Vec<C> {
         C::new("labels.field", "Label Field", "Labeling › Label Class", |s, p| {
             let name = s_req(p, "field")?.to_string();
             let id = s.layer_id(p)?;
-            let fname = s.map().layer(id).and_then(|l| l.dataset.field_index(&name).and_then(|i| l.dataset.fields.get(i)).map(|f| f.name.clone()));
+            let l = s.map().layer(id).ok_or("no such layer")?;
+            // A field a class labels with already, as stored, or one named anew (a case twin's name
+            // refused, as it would read the first twin; #1955).
+            let own = std::iter::once(&l.labels.default).chain(&l.labels.classes).any(|c| c.field == name);
+            let fi = if own { l.dataset.field_index(&name) } else { super::edit::kept_field(&l.dataset, &name, "a label class")? };
+            let fname = fi.and_then(|i| l.dataset.fields.get(i)).map(|f| f.name.clone());
             let fname = fname.ok_or_else(|| format!("no field named '{name}'"))?;
             super::labels::with_labels(s, p, |labels| {
                 super::labels::class_in(labels, p)?.field = fname;
@@ -791,10 +800,10 @@ fn size_by(s: &mut Session, p: &Value) -> CmdResult {
     if l.geometry_type() != GeometryType::Point || l.graphics {
         return Err("this works on point layers".into());
     }
-    // A field given other than the one the mapping reads (which the Symbology pane sends back,
-    // in any spelling); else the mapping's own, which keeps the field it reads.
-    let reads = |name: &str| l.dataset.field_index(name);
-    let given = matches!(&field, Some(Some(f)) if l.size_by.as_ref().is_none_or(|b| reads(&b.field) != reads(f)));
+    // A field given other than the mapping's own name, spelled as it is stored (which the
+    // Symbology pane sends back); else the mapping's own, which keeps the field it reads. Another
+    // spelling is a name given: with a case twin it is refused, as it would read the first twin.
+    let given = matches!(&field, Some(Some(f)) if l.size_by.as_ref().is_none_or(|b| b.field != *f));
     let field = match field {
         Some(field) => field,
         None => Some(l.size_by.as_ref().map(|b| b.field.clone()).ok_or("give a field: the layer has no size mapping to change")?),
@@ -917,10 +926,9 @@ pub(crate) fn size_by_ahead(s: &Session, p: &Value) -> Option<super::reads::Read
     let id = s.layer_id(p).ok()?;
     let layer = s.map().layer(id)?;
     let name = ps(p, "field")?;
-    // A name with a case twin, which layer.sizeBy refuses unless it is the mapping's own, isn't
-    // read ahead.
-    let reads = |n: &str| layer.dataset.field_index(n);
-    if layer.dataset.has_case_twin(name) && layer.size_by.as_ref().is_none_or(|b| reads(&b.field) != reads(name)) {
+    // A name with a case twin, which layer.sizeBy refuses unless it is the mapping's own as
+    // stored, isn't read ahead.
+    if layer.dataset.has_case_twin(name) && layer.size_by.as_ref().is_none_or(|b| b.field != name) {
         return None;
     }
     let field = layer.dataset.field_index(name)?;

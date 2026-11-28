@@ -140,9 +140,10 @@ pub fn commands() -> Vec<C> {
         C::new("report.autofill", "Autofill Fields", "Data › Data Design", |s, p| {
             let i = index(s, p)?;
             let ds = &layer_of(s, i)?.dataset;
-            let all = ds.fields.len();
             let FilledIn { names, twins } = filled_in(ds);
-            let full = names.len() >= MAX_ITEMS && all > MAX_ITEMS;
+            // The fields a report may take: all but the twins.
+            let all = ds.fields.len() - twins.len();
+            let full = all > MAX_ITEMS;
             let r = s.project.reports.get_mut(i).ok_or("no report")?;
             r.fields = names;
             let (answer, report) = (json!({"fields": r.fields}), r.name.clone());
@@ -540,12 +541,14 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
     r.fields = fields_of("fields", "a report lists", MAX_ITEMS)?;
     // The layer's fields when none are given: the first of a wide layer, and that is said.
     let mut twins = Vec::new();
-    let all = ds.fields.len();
+    let mut all = ds.fields.len();
     let first_of = r.fields.is_empty() && {
         let filled = filled_in(ds);
         twins = filled.twins;
         r.fields = filled.names;
-        r.fields.len() >= MAX_ITEMS && all > MAX_ITEMS
+        // The fields a report may take: all but the twins.
+        all -= twins.len();
+        all > MAX_ITEMS
     };
     r.groups = fields_of("groups", "a report groups by", MAX_GROUPS)?;
     if let Some(w) = ps(p, "where").map(str::trim).filter(|w| !w.is_empty()) {
@@ -554,7 +557,7 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
     }
     r.selected_only = b(p, "selectedOnly").unwrap_or(false);
     if let Some(sort) = ps(p, "sort") {
-        let fi = ds.field_index(sort).ok_or_else(|| format!("'{}' has no field '{sort}'", layer.name))?;
+        let fi = super::edit::kept_field(ds, sort, "a report")?.ok_or_else(|| format!("'{}' has no field '{sort}'", layer.name))?;
         r.sort = ds.fields.get(fi).map(|f| f.name.clone());
     }
     r.descending = b(p, "descending").unwrap_or(false);
@@ -623,9 +626,13 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Everything is checked against the (possibly new) layer before the report changes.
     let l = find_layer(s, &r.layer);
+    // A field named anew: a case twin's name is refused, as a report reads the first twin (#1955).
     let field = |n: &str| -> Result<String, String> {
         let ds = &l.ok_or("the report's layer isn't in the project")?.dataset;
-        ds.field_index(n).and_then(|fi| ds.fields.get(fi)).map(|f| f.name.clone()).ok_or_else(|| format!("no field '{n}'"))
+        super::edit::kept_field(ds, n, "a report")?
+            .and_then(|fi| ds.fields.get(fi))
+            .map(|f| f.name.clone())
+            .ok_or_else(|| format!("no field '{n}'"))
     };
     let mut cut = None;
     if let Some(n) = new_name {
@@ -647,6 +654,8 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     match p.get("sort") {
         Some(Value::Null) => r.sort = None,
+        // Its own sort set again, as stored, stays.
+        Some(Value::String(n)) if r.sort.as_deref() == Some(n.as_str()) => {}
         Some(Value::String(n)) => r.sort = Some(field(n)?),
         _ => {}
     }
@@ -696,7 +705,7 @@ fn subreport(s: &mut Session, p: &Value) -> CmdResult {
     let mut fields = Vec::new();
     for v in given {
         let n = v.as_str().ok_or("fields are field names")?;
-        let fi = ds.field_index(n).ok_or_else(|| format!("'{other}' has no field '{n}'"))?;
+        let fi = super::edit::kept_field(ds, n, "a subreport")?.ok_or_else(|| format!("'{other}' has no field '{n}'"))?;
         fields.extend(ds.fields.get(fi).map(|f| f.name.clone()));
     }
     add_section(s, &json!({"report": i}), Section::Subreport { relationship: name, fields })

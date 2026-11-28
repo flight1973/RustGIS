@@ -1390,6 +1390,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // ([`Dataset::reads_field`]). A name that read a twin left keeps it; one that read the deleted
     // field would go on to read the twin, so it goes too (#1955).
     let read = l.dataset.reads_field(fi, &name);
+    // Whether a field named the same but for case is left: what named the deleted one would read it.
+    let twin_left = read && l.dataset.has_case_twin(&name);
     let names_removed = |f: &str| read && f.eq_ignore_ascii_case(&name);
     let removed = l.dataset.fields.remove(fi).name;
     for f in &mut l.dataset.features {
@@ -1690,6 +1692,51 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     if let Some(note) = rules_note {
         s.notify(note, false);
+    }
+    // Nor the reports on the layer, when a twin is left that they would go on to read: what they
+    // named the deleted field by goes, said once a report (#1955).
+    if twin_left {
+        let mut report_notes = Vec::new();
+        for r in s.project.reports.iter_mut().filter(|r| r.layer.eq_ignore_ascii_case(&layer_name)) {
+            let mut gone = Vec::new();
+            let (fields, groups, stats) = (r.fields.len(), r.groups.len(), r.stats.len());
+            r.fields.retain(|f| !names_removed(f));
+            r.groups.retain(|f| !names_removed(f));
+            r.stats.retain(|x| !names_removed(&x.field));
+            for (before, after, what) in
+                [(fields, r.fields.len(), "field"), (groups, r.groups.len(), "group"), (stats, r.stats.len(), "statistic")]
+            {
+                match before.saturating_sub(after) {
+                    0 => {}
+                    1 => gone.push(format!("a {what}")),
+                    n => gone.push(format!("{n} {what}s")),
+                }
+            }
+            for (slot, what) in [
+                (&mut r.sort, "its sort"),
+                (&mut r.picture_field, "its picture field"),
+                (&mut r.attachments_field, "its attachments field"),
+            ] {
+                if slot.as_deref().is_some_and(names_removed) {
+                    *slot = None;
+                    gone.push(what.to_string());
+                }
+            }
+            if r.chart.as_ref().is_some_and(|c| names_removed(&c.category) || c.value.as_deref().is_some_and(names_removed)) {
+                r.chart = None;
+                gone.push("its chart".to_string());
+            }
+            if !gone.is_empty() {
+                report_notes.push(format!(
+                    "{}: it named the deleted field {removed} in {}, so they are removed",
+                    r.name,
+                    and_list(&gone.iter().map(String::as_str).collect::<Vec<_>>())
+                ));
+            }
+        }
+        for note in report_notes {
+            s.notify(note, false);
+        }
     }
     Ok(json!({"rulesRemoved": removed_rules}))
 }
@@ -2790,13 +2837,24 @@ mod tests {
     /// doesn't hold is an error naming it (#1955).
     #[test]
     fn a_full_report_says_both_what_it_cut_and_its_twins() {
+        let wide = |s: &mut Session, clean: usize, name: &str| {
+            let mut fields: Vec<Field> = (0..clean).map(|i| Field::new(format!("f{i}"), FieldType::Double)).collect();
+            fields.extend(["Pop", "pop"].map(|n| Field::new(n, FieldType::Double)));
+            s.map_mut().add_dataset(Dataset::new(name, GeometryType::Point, fields));
+        };
         let mut s = Session::new(crate::Project::default());
-        let mut fields: Vec<Field> = (0..64).map(|i| Field::new(format!("f{i}"), FieldType::Double)).collect();
-        fields.extend(["Pop", "pop"].map(|n| Field::new(n, FieldType::Double)));
-        s.map_mut().add_dataset(Dataset::new("wide", GeometryType::Point, fields));
+        // 64 fields without twins fit: only the twins are said.
+        wide(&mut s, 64, "fits");
+        let mark = s.notice_mark();
+        s.run("report.new", &json!({"layer": "fits", "name": "F"})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().all(|n| !n.contains("the first 64")), "{said:?}");
+        assert!(said.iter().any(|n| n.starts_with("F: fields named the same but for case are left out (Pop, pop)")), "{said:?}");
+        // 66 without twins don't: both are said, with the count of fields a report may take.
+        wide(&mut s, 66, "wide");
         let mark = s.notice_mark();
         s.run("report.new", &json!({"layer": "wide", "name": "R"})).unwrap();
-        assert_eq!(s.project.reports[0].fields.len(), 64);
+        assert_eq!(s.project.reports[1].fields.len(), 64);
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|n| n == "R: the report lists the first 64 of the layer's 66 fields"), "{said:?}");
         assert!(said.iter().any(|n| n.starts_with("R: fields named the same but for case are left out (Pop, pop)")), "{said:?}");
@@ -2818,7 +2876,7 @@ mod tests {
             assert_eq!(s.run(command, &p).unwrap_err(), error);
         }
         s.run("report.field", &json!({"report": "R", "field": "f0", "remove": true})).unwrap();
-        assert_eq!(s.project.reports[0].fields.len(), 63);
+        assert_eq!(s.project.reports[1].fields.len(), 63);
     }
 
     /// A size by field or diagram set again over the field it already reads keeps reading it, twin
@@ -2852,10 +2910,9 @@ mod tests {
         let l = s.map().layer(id).unwrap();
         assert_eq!(l.size_by.as_ref().map(|b| (b.min, b.max)), Some((2.0, 9.0)));
         assert_eq!(l.diagram.as_ref().map(|d| d.categories.len()), Some(1));
-        // Given in either spelling, a twin's name reads the field the mapping reads (`X`): taken.
-        s.run("layer.sizeBy", &json!({"layer": id, "field": "x", "min": 2, "max": 9})).unwrap();
-        // A twin's name newly given, the mapping on another field: refused.
-        s.run("layer.sizeBy", &json!({"layer": id, "field": "n"})).unwrap();
+        // The mapping is now stored as `X`: `X` again is the same mapping; `x` is a name given,
+        // which would read `X` whichever was meant: refused.
+        s.run("layer.sizeBy", &json!({"layer": id, "field": "X", "min": 2, "max": 9})).unwrap();
         for (command, p) in [
             ("layer.sizeBy", json!({"layer": id, "field": "x"})),
             ("layer.diagram", json!({"layer": id, "kind": "pie", "fields": ["n", "X"]})),
@@ -2866,6 +2923,84 @@ mod tests {
         // Read ahead: not for a twin's name newly given.
         assert!(crate::cmd::layer::size_by_ahead(&s, &json!({"layer": id, "field": "x"})).is_none());
         assert!(crate::cmd::layer::size_by_ahead(&s, &json!({"layer": id, "field": "X"})).is_none());
+        // Without twins, any spelling is the field.
+        let mut ds = Dataset::new("plain", GeometryType::Point, ["v", "code"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0), Value::Float(1.0)]);
+        let plain = s.map_mut().add_dataset(ds);
+        s.run("layer.symbology", &json!({"layer": plain, "type": "unique", "field": "code"})).unwrap();
+        s.run("layer.sizeBy", &json!({"layer": plain, "field": "v", "min": 0, "max": 10})).unwrap();
+        s.run("layer.sizeBy", &json!({"layer": plain, "field": "V", "min": 0, "max": 10})).unwrap();
+    }
+
+    /// Other settings kept by a field's name take a case twin's name only as they store it
+    /// already: marker rotation, a label class's field and a report's sort refuse it newly given,
+    /// and a layer without twins is as before (#1955).
+    #[test]
+    fn settings_kept_by_name_refuse_a_twin_given_anew() {
+        let mut s = Session::new(crate::Project::default());
+        let mut ds = Dataset::new("twins", GeometryType::Point, ["X", "x", "v", "code"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); 4]);
+        let id = s.map_mut().add_dataset(ds);
+        s.run("report.new", &json!({"layer": "twins", "name": "R", "fields": ["v"]})).unwrap();
+        for (command, p) in [
+            ("layer.markerRotation", json!({"layer": id, "field": "x"})),
+            ("labels.field", json!({"layer": id, "field": "x"})),
+            ("report.new", json!({"layer": "twins", "name": "S", "fields": ["v"], "sort": "x"})),
+            ("report.update", json!({"report": "R", "sort": "X"})),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert!(error.contains("names 'X' and 'x' ignoring case"), "{command}: {error}");
+        }
+        // As stored already (an older project): set again, kept.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.marker_rotation = Some(rustgis_map::MarkerRotation { field: "x".into(), counterclockwise: false });
+        l.labels.default.field = "x".into();
+        s.project.reports[0].sort = Some("x".into());
+        s.run("layer.markerRotation", &json!({"layer": id, "field": "x", "counterclockwise": true})).unwrap();
+        s.run("labels.field", &json!({"layer": id, "field": "x"})).unwrap();
+        s.run("report.update", &json!({"report": "R", "sort": "x"})).unwrap();
+        // Without twins, as before.
+        s.run("layer.markerRotation", &json!({"layer": id, "field": "V"})).unwrap();
+        s.run("labels.field", &json!({"layer": id, "field": "V"})).unwrap();
+        s.run("report.update", &json!({"report": "R", "sort": "V"})).unwrap();
+        assert_eq!(s.project.reports[0].sort.as_deref(), Some("v"));
+    }
+
+    /// Deleting the first of two twins a report on the layer named (fields, groups, statistics,
+    /// sort, chart, picture and attachments) removes what named it, said once a report, as it would
+    /// read the other twin; deleting the second twin, which nothing read, or a field without a
+    /// twin, leaves the report as it was (#1955).
+    #[test]
+    fn deleting_a_field_takes_what_reports_named_it_by() {
+        for (fields, deleted, read) in
+            [(["Pop", "pop", "n"], "Pop", true), (["Pop", "pop", "n"], "pop", false), (["Pop", "a", "n"], "Pop", false)]
+        {
+            let mut s = Session::new(crate::Project::default());
+            let mut ds = Dataset::new("twins", GeometryType::Point, fields.map(|f| Field::new(f, FieldType::Double)).to_vec());
+            ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); 3]);
+            s.map_mut().add_dataset(ds);
+            s.run("report.new", &json!({"layer": "twins", "name": "R", "fields": ["n"]})).unwrap();
+            let r = &mut s.project.reports[0];
+            r.fields.push("Pop".into());
+            r.groups.push("Pop".into());
+            r.stats.push(rustgis_map::report::Stat { field: "Pop".into(), kind: rustgis_map::report::StatKind::Sum });
+            r.sort = Some("Pop".into());
+            r.chart = Some(rustgis_map::report::ReportChart { category: "n".into(), value: Some("Pop".into()) });
+            let mark = s.notice_mark();
+            s.run("edit.deleteField", &json!({"layer": "twins", "field": deleted})).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let r = &s.project.reports[0];
+            if read {
+                assert!(r.fields == ["n"] && r.groups.is_empty() && r.stats.is_empty() && r.sort.is_none() && r.chart.is_none());
+                assert!(
+                    said.iter().any(|n| n == "R: it named the deleted field Pop in a field, a group, a statistic, its sort and its chart, so they are removed"),
+                    "{said:?}"
+                );
+            } else {
+                assert!(r.fields == ["n", "Pop"] && r.groups.len() == 1 && r.stats.len() == 1 && r.sort.is_some() && r.chart.is_some());
+                assert!(said.iter().all(|n| !n.starts_with("R:")), "{said:?}");
+            }
+        }
     }
 
     /// Deleting a field removes the label class clauses that read it and would go on to read its
