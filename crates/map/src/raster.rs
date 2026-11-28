@@ -26,6 +26,11 @@ pub struct RasterLayer {
     /// in view as it draws (see [`set_in_place_reader`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place: bool,
+    /// `path` is a file on this computer read in place this session, as a web address's is: a
+    /// tiled GeoTIFF too large to hold whole (#2761), found so each time it is read (see
+    /// [`set_tiled_probe`]). Never saved: a project keeps it as the file it is.
+    #[serde(skip)]
+    pub tiled: bool,
     /// The file's own name (for its format) when it is embedded.
     #[serde(default)]
     pub file_name: Option<String>,
@@ -105,6 +110,11 @@ pub struct RasterLayer {
     /// [`RasterLayer::dropped_unsaid`]).
     #[serde(skip)]
     dropped: Vec<&'static str>,
+    /// The pixels and the file that `embedded` was written from them as, while both are still the
+    /// layer's (see [`RasterLayer::written_file`]): held weakly, so a change to either, which takes
+    /// a new allocation, breaks the pairing.
+    #[serde(skip)]
+    written: Option<(Weak<Raster>, Weak<Vec<u8>>)>,
 }
 
 /// Called once with a cloud-optimised GeoTIFF's overview, or why it couldn't be read.
@@ -117,7 +127,7 @@ pub type InPlaceRead = Box<dyn FnOnce(Result<Raster, String>) + Send>;
 /// place in `layers`: without waiting, the reads that couldn't start.
 pub fn read_together(layers: &mut [&mut RasterLayer], wait: bool) -> Vec<(usize, String)> {
     let mut failed = Vec::new();
-    let unread = |l: &RasterLayer| l.in_place && l.data.is_none() && l.opening.is_none() && l.time_zarr.is_none();
+    let unread = |l: &RasterLayer| l.reads_in_place() && l.data.is_none() && l.opening.is_none() && l.time_zarr.is_none();
     for (i, l) in layers.iter_mut().enumerate() {
         // Started without waiting: waited for below, together.
         if unread(l)
@@ -146,7 +156,7 @@ pub fn wait_for_reads(layers: &mut [&mut RasterLayer]) -> Vec<(usize, String)> {
         let deadline = Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
         let mut failed = Vec::new();
         for (i, l) in layers.iter_mut().enumerate() {
-            if l.in_place
+            if l.reads_in_place()
                 && l.opening.is_some()
                 && let Err(e) = l.wait_for_read(deadline)
             {
@@ -167,6 +177,55 @@ fn in_place_reader() -> &'static Mutex<Option<InPlaceReader>> {
 /// which checks addresses and signs requests; this crate does no networking).
 pub fn set_in_place_reader(f: impl Fn(&str, InPlaceRead) + Send + Sync + 'static) {
     *in_place_reader().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+type TiledProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+fn tiled_probe() -> &'static Mutex<Option<TiledProbe>> {
+    static P: std::sync::OnceLock<Mutex<Option<TiledProbe>>> = std::sync::OnceLock::new();
+    P.get_or_init(Mutex::default)
+}
+
+/// Sets how a raster file on this computer is found to be read in place rather than held whole
+/// ([`RasterLayer::tiled`]): the app's test, which reads the file's header. Without one, every
+/// file is read whole.
+pub fn set_tiled_probe(f: impl Fn(&str) -> bool + Send + Sync + 'static) {
+    *tiled_probe().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+/// Whether the file at `path` is read in place, by the installed probe.
+fn probed_tiled(path: &str) -> bool {
+    let probe = tiled_probe().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    probe.is_some_and(|p| p(path))
+}
+
+/// The overview of the file at `path` read in place by the installed reader, waited for
+/// (natively; at most two minutes); `None` when it can't be read so, or in the browser.
+fn read_in_place_now(path: &str) -> Option<Raster> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rustgis_data::source::remote;
+        let reader = in_place_reader().lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let still = remote::current_still();
+        let (tx, rx) = std::sync::mpsc::channel();
+        reader(path, Box::new(move |r| tx.send(r).unwrap_or_default()));
+        // Waited for as `wait_for_read` waits: given up as soon as the read is asked to stop (a
+        // Cancel, a project replaced).
+        let deadline = Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+        loop {
+            remote::check_still(&still).ok()?;
+            match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(r) => return r.ok(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 /// The renderer bands' statistics without the masked pixels, and what they were worked out for:
@@ -190,6 +249,13 @@ impl RasterLayer {
     /// Whether a captured opening still owns the live source and any deferred address look.
     pub fn same_opening(&self, other: &Self) -> bool {
         self.read_generation == other.read_generation && self.restyle == other.restyle && self.look == other.look
+    }
+
+    /// Whether the map reads the part in view as it draws, holding only an overview: a web
+    /// address's cloud-optimised GeoTIFF ([`RasterLayer::in_place`]), or a large tiled GeoTIFF on
+    /// this computer ([`RasterLayer::tiled`]).
+    pub fn reads_in_place(&self) -> bool {
+        self.in_place || self.tiled
     }
 
     /// Detaches a fully read replacement from the prior opening's pending reads and notices.
@@ -222,17 +288,37 @@ impl RasterLayer {
             return Err("give a raster file or Zarr store on this computer: web addresses aren't repaired here".into());
         }
         let sub = subdataset.or(self.subdataset.as_deref());
-        let r = self.read_placed(path, sub, false).map_err(|e| format!("{path}: {e}"))?;
+        // A large tiled GeoTIFF is read in place, as when it was added (#2761): its overview,
+        // waited for (a repair or reload reads ahead of the window, natively); read whole when
+        // that can't be read after all.
+        let in_place = if sub.is_none() && self.crs.is_none() && self.placement.is_none() && probed_tiled(path) {
+            read_in_place_now(path)
+        } else {
+            None
+        };
+        let tiled = in_place.is_some();
+        let r = match in_place {
+            Some(r) => r,
+            None => {
+                // Not read whole for a read asked to stop (a Cancel, a project replaced).
+                rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
+                self.read_placed(path, sub, false).map_err(|e| format!("{path}: {e}"))?
+            }
+        };
         self.validate_replacement(&r, path)?;
         let mut style = self.style.clone();
         style.repair(&r);
+        // An SRTM tile or DTED file takes no subdataset or coordinate system: the ones the layer
+        // had were said to be ignored as it was read, and aren't kept.
+        let elevation = rustgis_data::raster::is_elevation_name(path);
         Ok(RasterLayer {
             path: Some(path.into()),
             in_place: false,
+            tiled,
             file_name: None,
             embedded: None,
-            subdataset: sub.map(String::from),
-            crs: self.crs.clone(),
+            subdataset: sub.filter(|_| !elevation).map(String::from),
+            crs: self.crs.clone().filter(|_| !elevation),
             time_zarr: None,
             placement: self.placement,
             style,
@@ -252,6 +338,7 @@ impl RasterLayer {
             lost_said: false,
             look_lost: None,
             dropped: Vec::new(),
+            written: None,
         })
     }
 
@@ -278,6 +365,7 @@ impl RasterLayer {
         RasterLayer {
             path: Some(path.into()),
             in_place: false,
+            tiled: false,
             file_name: None,
             embedded: None,
             subdataset: None,
@@ -301,17 +389,42 @@ impl RasterLayer {
             lost_said: false,
             look_lost: None,
             dropped: Vec::new(),
+            written: None,
         }
     }
 
     /// A raster from a file's bytes, kept in the project.
     pub fn from_bytes(raster: Raster, file_name: impl Into<String>, bytes: Vec<u8>) -> RasterLayer {
+        Self::from_shared(raster, file_name, Arc::new(bytes))
+    }
+
+    /// A raster with the file [`rustgis_data::raster::geotiff::write_all`] wrote of it (or
+    /// [`rustgis_data::raster::geotiff::write`] of its first band, the same file when that writes every
+    /// band), kept in the project: [`RasterLayer::written_file`] gives that file back while neither
+    /// changes.
+    pub fn from_written(raster: Raster, file_name: impl Into<String>, bytes: Vec<u8>) -> RasterLayer {
+        let mut layer = Self::from_bytes(raster, file_name, bytes);
+        layer.written = layer.data.as_ref().map(Arc::downgrade).zip(layer.embedded.as_ref().map(Arc::downgrade));
+        layer
+    }
+
+    /// The embedded file, when it is the one [`RasterLayer::from_written`] was given for the
+    /// pixels the layer holds now: an export that writes every band writes those same bytes.
+    pub fn written_file(&self) -> Option<&Arc<Vec<u8>>> {
+        let (pixels, file) = self.written.as_ref()?;
+        let (data, embedded) = (self.data.as_ref()?, self.embedded.as_ref()?);
+        (Weak::as_ptr(pixels) == Arc::as_ptr(data) && Weak::as_ptr(file) == Arc::as_ptr(embedded)).then_some(embedded)
+    }
+
+    /// Keeps the original shared allocation used to decode an uploaded raster.
+    pub fn from_shared(raster: Raster, file_name: impl Into<String>, bytes: Arc<Vec<u8>>) -> RasterLayer {
         let style = RasterStyle::default_for(&raster);
         RasterLayer {
             path: None,
             in_place: false,
+            tiled: false,
             file_name: Some(file_name.into()),
-            embedded: Some(Arc::new(bytes)),
+            embedded: Some(bytes),
             subdataset: None,
             crs: None,
             time_zarr: None,
@@ -333,6 +446,7 @@ impl RasterLayer {
             lost_said: false,
             look_lost: None,
             dropped: Vec::new(),
+            written: None,
         }
     }
 
@@ -341,12 +455,19 @@ impl RasterLayer {
         RasterLayer { in_place: true, ..RasterLayer::from_path(raster, address) }
     }
 
+    /// A large tiled GeoTIFF on this computer read in place ([`RasterLayer::tiled`]), its overview
+    /// `raster` read.
+    pub fn tiled_file(raster: Raster, path: impl Into<String>) -> RasterLayer {
+        RasterLayer { tiled: true, ..RasterLayer::from_path(raster, path) }
+    }
+
     /// A cloud-optimised GeoTIFF read in place by its address, its overview not read yet: drawn,
     /// in its own look, once [`RasterLayer::reload`] (or [`read_together`]) has read it.
     pub fn unread_in_place(address: impl Into<String>) -> RasterLayer {
         RasterLayer {
             path: Some(address.into()),
             in_place: true,
+            tiled: false,
             file_name: None,
             embedded: None,
             subdataset: None,
@@ -370,6 +491,7 @@ impl RasterLayer {
             lost_said: false,
             look_lost: None,
             dropped: Vec::new(),
+            written: None,
         }
     }
 
@@ -415,8 +537,11 @@ impl RasterLayer {
         remote::check_still(&still)?;
         let Some(address) = self.path.clone() else { return Err("the raster has no source".to_string()) };
         // Checked as a tile layer's address is (http(s) or s3, a host, no control characters): a
-        // project edited by hand asks for nothing else.
-        crate::tiles::check_url(&address)?;
+        // project edited by hand asks for nothing else. A local file read in place was found so
+        // by the probe, and the reader checks its path again.
+        if !self.tiled {
+            crate::tiles::check_url(&address)?;
+        }
         let Some(reader) = in_place_reader().lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return Err(format!("{address}: can't be read in place here"));
         };
@@ -441,6 +566,8 @@ impl RasterLayer {
     /// one being read, and one that waits for something other than time (its bucket's connection:
     /// see [`RasterLayer::fail`]).
     pub fn read_failure(&self) -> Option<(&str, Instant, u32)> {
+        // A web address's read is made again; a local file's read in place that failed is the
+        // file's, which Reload Data reads again, deciding afresh how.
         if !self.in_place || self.data.is_some() || self.opening.is_some() {
             return None;
         }
@@ -495,21 +622,48 @@ impl RasterLayer {
         self.error = None;
         self.failed_at = None;
         self.failures = 0;
+        // A large tiled GeoTIFF on this computer is read in place, as a web address's is (#2761):
+        // asked each time it is read where the read is waited for (the probe reads the file's
+        // header), as the file may have been written again since; a read that isn't waited for
+        // keeps what was found. A scan laid by hand, a page, or a coordinate system given is read
+        // whole, as those apply to it.
+        if wait {
+            self.tiled = !self.in_place
+                && self.embedded.is_none()
+                && self.subdataset.is_none()
+                && self.crs.is_none()
+                && self.placement.is_none()
+                && self.path.as_deref().is_some_and(probed_tiled);
+        }
         // Read in place: its overview, by the reader the app installed; waited for natively when
-        // asked to (as a file is read), else landing later, as always in the browser.
-        if self.in_place {
-            if let Err(e) = self.begin_in_place_read() {
-                self.error = Some(e.clone());
-                self.error_said = false;
-                return Err(e);
-            }
+        // asked to (as a file is read), else landing later, as always in the browser. A local
+        // file whose overview can't be read so after all is read whole, as it was added.
+        if self.reads_in_place() {
+            let read = self.begin_in_place_read();
             #[cfg(not(target_arch = "wasm32"))]
-            if wait {
-                return self.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT);
-            }
+            let read = match read {
+                Ok(()) if wait => self.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT),
+                other => other,
+            };
             #[cfg(target_arch = "wasm32")]
             let _ = wait;
-            return Ok(());
+            match read {
+                // The in-place reader failing on its own, not a read asked to stop (a Cancel, a
+                // project replaced), which the whole read below wouldn't stop for.
+                Err(_) if self.tiled && rustgis_data::source::remote::check_still(&self.read_still).is_ok() => {
+                    self.tiled = false;
+                    self.opening = None;
+                    self.error = None;
+                    self.failed_at = None;
+                    self.failures = 0;
+                }
+                Err(e) => {
+                    self.error = Some(e.clone());
+                    self.error_said = false;
+                    return Err(e);
+                }
+                Ok(()) => return Ok(()),
+            }
         }
         if self.embedded.is_none()
             && let Some(path) = self.path.as_deref().filter(|p| {
@@ -540,7 +694,7 @@ impl RasterLayer {
                             _ => "The raster could not be downloaded.".to_string(),
                         }))
                         .and_then(|bytes| {
-                            rustgis_data::raster::read_bytes_page(&name, &bytes, page.as_deref(), placement.is_none())
+                            rustgis_data::raster::read_shared_page(&name, Arc::new(bytes), page.as_deref(), placement.is_none())
                                 .and_then(|r| placed(r, placement))
                                 .map(Arc::new)
                                 .map_err(|e| e.to_string())
@@ -553,9 +707,9 @@ impl RasterLayer {
         }
         // A scan goes back where it was laid (a GeoTIFF opened `as` a scan is one again).
         let r = if let Some(bytes) = &self.embedded {
-            rustgis_data::raster::read_bytes_page(
+            rustgis_data::raster::read_shared_page(
                 self.file_name.as_deref().unwrap_or("raster.tif"),
-                bytes,
+                bytes.clone(),
                 self.subdataset.as_deref(),
                 self.placement.is_none(),
             )
@@ -567,6 +721,7 @@ impl RasterLayer {
         };
         match r {
             Ok(r) => {
+                self.forget_ignored_options();
                 self.style.repair(&r);
                 self.data = Some(Arc::new(r));
                 self.pixels_said = false;
@@ -637,7 +792,7 @@ impl RasterLayer {
     /// What reading its pixels left out (`Raster::lost`), the first time it is asked for after
     /// they landed, so it is said once: as the layer is added, as its project opens, or when they
     /// land later (the browser).
-    pub fn lost_unsaid(&mut self) -> Vec<String> {
+    pub fn lost_unsaid(&mut self) -> rustgis_data::loss::Notes {
         if self.lost_said {
             // A look applied after the pixels' losses were said: what it asked for that the file
             // hasn't, on its own, not the pixels' losses again.
@@ -652,7 +807,7 @@ impl RasterLayer {
     /// Why a layer read in place couldn't be read, the first time it is asked for after the read
     /// failed, so it is said once (a project, an import or the browser read it after adding it).
     pub fn error_unsaid(&mut self) -> Option<String> {
-        if !self.in_place || self.error_said {
+        if !self.reads_in_place() || self.error_said {
             return None;
         }
         let e = self.error.clone()?;
@@ -732,6 +887,60 @@ impl RasterLayer {
         Some(stats)
     }
 
+    /// What a frame draws it from ([`crate::look`]): its settings and its pixels' allocation, which
+    /// doesn't keep them. `None` when drawing reads more than it holds: read in place (the part in
+    /// view is read as the map draws), still being read, or lit by cast shadows or sky worked out
+    /// in the background.
+    pub fn look(&self) -> Option<RasterLook> {
+        let RasterLayer {
+            path,
+            in_place,
+            // Read in place too.
+            tiled,
+            // Read into `data`, compared itself.
+            file_name: _,
+            embedded: _,
+            subdataset,
+            crs,
+            time_zarr,
+            placement,
+            style,
+            data,
+            // What it says, not what it draws.
+            error: _,
+            // Worked out from the pixels and the style.
+            masked: _,
+            cast: _,
+            opening,
+            read_still,
+            read_generation: _,
+            restyle,
+            look,
+            pixels_said: _,
+            error_said: _,
+            failed_at: _,
+            failures: _,
+            lost_said: _,
+            look_lost: _,
+            dropped: _,
+            written: _,
+        } = self;
+        if *in_place || *tiled || opening.is_some() || read_still.is_some() || self.casts_shadows() {
+            return None;
+        }
+        Some(RasterLook {
+            path: path.clone(),
+            subdataset: subdataset.clone(),
+            crs: crs.clone(),
+            time_zarr: time_zarr.clone(),
+            placement: *placement,
+            style: style.clone(),
+            restyle: *restyle,
+            look: look.clone(),
+            data: Arc::downgrade(data.as_ref()?),
+        })
+    }
+
     /// Whether it is drawn with cast shadows or sky visibility (Shaded Relief with a shadow or a
     /// sky above 0): its frames are drawn again as they land (see [`RasterLayer::cast_shadows`]).
     pub fn casts_shadows(&self) -> bool {
@@ -790,7 +999,7 @@ impl RasterLayer {
         let Some(r) = self.data.as_ref().filter(|_| on && z_factor.is_finite()) else { return CastShadows::None };
         let not_drawn = grid.not_drawn();
         // Read in place, the layer holds an overview; the part in view is read as the map draws.
-        if self.in_place && r.overview.is_some_and(|(w, _)| w > r.width) {
+        if self.reads_in_place() && r.overview.is_some_and(|(w, _)| w > r.width) {
             return CastShadows::Unavailable(format!("{not_drawn}: it is read in place, and only its overview is held"));
         }
         let cells = r.width as usize * r.height as usize;
@@ -1117,9 +1326,20 @@ impl RasterLayer {
         }
         let mut r = read_path_with(p, subdataset, crs)?;
         if reopening && !r.georeferenced {
-            r.lost.push("it has no coordinates now, though it had them when added: it is drawn at a stand-in place".into());
+            r.lost.push("it has no coordinates now, though it had them when added: it is drawn at a stand-in place");
         }
         Ok(r)
+    }
+
+    /// Drops the subdataset and coordinate system of an SRTM tile or DTED file read from its path
+    /// (a project saved when these files went through GDAL kept them): reading it said they are
+    /// ignored, once, and the project saved again leaves them out, so the next open doesn't say it
+    /// again.
+    fn forget_ignored_options(&mut self) {
+        if self.embedded.is_none() && self.path.as_deref().is_some_and(rustgis_data::raster::is_elevation_name) {
+            self.subdataset = None;
+            self.crs = None;
+        }
     }
 }
 
@@ -1685,6 +1905,37 @@ impl RasterMask {
 
 fn one() -> f64 {
     1.0
+}
+
+/// What a frame draws a raster layer from ([`RasterLayer::look`]).
+#[derive(Clone, Debug)]
+pub struct RasterLook {
+    path: Option<String>,
+    subdataset: Option<String>,
+    crs: Option<String>,
+    time_zarr: Option<ZarrTime>,
+    placement: Option<[f64; 4]>,
+    style: RasterStyle,
+    restyle: bool,
+    look: Option<AddressLook>,
+    /// The pixels, by allocation.
+    data: Weak<Raster>,
+}
+
+impl RasterLook {
+    /// Whether `other` draws as this did.
+    pub fn same(&self, other: &RasterLook) -> bool {
+        let RasterLook { path, subdataset, crs, time_zarr, placement, style, restyle, look, data } = self;
+        *path == other.path
+            && *subdataset == other.subdataset
+            && *crs == other.crs
+            && *time_zarr == other.time_zarr
+            && placement.map(|p| p.map(f64::to_bits)) == other.placement.map(|p| p.map(f64::to_bits))
+            && *style == other.style
+            && *restyle == other.restyle
+            && *look == other.look
+            && Weak::ptr_eq(data, &other.data)
+    }
 }
 
 /// The look an address gives a GeoTIFF read in place (`…/scene.tif#bands=5,3,2&range=0,3000`, as
@@ -2264,7 +2515,7 @@ impl RasterLayer {
         let Some(r) = &self.data else { return false };
         let every = self.lists_every_class(all_classes);
         self.style.renderer.draws_classes()
-            && (self.in_place || r.overview.is_some())
+            && (self.reads_in_place() || r.overview.is_some())
             && !every
             && !self.classes_unknown()
             && !self.mask_hides_all()
@@ -2369,6 +2620,7 @@ impl RasterLayer {
             read_still: _,
             read_generation: _,
             in_place: _,
+            tiled: _,
             restyle: _,
             look: _,
             pixels_said: _,
@@ -2378,6 +2630,7 @@ impl RasterLayer {
             lost_said: _,
             look_lost: _,
             dropped: _,
+            written: _,
         } = self;
         let mut out = Vec::new();
         if let Some(p) = path {
@@ -2753,7 +3006,7 @@ mod tests {
     #[test]
     fn a_look_applied_after_the_losses_were_said_says_its_own_alone() {
         let mut r = dem();
-        r.lost.push("its colour table is left out".into());
+        r.lost.push("its colour table is left out");
         let mut rl = RasterLayer::in_place(r, "test://look-later.tif");
         assert_eq!(rl.lost_unsaid(), vec!["its colour table is left out".to_string()]);
         assert!(rl.lost_unsaid().is_empty());
@@ -2764,7 +3017,7 @@ mod tests {
         assert!(rl.lost_unsaid().is_empty());
         // A look applied before they are said is said with them, once.
         let mut r = dem();
-        r.lost.push("its colour table is left out".into());
+        r.lost.push("its colour table is left out");
         let mut rl = RasterLayer::in_place(r, "test://look-first.tif").with_look(AddressLook { bands: vec![9], range: None });
         assert_eq!(rl.lost_unsaid().len(), 2);
         assert!(rl.lost_unsaid().is_empty());
@@ -2991,6 +3244,25 @@ mod tests {
         let mut missing = RasterLayer { path: Some("/nonexistent/x.tif".into()), embedded: None, ..back };
         assert!(missing.reload().is_err());
         assert!(missing.data.is_none());
+    }
+
+    #[test]
+    fn a_written_file_is_given_back_only_while_its_pixels_and_bytes_are_the_layers() {
+        let r = dem();
+        let bytes = rustgis_data::raster::geotiff::write_all(&r).unwrap();
+        assert!(RasterLayer::from_bytes(r.clone(), "dem.tif", bytes.clone()).written_file().is_none());
+        let written = RasterLayer::from_written(r, "dem.tif", bytes.clone());
+        assert_eq!(written.written_file().map(|b| b.as_slice()), Some(bytes.as_slice()));
+        // A copy shares both, so it gives the file too.
+        assert!(written.clone().written_file().is_some());
+        let mut edited = written.clone();
+        if let Some(band) = edited.data.as_mut().and_then(|d| Arc::make_mut(d).bands.first_mut()) {
+            band.data[0] += 1.0;
+        }
+        assert!(edited.written_file().is_none());
+        let mut replaced = written.clone();
+        replaced.embedded = Some(Arc::new(bytes));
+        assert!(replaced.written_file().is_none());
     }
 
     /// A plain web address is read as it was before logins: never downloaded whole on reload.

@@ -29,6 +29,19 @@ pub(crate) fn cache_dir(env: &str, sub: &str) -> Option<PathBuf> {
     crate::dirs::cache_dir().map(|b| b.join(sub))
 }
 
+/// Whether a test that needs a program runs (`here`: it is installed). Where it isn't, the test is
+/// skipped, unless the environment variable `require` is set, as in CI's job that installs the
+/// programs: then the `Err` says what is missing, and the test fails instead of passing unrun.
+pub(crate) fn test_runs(require: &str, what: &str, here: bool) -> std::result::Result<bool, String> {
+    if here {
+        Ok(true)
+    } else if std::env::var_os(require).is_some_and(|v| !v.is_empty()) {
+        Err(format!("{require} is set, but {what} wasn't found"))
+    } else {
+        Ok(false)
+    }
+}
+
 const RELOAD_PREFIX: &str = "reload-";
 const RELOAD_OWNER_MARKER: &[u8] = b"RustGIS reload workspace v1\n";
 
@@ -45,9 +58,26 @@ impl ReloadWorkspace {
         self.dir.path()
     }
 
-    /// Whether a saved conversion belongs to a disposable workspace rather than a durable cache.
+    /// Whether a saved conversion belongs to a disposable workspace rather than a durable cache:
+    /// in a folder named as a workspace that holds its owner lock, marked as one. A user's cache
+    /// folder that only has such a name (`RUSTGIS_GDAL_CACHE=/data/reload-2024`) isn't one. A lock
+    /// that is there but can't be opened or read is held by a live owner (Windows refuses reads of
+    /// a locked range); one shorter than the marker isn't a workspace's.
     pub fn contains_file(path: &Path) -> bool {
-        path.parent().and_then(Path::file_name).is_some_and(|name| name.to_string_lossy().starts_with(RELOAD_PREFIX))
+        use std::io::Read;
+        let Some(parent) = path.parent() else { return false };
+        if !parent.file_name().is_some_and(|name| name.to_string_lossy().starts_with(RELOAD_PREFIX)) {
+            return false;
+        }
+        let mut lock = match std::fs::File::open(parent.join("owner.lock")) {
+            Ok(lock) => lock,
+            Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+        };
+        let mut marker = [0; RELOAD_OWNER_MARKER.len()];
+        match lock.read_exact(&mut marker) {
+            Ok(()) => marker.as_slice() == RELOAD_OWNER_MARKER,
+            Err(e) => e.kind() != std::io::ErrorKind::UnexpectedEof,
+        }
     }
 }
 
@@ -96,7 +126,9 @@ pub(crate) fn reload_workspace(cache: &Path) -> std::io::Result<std::sync::Arc<R
 }
 
 /// Runs a program, reading its output as it comes (so a chatty one can't block on a full pipe) and
-/// killing it if it runs past `timeout`. `what` names it in the timeout error.
+/// killing it if it runs past `timeout` or its run is cancelled ([`crate::progress`], which
+/// [`crate::DataError`] reports as `Cancelled`). `what` names it in the timeout error. Each of its two
+/// outputs keeps its first 64 MiB; the rest is read and dropped.
 pub(crate) fn output(c: Command, timeout: std::time::Duration, what: &str) -> std::io::Result<std::process::Output> {
     output_with_budget(c, timeout, what, None)
 }
@@ -131,6 +163,9 @@ pub(crate) fn output_with_budget(
     run(c, timeout, what, workspace, None)
 }
 
+/// The most of a program's standard output, and of its standard error, that is kept.
+const PIPE_LIMIT: u64 = 64 << 20;
+
 fn run(
     mut c: Command,
     timeout: std::time::Duration,
@@ -162,23 +197,39 @@ fn run(
             return Err(e);
         }
     }
+    // Keeps the first `PIPE_LIMIT` bytes and reads the rest into the void, so a program that prints
+    // without end can't fill the memory, and can't block on a full pipe either.
     let drain = |p: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
+        std::thread::Builder::new().spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut p) = p {
-                let _ = p.read_to_end(&mut buf);
+                let _ = p.by_ref().take(PIPE_LIMIT).read_to_end(&mut buf);
+                let _ = std::io::copy(&mut p, &mut std::io::sink());
             }
             buf
         })
     };
     let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    // No thread to read its output with: the program is stopped, as without one to write with.
+    let (out, err) = match (out, err) {
+        (Ok(out), Ok(err)) => (out, err),
+        (Err(e), _) | (_, Err(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
     let start = std::time::Instant::now();
     let status = loop {
         if let Some((dir, max)) = workspace
             && let Err(e) = check_workspace(dir, max, what)
         {
             break Err(e);
+        }
+        // Cancel: the program is killed below, as for a timeout, and the run ends as cancelled.
+        if let Err(e) = crate::progress::check() {
+            break Err(std::io::Error::other(e));
         }
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -329,6 +380,21 @@ mod tests {
             .unwrap();
     }
 
+    /// A durable cache folder that is only named as a workspace keeps its conversions; a real
+    /// workspace's are disposable.
+    #[test]
+    fn only_a_real_workspace_contains_its_files() {
+        let cache = tempfile::tempdir().unwrap();
+        let durable = cache.path().join("reload-2024");
+        std::fs::create_dir_all(&durable).unwrap();
+        assert!(!ReloadWorkspace::contains_file(&durable.join("layer.fgb")));
+        std::fs::write(durable.join("owner.lock"), b"something else").unwrap();
+        assert!(!ReloadWorkspace::contains_file(&durable.join("layer.fgb")));
+        let workspace = reload_workspace(cache.path()).unwrap();
+        assert!(ReloadWorkspace::contains_file(&workspace.path().join("layer.fgb")));
+        assert!(!ReloadWorkspace::contains_file(&cache.path().join("layer.fgb")));
+    }
+
     #[test]
     fn reload_collection_preserves_a_new_unlocked_owner_lock_then_reclaims_it_after_grace() {
         let cache = tempfile::tempdir().unwrap();
@@ -454,6 +520,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
     fn timeout_returns_while_a_grandchild_holds_the_pipes() {
         use std::time::{Duration, Instant};
         for budgeted in [false, true] {
@@ -501,5 +568,45 @@ mod tests {
         std::fs::write(outside.path().join("unrelated"), [0; 129]).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         assert!(check_workspace(dir.path(), 0, "GDAL").is_ok());
+    }
+
+    /// Cancel ends the program at the next 50 ms look, not at the timeout, and says so as `Cancelled`.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_run_kills_the_program() {
+        use crate::progress::{self, tests::Counted};
+        use std::sync::{Arc, atomic::Ordering};
+        for budgeted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let probe = Arc::new(Counted { after_checks: Some(3), ..Default::default() });
+            let _guard = progress::install(Some(probe.clone()));
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            let start = std::time::Instant::now();
+            let workspace = budgeted.then_some((dir.path(), 1024));
+            let e = output_with_budget(c, std::time::Duration::from_secs(120), "sleep", workspace).unwrap_err();
+            assert!(matches!(crate::DataError::from(e), crate::DataError::Cancelled));
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the program was killed when cancelled, not at its timeout");
+            assert!(probe.checks.load(Ordering::Relaxed) >= 4, "the loop asked at each poll");
+        }
+        let out = output(Command::new("true"), std::time::Duration::from_secs(60), "true").unwrap();
+        assert!(out.status.success(), "without a probe a program only runs");
+    }
+
+    /// A program that prints more than the limit keeps the start of it and still finishes: its
+    /// pipes are read to the end.
+    #[cfg(unix)]
+    #[test]
+    fn output_past_the_limit_is_dropped_and_the_program_finishes() {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "head -c 100000000 /dev/zero; head -c 70000000 /dev/zero >&2; echo done >&2"]);
+        let out = output(c, std::time::Duration::from_secs(120), "printer").unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len() as u64, PIPE_LIMIT);
+        assert_eq!(out.stderr.len() as u64, PIPE_LIMIT, "the limit is per pipe");
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "echo small; echo oops >&2"]);
+        let out = output(c, std::time::Duration::from_secs(60), "printer").unwrap();
+        assert_eq!((out.stdout.as_slice(), out.stderr.as_slice()), (&b"small\n"[..], &b"oops\n"[..]));
     }
 }

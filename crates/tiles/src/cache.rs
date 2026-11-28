@@ -158,6 +158,13 @@ type ImageDecoder = Box<dyn Fn(Vec<u8>, Decoded) + Send + Sync>;
 const BUDGET: usize = if cfg!(target_arch = "wasm32") { 160 << 20 } else { 384 << 20 };
 /// A failed address is tried again after this long.
 pub const RETRY: Duration = Duration::from_secs(60);
+/// How long a read of more than 1 MiB (a big tile of a slow server, #2570) may take in all, where
+/// a map tile has 30 seconds. The longest any caller waits for one: a COG window's first batch of
+/// four bands or more waits 420 seconds (the engine's `batch_wait`: `WINDOW_WAIT` and `BAND_WAIT`;
+/// an engine test holds the two together). The others give up at or before that: two minutes for a
+/// header, one band, a raster in place or a remote file, five minutes for a Tessera read, and a
+/// map's tile layer has nobody waiting. Keep it no less than the longest wait, no more.
+pub const LONG_READ: Duration = Duration::from_secs(420);
 /// The largest tile or document fetched.
 pub const MAX_BYTES: usize = 16 << 20;
 /// The error a fetcher gives a request it dropped unfetched (the view moved on): the address is
@@ -250,7 +257,9 @@ static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static SIGNED_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Source revisions are locked before any retained cache. Publication and reload share this
-/// lock; callbacks and I/O must always run after releasing it.
+/// lock. [`if_archive_current`] runs its `f` while holding it (`land`, `keep` and
+/// `remember_info` run there), so such a callback must not do I/O or call back into code that
+/// takes this lock; any other I/O runs after releasing it.
 fn archive_epochs() -> &'static Mutex<HashMap<String, u64>> {
     static E: std::sync::LazyLock<Mutex<HashMap<String, u64>>> = std::sync::LazyLock::new(Mutex::default);
     &E
@@ -465,6 +474,8 @@ struct PublicOnly {
     /// Once capacity is reached, active public restrictions are never evicted; unknown URLs fail
     /// closed to [`crate::address::Reach::Public`] unless explicitly user-named via [`allow_named`].
     saturated: bool,
+    /// Whether [`take_public_only_full`] has said that capacity was reached.
+    said_full: bool,
 }
 
 fn public_only() -> &'static Mutex<PublicOnly> {
@@ -482,67 +493,69 @@ fn canonical_resource(url: &str) -> &str {
 /// Marks `url` as document-derived so range reads, headers, tiles and downloads of it connect
 /// only to public internet addresses, and forgets any earlier local read of it.
 pub fn restrict_to_public(url: &str) {
-    let base = canonical_resource(url);
-    if base.is_empty() {
-        return;
-    }
-    let added = {
-        let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
-        let removed_named = p.named_local.remove(base);
-        if removed_named {
-            p.named_order.retain(|item| item != base);
-        }
-        let mut changed = removed_named;
-        if let Some(tpl) = PublicTemplate::parse(base)
-            && !p.templates.contains(&tpl)
-        {
-            if p.templates.len() < MAX_PUBLIC_TEMPLATES {
-                p.templates.push(tpl);
-                changed = true;
-            } else if !p.saturated {
-                p.saturated = true;
-                changed = true;
-            }
-        }
-        if !p.exact.contains(base) {
-            if p.exact.len() < MAX_PUBLIC_ONLY {
-                p.exact.insert(base.to_string());
-                changed = true;
-            } else if !p.saturated {
-                p.saturated = true;
-                changed = true;
-            }
-        }
-        changed
-    };
-    if added {
-        let aliases: Vec<String> =
-            lock().slots.keys().filter(|key| canonical_resource(key) == base).map(|key| resource_of(key).to_string()).collect();
-        forget(base);
-        if base != url {
-            forget(url);
-        }
-        for alias in aliases {
-            forget(&alias);
-        }
-        forget_restricted_aliases(base);
-    }
+    restrict_all_to_public([url]);
 }
 
-/// Forgets the cached answers of every address whose canonical resource is `base`: the plain
-/// spelling, the anonymous one and the login-wrapped ones alike ([`forget`] compares the spelling
-/// it was given). Reads under way are kept, as [`forget`] keeps them, and [`request`] and
-/// [`peek_from`] refuse what they complete under a wider reach.
-fn forget_restricted_aliases(base: &str) {
-    let mut c = lock();
-    c.slots.retain(|key, slot| {
-        if canonical_resource(key) != base {
-            return true;
+/// [`restrict_to_public`] for every address of `urls` (a received file's): each is recorded,
+/// then their earlier reads are forgotten ([`forget_resources`]), the cached answers gone through
+/// once for all of them rather than once for each.
+pub fn restrict_all_to_public<'a>(urls: impl IntoIterator<Item = &'a str>) {
+    let mut bases = std::collections::HashSet::new();
+    let mut spellings = std::collections::HashSet::new();
+    for url in urls {
+        let base = canonical_resource(url);
+        if base.is_empty() || !record_public(base) {
+            continue;
         }
-        slot.other = None;
-        matches!(slot.entry, Entry::Pending) && !crate::mbtiles::is_tile(key)
-    });
-    c.bytes = c.slots.values().map(Slot::bytes).sum();
+        bases.insert(base.to_string());
+        spellings.insert(forgotten_as(base).to_string());
+        spellings.insert(forgotten_as(url).to_string());
+    }
+    if bases.is_empty() {
+        return;
+    }
+    // Every spelling cached of the same resource: the plain one, the anonymous one and the
+    // login-wrapped ones alike ([`forget`] compares the spelling it was given).
+    let aliases: Vec<String> = lock()
+        .slots
+        .keys()
+        .filter(|key| bases.contains(canonical_resource(key)))
+        .map(|key| forgotten_as(resource_of(key)).to_string())
+        .collect();
+    spellings.extend(aliases);
+    forget_resources(&spellings, &bases);
+}
+
+/// Records `base` (a canonical resource) as held to public internet addresses. Whether that
+/// changed what is held, so its earlier reads must be forgotten.
+fn record_public(base: &str) -> bool {
+    let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
+    let removed_named = p.named_local.remove(base);
+    if removed_named {
+        p.named_order.retain(|item| item != base);
+    }
+    let mut changed = removed_named;
+    if let Some(tpl) = PublicTemplate::parse(base)
+        && !p.templates.contains(&tpl)
+    {
+        if p.templates.len() < MAX_PUBLIC_TEMPLATES {
+            p.templates.push(tpl);
+            changed = true;
+        } else if !p.saturated {
+            p.saturated = true;
+            changed = true;
+        }
+    }
+    if !p.exact.contains(base) {
+        if p.exact.len() < MAX_PUBLIC_ONLY {
+            p.exact.insert(base.to_string());
+            changed = true;
+        } else if !p.saturated {
+            p.saturated = true;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The origin a direct warp address's base is asked under. The restriction recorded for the warp
@@ -577,9 +590,28 @@ pub fn allow_named(url: &str) {
     }
 }
 
+/// Runs `f` with every address asked for in it read only from the internet when `held` (a
+/// plugin's command: plugins reach only the internet), whatever is recorded of the address, so
+/// the requests a command derives from the address it was given (a listing, a search, a next
+/// page) are held as that address is. The hold is part of the request context
+/// ([`rustgis_data::source::remote::held_still`]): the workers that carry the context on, as they
+/// carry cancellation, are held too. Requests made later outside it follow what is recorded
+/// ([`restrict_to_public`]).
+pub fn held_to_public<T>(held: bool, f: impl FnOnce() -> T) -> T {
+    if !held {
+        return f();
+    }
+    let still = rustgis_data::source::remote::held_still(Arc::new(|| true));
+    with_optional_still(Some(still), f)
+}
+
 /// The network reach ceiling recorded for `url`: [`crate::address::Reach::Public`] when a web
-/// document named it, [`crate::address::Reach::Local`] otherwise.
+/// document named it, or while this thread's requests are [`held_to_public`],
+/// [`crate::address::Reach::Local`] otherwise.
 pub fn ceiling_for(url: &str) -> crate::address::Reach {
+    if rustgis_data::source::remote::requests_held() {
+        return crate::address::Reach::Public;
+    }
     let base = canonical_resource(url);
     if base.is_empty() {
         return crate::address::Reach::Local;
@@ -594,6 +626,17 @@ pub fn ceiling_for(url: &str) -> crate::address::Reach {
     } else {
         crate::address::Reach::Local
     }
+}
+
+/// Whether the addresses recorded as reaching only the internet ([`restrict_to_public`]) have
+/// filled their table ([`MAX_PUBLIC_ONLY`] addresses or [`MAX_PUBLIC_TEMPLATES`] templates) and
+/// this hasn't said so yet: from then on every address not recorded is read only from the
+/// internet, until the restrictions are reset. True once, for the session to say.
+pub fn take_public_only_full() -> bool {
+    let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
+    let new = p.saturated && !p.said_full;
+    p.said_full |= p.saturated;
+    new
 }
 
 /// Resets document-origin public restrictions recorded by [`restrict_to_public`] and [`allow_named`].
@@ -804,6 +847,14 @@ pub fn retry_after(error: &str) -> Option<Duration> {
     let secs: u64 = rest.strip_suffix(" s)")?.parse().ok()?;
     // Bounded as when written: a text from elsewhere (an address echoed) can't ask for years.
     Some(Duration::from_secs(secs.clamp(1, crate::failure::MAX_RETRY_AFTER)))
+}
+
+/// Whether a read failed because its connection dropped before its bytes were in, each time it was
+/// tried (see [`crate::failure::with_drops`]): the server is there, unlike one that can't be reached.
+pub(crate) fn connection_dropped(error: &str) -> bool {
+    error
+        .rsplit_once(" (the connection dropped, tries: ")
+        .is_some_and(|(_, rest)| rest.strip_suffix(')').is_some_and(|n| n.parse::<usize>().is_ok()))
 }
 
 /// How long a failed read waits before it is tried again: what its server asked for (see
@@ -1125,15 +1176,30 @@ fn resource_of(key: &str) -> &str {
 /// whose address stays the same, read again with other keys). Reads under way are kept, except an
 /// MBTiles file's tiles: it is forgotten when it may be replaced, and its old tiles mustn't stay.
 pub fn forget(url: &str) {
+    forget_resources(&std::collections::HashSet::from([forgotten_as(url).to_string()]), &std::collections::HashSet::new());
+}
+
+/// The resource [`forget`] forgets for `url`: without a download limit, and without a COG's look.
+fn forgotten_as(url: &str) -> &str {
     let url = split_download_limit(url).0;
     // PMTiles and MBTiles paths are taken whole (see `resource_of`), even with a look-like name.
     let pmtiles = url.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pmtiles"));
-    let url = if pmtiles || crate::mbtiles::check(url).is_ok() { url } else { crate::cog::split(url).0 };
+    if pmtiles || crate::mbtiles::check(url).is_ok() { url } else { crate::cog::split(url).0 }
+}
+
+/// Forgets every resource of `resources` ([`forgotten_as`]) as [`forget`] does, and every cached
+/// answer whose canonical resource is one of `bases`. The cached answers are gone through once for
+/// all of them; the archives, COG tiles and remote files of each resource are forgotten one
+/// resource at a time, each going through its own cache. Reads under way are kept, and [`request`]
+/// and [`peek_from`] refuse what they complete under a wider reach.
+fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::collections::HashSet<String>) {
     // First: a tile answered from here on is dropped, and one answered before goes with the rest.
-    crate::mbtiles::forget_archive(url);
+    for url in resources {
+        crate::mbtiles::forget_archive(url);
+    }
     let mut c = lock();
     c.slots.retain(|k, s| {
-        if resource_of(k) != url {
+        if !resources.contains(resource_of(k)) && !bases.contains(canonical_resource(k)) {
             return true;
         }
         s.other = None;
@@ -1141,12 +1207,14 @@ pub fn forget(url: &str) {
     });
     c.bytes = c.slots.values().map(Slot::bytes).sum();
     drop(c);
-    crate::pmtiles::forget_archive(url);
-    crate::cog::forget_file(url);
+    for url in resources {
+        crate::pmtiles::forget_archive(url);
+        crate::cog::forget_file(url);
+        rustgis_data::source::remote::forget_file(url);
+    }
     // Map tiles made from a service's pictures, kept only while one is missing or on its way,
     // and their plans: all are made again (those kept in the cache stay till `clear`).
     crate::warp::forget();
-    rustgis_data::source::remote::forget_file(url);
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -1530,6 +1598,8 @@ pub fn split_tail(url: &str) -> (&str, Option<u64>) {
 /// it: those pass `address::check`, which takes only `http(s)://` ones.
 pub const DOWNLOAD: &str = "rustgis-download:";
 const LIMITED_DOWNLOAD: &str = "rustgis-download-limit:";
+// A bounded Test Connection read, not a long user download, even at local reach.
+const TILE_SAMPLE: &str = "rustgis-tile-sample:";
 
 /// The most bytes a data download may have.
 pub const MAX_DOWNLOAD: usize = if cfg!(target_arch = "wasm32") { 256 << 20 } else { 512 << 20 };
@@ -1543,6 +1613,9 @@ pub fn split_download(url: &str) -> (&str, bool) {
 /// Splits a download marker, including a caller's smaller byte budget. Fetchers must enforce
 /// this limit while reading, before allocating the whole response.
 pub fn split_download_limit(url: &str) -> (&str, Option<usize>) {
+    if let Some(url) = url.strip_prefix(TILE_SAMPLE) {
+        return (url, Some(MAX_BYTES));
+    }
     if let Some(marked) = url.strip_prefix(LIMITED_DOWNLOAD)
         && let Some((limit, url)) = marked.split_once(':')
         && let Ok(limit) = limit.parse::<usize>()
@@ -1560,7 +1633,7 @@ pub fn split_download_limit(url: &str) -> (&str, Option<usize>) {
 /// ([`download_public_limited`]): its address comes from data, like a picture for the pop-up.
 /// A download the user named is not given up.
 pub fn gives_up_when_stalled(url: &str, ceiling: crate::address::Reach) -> bool {
-    split_download_limit(url).1.is_none() || ceiling == crate::address::Reach::Public
+    url.starts_with(TILE_SAMPLE) || split_download_limit(url).1.is_none() || ceiling == crate::address::Reach::Public
 }
 
 pub(crate) fn download_address(url: &str, max: usize) -> String {
@@ -1737,6 +1810,36 @@ pub fn download_detailed(url: &str, max: usize, done: DoneDetailed) {
     download_detailed_within(url, max, DOWNLOAD_TIMEOUT, &[], done);
 }
 
+/// Like [`download_detailed`], preserving the final post-redirect [`crate::address::Origin`] and
+/// observed network reach alongside the bytes: for a service's document, whose links reach only as
+/// far as it did.
+pub fn download_detailed_with_origin(url: &str, max: usize, done: DoneFetchedDetailed) {
+    download_fetched_reaching(url, max, DOWNLOAD_TIMEOUT, &[], Reaching::Any, done);
+}
+
+/// Like [`download_within`], preserving the final post-redirect [`crate::address::Origin`] and
+/// observed network reach alongside the bytes.
+pub fn download_within_with_origin(url: &str, max: usize, timeout: std::time::Duration, done: FetchedDone) {
+    download_fetched_reaching(url, max, timeout, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.message))));
+}
+
+/// Like [`download_limited`], connecting no wider than `ceiling` and giving up after `timeout`
+/// natively (the usual download's when none), preserving the final post-redirect
+/// [`crate::address::Origin`] and observed network reach alongside the bytes: a paged read's
+/// next page is held to where the page before it was read, without recording its address
+/// ([`restrict_to_public`]).
+pub fn download_limited_reaching_with_origin(
+    url: &str,
+    max: usize,
+    timeout: Option<std::time::Duration>,
+    ceiling: crate::address::Reach,
+    done: FetchedDone,
+) {
+    let reaching = if ceiling == crate::address::Reach::Public { Reaching::Public } else { Reaching::Any };
+    let timeout = timeout.unwrap_or(DOWNLOAD_TIMEOUT);
+    download_fetched_reaching(url, max, timeout, &[], reaching, Box::new(move |r| done(r.map_err(|f| f.message))));
+}
+
 /// Like [`download`], preserving the final post-redirect [`crate::address::Origin`] and observed
 /// network reach alongside the downloaded bytes.
 pub fn download_with_origin(url: &str, done: FetchedDone) {
@@ -1785,7 +1888,8 @@ enum Reaching {
     Public,
 }
 
-type DoneFetchedDetailed = Box<dyn FnOnce(Result<Fetched, Failure>) + Send>;
+/// Called once with a download's bytes and where they came from, or what is known of its failure.
+pub type DoneFetchedDetailed = Box<dyn FnOnce(Result<Fetched, Failure>) + Send>;
 
 /// Like [`download_detailed`], giving up after `timeout` natively; a status in `omit` isn't
 /// recorded as a failure.
@@ -1869,6 +1973,13 @@ pub fn download_blocking_limited(url: &str, max: usize) -> Result<Vec<u8>, Strin
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download_blocking_omitting(url: &str, omit: &'static [u16]) -> Result<Vec<u8>, String> {
     download_blocking_omitting_within(url, MAX_DOWNLOAD, BLOCKING_TIMEOUT, omit).map_err(large_file_hint)
+}
+
+/// [`download_blocking_omitting`] reaching no wider than `ceiling` (a file of a store, within the
+/// store's reach), nor than [`ceiling_for`] its own address.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn download_blocking_omitting_at(url: &str, omit: &'static [u16], ceiling: crate::address::Reach) -> Result<Vec<u8>, String> {
+    download_blocking_with_origin_within(url, MAX_DOWNLOAD, BLOCKING_TIMEOUT, omit, ceiling).map(|f| f.bytes).map_err(large_file_hint)
 }
 
 /// A waited-for download's error, with where a large file goes instead when it timed out.
@@ -2129,6 +2240,16 @@ pub fn prepare_get(url: &str) -> Result<crate::s3::Prepared, String> {
         });
     }
     crate::s3::prepare(url)
+}
+
+/// Fetches one uncached test tile with the tile byte limit and browser stall timeout.
+/// The address can be local when entered by the user, like other connection tests.
+pub fn fetch_tile_sample(url: &str, done: Done) {
+    if let Err(e) = crate::address::check_reach(url, ceiling_for(url)) {
+        done(Err(e));
+        return;
+    }
+    fetch_bytes(format!("{TILE_SAMPLE}{url}"), done, &[404]);
 }
 
 /// Fetches an address's bytes, uncached (through the browser's fetcher, or the worker threads).
@@ -2449,8 +2570,10 @@ mod native {
     //! A tile costs one or two round trips plus the server's own time (Esri's World Imagery
     //! Wayback answers every tile with a redirect first), and the connections stay open between
     //! tiles, so fetching is bound by latency: how many requests are under way at once. Each
-    //! server gets up to [`PER_HOST`] of them (OpenStreetMap's tile servers [`PER_HOST_OSM`]), and
-    //! the workers share one agent, so a server never sees more open connections than that.
+    //! server gets up to [`PER_HOST`] of them (OpenStreetMap's tile servers [`PER_HOST_OSM`],
+    //! each of CDSE's data servers [`crate::copernicus::PER_HOST`], the connections its quota gives
+    //! a general account), and the workers share one agent, so a server never sees more open
+    //! connections than that.
 
     use std::collections::HashMap;
     use std::sync::{Condvar, Mutex, OnceLock};
@@ -2460,6 +2583,57 @@ mod native {
     use super::{Capture, DROPPED, Done, Fetched, FetchedDone, MAX_BYTES};
     use crate::address::{Origin, Reach};
     use crate::failure::{Failure, Reason};
+
+    /// Runs `work` on a thread of its own, handing it `done`. When the system refuses a thread,
+    /// `done` hears `refused` (given why) instead, so the caller is answered either way.
+    fn answer_on_own_thread<T: 'static>(
+        done: Box<dyn FnOnce(T) + Send>,
+        refused: impl FnOnce(String) -> T,
+        work: impl FnOnce(Box<dyn FnOnce(T) + Send>) + Send + 'static,
+    ) {
+        let spawn = |work| std::thread::Builder::new().name("rustgis-request".into()).spawn(work).map(drop);
+        answer_on_own_thread_with(spawn, done, refused, work);
+    }
+
+    /// [`answer_on_own_thread`], its thread started by `spawn`, which a test can make refuse.
+    fn answer_on_own_thread_with<T: 'static>(
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+        done: Box<dyn FnOnce(T) + Send>,
+        refused: impl FnOnce(String) -> T,
+        work: impl FnOnce(Box<dyn FnOnce(T) + Send>) + Send + 'static,
+    ) {
+        let held = std::sync::Arc::new(Mutex::new(Some(done)));
+        let given = held.clone();
+        let spawned = spawn(Box::new(move || {
+            let done = given.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(done) = done {
+                work(done);
+            }
+        }));
+        if let Err(e) = spawned {
+            let done = held.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(done) = done {
+                done(refused(format!("the system refused a thread for the request ({e})")));
+            }
+        }
+    }
+
+    /// A thread the system refuses for a request answers its `done` with the refusal, the request
+    /// unsent.
+    #[cfg(test)]
+    #[test]
+    fn a_refused_thread_answers_the_request_with_the_refusal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let heard: std::sync::Arc<Mutex<Option<Result<(), String>>>> = std::sync::Arc::default();
+        let (h, sent) = (heard.clone(), std::sync::Arc::new(AtomicBool::new(false)));
+        let s = sent.clone();
+        let done: Box<dyn FnOnce(Result<(), String>) + Send> = Box::new(move |r| *h.lock().unwrap() = Some(r));
+        let refuse = |_| Err(std::io::Error::other("no threads left"));
+        answer_on_own_thread_with(refuse, done, Err, move |_| s.store(true, Ordering::Relaxed));
+        let heard = heard.lock().unwrap().take();
+        assert!(heard.is_some_and(|r| r.is_err_and(|e| e.contains("no threads left"))));
+        assert!(!sent.load(Ordering::Relaxed));
+    }
 
     /// Fetches under way at once, over all servers: two servers at their cap.
     const WORKERS: usize = 2 * PER_HOST;
@@ -2500,6 +2674,7 @@ mod native {
     /// The server an address is fetched from (`host[:port]`, lowercase), or `""` for a local
     /// read, which no server limits.
     pub(super) fn host(url: &str) -> String {
+        let (url, _) = super::split_download_limit(url);
         if crate::mbtiles::is_tile(url) || url.starts_with(LOCAL) {
             return String::new();
         }
@@ -2507,9 +2682,7 @@ mod native {
             return String::new();
         };
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let authority = rest.get(..end).unwrap_or(rest);
-        // Credentials in the address aren't part of the server.
-        authority.rsplit_once('@').map_or(authority, |(_, h)| h).to_ascii_lowercase()
+        crate::schedule::server(rest.get(..end).unwrap_or(rest))
     }
 
     /// How many fetches may be under way at once from `host`.
@@ -2519,6 +2692,8 @@ mod native {
             WORKERS
         } else if name == "tile.openstreetmap.org" || name.ends_with(".tile.openstreetmap.org") {
             PER_HOST_OSM
+        } else if crate::copernicus::has_quota(name) {
+            crate::copernicus::PER_HOST
         } else {
             PER_HOST
         }
@@ -2577,7 +2752,12 @@ mod native {
 
     /// Workers share this agent's checked connections and bounded idle pool.
     pub(super) fn agent() -> ureq::Agent {
-        let config = config_builder(std::time::Duration::from_secs(30))
+        agent_with(std::time::Duration::from_secs(30))
+    }
+
+    /// An agent of the workers' kind with `timeout` for a whole request.
+    fn agent_with(timeout: std::time::Duration) -> ureq::Agent {
+        let config = config_builder(timeout)
             // The workers share the agent: keep a connection open for each fetch a server
             // may have under way, so the next tile doesn't connect again.
             .max_idle_connections_per_host(PER_HOST)
@@ -2590,6 +2770,26 @@ mod native {
     fn shared_agent() -> &'static ureq::Agent {
         static A: OnceLock<ureq::Agent> = OnceLock::new();
         A.get_or_init(agent)
+    }
+
+    /// A range read of more than this many bytes is a big tile (a cloud-optimised GeoTIFF's are
+    /// often 2 to 8 MB), which a slow server needs longer than a map tile's 30 seconds for.
+    const LONG_RANGE: u64 = 1 << 20;
+
+    /// The agent the workers read `url` with: the shared one, or for a range of more than
+    /// [`LONG_RANGE`] bytes the one with [`super::LONG_READ`] to spend, as a window waits for it. A
+    /// server that sends nothing is still given up on then (ureq 3 has no idle timeout). Each agent
+    /// has its own connections, as `download_agent`'s do.
+    pub(super) fn worker_agent(url: &str, ceiling: Reach) -> &'static ureq::Agent {
+        static LONG: OnceLock<ureq::Agent> = OnceLock::new();
+        static LONG_PUBLIC: OnceLock<ureq::Agent> = OnceLock::new();
+        let long = super::split_range(url).1.is_some_and(|(a, b)| b.saturating_sub(a) >= LONG_RANGE);
+        match (ceiling == Reach::Public, long) {
+            (false, false) => shared_agent(),
+            (true, false) => shared_public_agent(),
+            (false, true) => LONG.get_or_init(|| agent_with(super::LONG_READ)),
+            (true, true) => LONG_PUBLIC.get_or_init(|| public_agent(super::LONG_READ)),
+        }
     }
 
     /// An agent for downloads, which may take minutes.
@@ -2949,7 +3149,12 @@ mod native {
         }
         let capture = Capture::current();
         let still = super::current_still();
-        std::thread::spawn(move || {
+        // Refused a thread: the file is read without asking, as past the limit.
+        let refused = |_| {
+            HEADS.fetch_sub(1, Relaxed);
+            Ok(super::Head::default())
+        };
+        answer_on_own_thread(done, refused, move |done| {
             super::with_optional_still(still, || {
                 let _scope = capture.enter();
                 let r = super::check_current()
@@ -3060,7 +3265,7 @@ mod native {
     pub(super) fn post_fetched(url: String, body: String, ceiling: Reach, done: FetchedDone) {
         let capture = Capture::current();
         let still = super::current_still();
-        std::thread::spawn(move || {
+        answer_on_own_thread(done, Err, move |done| {
             super::with_optional_still(still, || {
                 let _scope = capture.enter();
                 let timeout = std::time::Duration::from_secs(60);
@@ -3153,17 +3358,21 @@ mod native {
         let capture = Capture::current();
         let still = super::current_still();
         let progress = super::current_progress();
-        std::thread::spawn(move || {
-            super::with_optional_still(still, || {
-                super::with_progress(progress, || {
-                    let _scope = capture.enter();
-                    let r = super::check_current()
-                        .map_err(Failure::from)
-                        .and_then(|_| get_fetched_omitting(&download_agent(timeout), &url, omit));
-                    done(r);
+        answer_on_own_thread(
+            done,
+            |why| Err(Failure::from(why)),
+            move |done| {
+                super::with_optional_still(still, || {
+                    super::with_progress(progress, || {
+                        let _scope = capture.enter();
+                        let r = super::check_current()
+                            .map_err(Failure::from)
+                            .and_then(|_| get_fetched_omitting(&download_agent(timeout), &url, omit));
+                        done(r);
+                    })
                 })
-            })
-        });
+            },
+        );
     }
 
     /// Like [`download_fetched_within`], connecting only to internet addresses ([`public_agent`]).
@@ -3181,25 +3390,28 @@ mod native {
         let capture = Capture::current();
         let still = super::current_still();
         let progress = super::current_progress();
-        std::thread::spawn(move || {
-            super::with_optional_still(still, || {
-                super::with_progress(progress, || {
-                    let _scope = capture.enter();
-                    let r = super::check_current().map_err(Failure::from).and_then(|_| {
-                        fetch_answer(&public_agent(timeout), &url, Reach::Public, true, omit).map(|mut f| {
-                            f.origin = f.origin.narrow_reach(Reach::Public);
-                            f
-                        })
-                    });
-                    done(r);
+        answer_on_own_thread(
+            done,
+            |why| Err(Failure::from(why)),
+            move |done| {
+                super::with_optional_still(still, || {
+                    super::with_progress(progress, || {
+                        let _scope = capture.enter();
+                        let r = super::check_current().map_err(Failure::from).and_then(|_| {
+                            fetch_answer(&public_agent(timeout), &url, Reach::Public, true, omit).map(|mut f| {
+                                f.origin = f.origin.narrow_reach(Reach::Public);
+                                f
+                            })
+                        });
+                        done(r);
+                    })
                 })
-            })
-        });
+            },
+        );
     }
 
     /// Dispatches each queued read through the pool matching its inherited IP ceiling.
     fn work() {
-        let agent = shared_agent();
         let q = queue();
         loop {
             let (url, done, host, capture, omit, still, ceiling) = {
@@ -3217,8 +3429,7 @@ mod native {
             let _scope = capture.enter();
             let result = super::with_optional_still(still.clone(), || {
                 super::check_current()?;
-                fetch_answer(if ceiling == Reach::Public { shared_public_agent() } else { agent }, &url, ceiling, false, omit)
-                    .map_err(|f| f.message)
+                fetch_answer(worker_agent(&url, ceiling), &url, ceiling, false, omit).map_err(|f| f.message)
             });
             {
                 let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -3293,6 +3504,42 @@ mod native {
     /// The User-Agent every request goes with.
     const USER_AGENT: &str = concat!("RustGIS/", env!("CARGO_PKG_VERSION"), " (+https://rustgis.app)");
 
+    /// How long a range whose connection dropped before its bytes were in waits before each next
+    /// try (#2886): some servers drop a share of the connections they are offered, and one drop
+    /// would fail the whole window, file header or archive the range is for.
+    const DROP_WAITS: [std::time::Duration; 4] = [
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(2),
+    ];
+    /// No try starts later than this after the range was first asked for, so a server slow to drop
+    /// its connections adds at most this to the agent's own time limit.
+    const DROP_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Whether `e` says the other side dropped the connection: while it was made secure, after the
+    /// request went, or before the whole body came. Not one refused, timed out or never found,
+    /// which asking again at once wouldn't change.
+    fn dropped(e: &std::io::Error) -> bool {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+        matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof)
+    }
+
+    /// Waits `wait` out, or stops once the request is no longer wanted. A queued fetch keeps its
+    /// place at its server meanwhile, so a server that drops connections isn't asked for more at
+    /// once while it does.
+    fn pause(wait: std::time::Duration) -> Result<(), String> {
+        let end = std::time::Instant::now() + wait;
+        loop {
+            super::check_current()?;
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+        }
+    }
+
     /// A request that never got an answer: what kind of failure, for the user (#509).
     fn unanswered(e: ureq::Error) -> Failure {
         let reason = match &e {
@@ -3361,6 +3608,14 @@ mod native {
         len.trim().parse::<u64>().ok().filter(|len| *len > 0)
     }
 
+    /// The octets a `Content-Range` header says an answer holds (`bytes 200-299/1000`: 200 and
+    /// 299); none when it can't be read.
+    pub(super) fn content_range_span(header: &str) -> Option<(u64, u64)> {
+        let span = header.trim().strip_prefix("bytes")?.trim_start().split('/').next()?;
+        let (a, b) = span.split_once('-')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }
+
     /// The sign-ins' tokens a hop to `at` carries, as (header, value, whether a refusal must be
     /// status-only): none for a `bare` request (signed for S3, or read anonymously, as a plugin's
     /// `host.fetch` is), at any hop.
@@ -3405,7 +3660,9 @@ mod native {
     /// `omit` is an expected answer: its failure isn't recorded, only noted once per server. A
     /// request carrying a login is recorded by its plain address and scrubbed text only
     /// ([`RequestDiagnostics::failed`]). `agent` must already enforce `initial` in its resolver;
-    /// the worker selects that pool before dispatch. Redirects can only narrow it further.
+    /// the worker selects that pool before dispatch. Redirects can only narrow it further. A range
+    /// whose connection drops is asked for again from the start ([`DROP_WAITS`]), what came of it
+    /// thrown away: its login and whether it is still wanted are checked again each time.
     pub(super) fn fetch_answer(
         agent: &ureq::Agent,
         url: &str,
@@ -3426,12 +3683,20 @@ mod native {
         omit: &'static [u16],
     ) -> Result<Fetched, Failure> {
         use std::io::Read;
+        // Kept over the tries of a dropped range: once any try carried a login, what comes back is
+        // scrubbed, as after a single try that did.
         let mut carried_login = false;
         // Local file failures are not network traffic.
         let local = crate::mbtiles::is_tile(url) || url.starts_with(LOCAL);
         let mut diagnostics = super::RequestDiagnostics::new(url, "GET");
         diagnostics.omit_statuses(omit);
-        let answer = (|| -> Result<Fetched, Failure> {
+        let dropped_now = std::cell::Cell::new(false);
+        // A body that didn't come whole.
+        let cut = |e: std::io::Error| {
+            dropped_now.set(dropped(&e));
+            Failure::from(e.to_string())
+        };
+        let mut attempt = || -> Result<Fetched, Failure> {
             super::check_current()?;
             if crate::mbtiles::is_tile(url) {
                 return crate::mbtiles::read_local(url).map(|bytes| Fetched { bytes, origin: Origin::named(url) }).map_err(Failure::from);
@@ -3498,7 +3763,10 @@ mod native {
                 };
                 // Recheck the original binding even after redirects dropped its credentials.
                 crate::logins::check(url).map_err(str::to_string)?;
-                let (mut resp, reached) = connected(|| req.call()).map_err(unanswered)?;
+                let (mut resp, reached) = connected(|| req.call()).map_err(|e| {
+                    dropped_now.set(matches!(&e, ureq::Error::Io(io) if dropped(io)));
+                    unanswered(e)
+                })?;
                 ceiling = ceiling.min(reached);
                 let status = resp.status().as_u16();
                 diagnostics.answered(status);
@@ -3607,6 +3875,15 @@ mod native {
             {
                 return Err(rustgis_data::diagnostics::message_with_address(url, super::NO_RANGES).into());
             }
+            // A range answered (206) with other octets than asked for: never read as the range. An
+            // answer may end sooner (the file's end), never start elsewhere or run past the range.
+            if let Some((a, b)) = range.filter(|_| !whole)
+                && let Some((from, to)) = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(content_range_span)
+                && (from != a || to > b)
+            {
+                let why = format!("the server answered octets {from}-{to}, not the {a}-{b} asked for");
+                return Err(rustgis_data::diagnostics::message_with_address(url, &why).into());
+            }
             let mut buf = Vec::new();
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status().as_u16()).into());
@@ -3619,7 +3896,7 @@ mod native {
                 Wanted::part(resp.body_mut().with_config().limit(limit.saturating_add(1)).reader())
                     .take(limit)
                     .read_to_end(&mut buf)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(cut)?;
                 if buf.len() as u64 > n {
                     return Err(rustgis_data::diagnostics::message_with_address(url, super::NO_RANGES).into());
                 }
@@ -3633,7 +3910,7 @@ mod native {
             Wanted::new(resp.body_mut().with_config().limit(max as u64 + 2).reader(), total)
                 .take(max as u64 + 1)
                 .read_to_end(&mut buf)
-                .map_err(|e| e.to_string())?;
+                .map_err(cut)?;
             if buf.len() > max {
                 return Err(format!("larger than {max} bytes").into());
             }
@@ -3644,7 +3921,27 @@ mod native {
                 buf.truncate(usize::try_from(b - a + 1).unwrap_or(usize::MAX));
             }
             Ok(Fetched { bytes: buf, origin })
-        })();
+        };
+        let (plain, tail) = super::split_tail(super::split_download_limit(url).0);
+        let ranged = tail.is_some() || super::split_range(plain).1.is_some();
+        let asked = std::time::Instant::now();
+        let mut drops = 0;
+        let answer = loop {
+            dropped_now.set(false);
+            let mut failure = match attempt() {
+                Err(failure) if ranged && dropped_now.get() => failure,
+                answer => break answer,
+            };
+            let wait = DROP_WAITS.get(drops).filter(|w| asked.elapsed() + **w <= DROP_WITHIN);
+            drops += 1;
+            let Some(wait) = wait else {
+                failure.message = crate::failure::with_drops(&failure.message, drops);
+                break Err(failure);
+            };
+            if let Err(e) = pause(*wait) {
+                break Err(e.into());
+            }
+        };
         let result = if local { answer } else { diagnostics.record(answer) };
         let result = crate::logins::check(super::resource_of(url)).map_err(Failure::from).and(result);
         result.map_err(|mut f| {
@@ -3698,6 +3995,7 @@ mod native {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4056,6 +4354,84 @@ mod tests {
 
     fn network_records(history: &rustgis_data::diagnostics::History, url: &str) -> Vec<rustgis_data::diagnostics::Record> {
         history.records().into_iter().filter(|record| record.network.as_ref().is_some_and(|network| network.url == url)).collect()
+    }
+
+    /// A range of more than 1 MiB is a big tile, which a slow server needs longer than a map
+    /// tile's 30 seconds for (#2570): the workers read it with the agent that has the long wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_range_of_more_than_1_mib_is_read_with_the_long_timeout() {
+        use crate::address::Reach;
+        use std::time::Duration;
+        let _turn = turn();
+        let (short, long) = (Some(Duration::from_secs(30)), Some(super::LONG_READ));
+        let wait = |url: &str, ceiling| native::worker_agent(url, ceiling).config().timeouts().global;
+        for ceiling in [Reach::Local, Reach::Public] {
+            for small in [
+                "https://example.org/a.tif",
+                "https://example.org/a.tif#rustgis-range=0-99",
+                "https://example.org/a.tif#rustgis-range=0-1048575",
+                "https://example.org/a.tif#rustgis-tail=2000000",
+                "https://example.org/a.tif#rustgis-range=9-1",
+                "https://example.org/a.tif#rustgis-range=x-y",
+            ] {
+                assert_eq!(wait(small, ceiling), short, "{small}");
+            }
+            for big in [
+                "https://example.org/a.tif#rustgis-range=0-1048576",
+                "https://example.org/a.tif#rustgis-range=5000000000-5003750013",
+                "https://example.org/a.tif#rustgis-range=0-18446744073709551615",
+            ] {
+                assert_eq!(wait(big, ceiling), long, "{big}");
+            }
+        }
+        let (local, public) = (
+            native::worker_agent("https://example.org/a.tif", Reach::Local),
+            native::worker_agent("https://example.org/a.tif", Reach::Public),
+        );
+        let (long_local, long_public) = (
+            native::worker_agent("https://example.org/a.tif#rustgis-range=0-2097151", Reach::Local),
+            native::worker_agent("https://example.org/a.tif#rustgis-range=0-2097151", Reach::Public),
+        );
+        let agents = [local, public, long_local, long_public];
+        for (i, a) in agents.iter().enumerate() {
+            for b in agents.iter().skip(i + 1) {
+                assert!(!std::ptr::eq(*a, *b), "each pool has its own agent");
+            }
+        }
+        assert!(std::ptr::eq(long_local, native::worker_agent("https://example.org/b.tif#rustgis-range=0-4194303", Reach::Local)));
+    }
+
+    /// A big range comes back through the real worker and the long agent, a small one through the
+    /// short agent, from a server that sends its body in two pieces.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_big_range_from_a_server_that_sends_it_in_pieces_is_read() {
+        use std::io::Write;
+        let _turn = turn();
+        for len in [1usize << 21, 20_000] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                assert!(request.to_ascii_lowercase().contains(&format!("range: bytes=0-{}", len - 1)), "{request}");
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/9999999\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+                    len - 1
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&vec![7u8; len / 2]).unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200)); // test-wait: a server sending its body in pieces
+                stream.write_all(&vec![7u8; len - len / 2]).unwrap();
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            native::fetch(format!("{base}/big.tif#rustgis-range=0-{}", len - 1), Box::new(move |result| tx.send(result).unwrap()), &[]);
+            let bytes = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
+            assert_eq!(bytes.len(), len);
+            server.join().unwrap();
+        }
     }
 
     /// Exercise the worker used for tiles, styles, services and remote data ranges, without
@@ -4508,11 +4884,12 @@ mod tests {
     /// download the user named, with or without a smaller budget, is not.
     #[test]
     fn only_downloads_the_user_named_wait_out_a_stall() {
+        use crate::address::Reach;
         let _turn = turn();
         let handed = Arc::new(Mutex::new(Vec::new()));
         let sent = handed.clone();
-        set_fetcher_with_origin(move |url, ceiling, done, _| {
-            sent.lock().unwrap().push(gives_up_when_stalled(&url, ceiling));
+        set_fetcher_with_origin(move |url, ceiling, done, omit| {
+            sent.lock().unwrap().push((gives_up_when_stalled(&url, ceiling), split_download_limit(&url).1, ceiling, omit));
             done(Err("not fetched".into()));
         });
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -4526,10 +4903,19 @@ mod tests {
         download_public_limited(url, 1024, answered());
         download_limited(url, 1024, answered());
         download(url, answered());
-        for _ in 0..3 {
+        fetch_tile_sample(url, answered());
+        for _ in 0..4 {
             rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         }
-        assert_eq!(*handed.lock().unwrap(), [true, false, false]);
+        assert_eq!(
+            *handed.lock().unwrap(),
+            [
+                (true, Some(1024), Reach::Public, &[][..]),
+                (false, Some(1024), Reach::Local, &[][..]),
+                (false, Some(MAX_DOWNLOAD), Reach::Local, &[][..]),
+                (true, Some(MAX_BYTES), Reach::Local, &[404][..]),
+            ]
+        );
         assert!(gives_up_when_stalled("https://tiles.example/1/2/3.png", crate::address::Reach::Local));
     }
 
@@ -5954,6 +6340,7 @@ Connection: close
             layers: vec![],
             style_layers: String::new(),
             hidden_layers: vec![],
+            nearest: false,
         };
         let mut resolved = None;
         for _ in 0..200 {
@@ -6183,6 +6570,7 @@ Connection: close
                 layers: Vec::new(),
                 style_layers: String::new(),
                 hidden_layers: Vec::new(),
+                nearest: false,
             };
             let Resolve::Ready(resolved) = crate::source::resolve(&spec) else { panic!("the cached document must resolve") };
             if kind == Kind::Style {
@@ -6783,6 +7171,10 @@ Connection: close
         assert_eq!(native::host("http://127.0.0.1:8080/a?b#c"), "127.0.0.1:8080");
         assert_eq!(native::host("https://user:pw@example.org"), "example.org");
         assert_eq!(native::host(&format!("{DOWNLOAD}https://example.org/x")), "example.org");
+        let origin = "https://tile.openstreetmap.org";
+        let tile = format!("{origin}/0/0/0.png");
+        let bound = rustgis_data::login_address::bind("0123456789abcdef", origin, &tile).unwrap();
+        assert_eq!(native::host(&format!("{TILE_SAMPLE}{bound}")), "tile.openstreetmap.org");
         assert_eq!(native::host("https://example.org/a.pmtiles#rustgis-range=0-9"), "example.org");
         assert_eq!(native::host("mbtiles:/data/a.mbtiles/1/2/3"), "");
         assert_eq!(native::host("not an address"), "");
@@ -6790,12 +7182,103 @@ Connection: close
         assert!(native::cap("tile.openstreetmap.org") < native::cap("example.org"));
         assert_eq!(native::cap("a.tile.openstreetmap.org"), native::cap("tile.openstreetmap.org"));
         assert!(native::cap("") >= native::cap("example.org"));
+        // Copernicus Data Space's data servers get an account's quota; its catalog has none.
+        for host in ["download", "zipper", "eodata"] {
+            assert_eq!(native::cap(&format!("{host}.dataspace.copernicus.eu:443")), 4);
+        }
+        assert_eq!(native::cap("stac.dataspace.copernicus.eu"), native::cap("example.org"));
+        assert_eq!(native::cap("download.dataspace.copernicus.eu.example.org"), native::cap("example.org"));
+        // An absolute name (a trailing dot) is its server, as the token is sent to it (#2886).
+        let absolute = "https://Download.Dataspace.Copernicus.eu./a.tif";
+        assert!(crate::copernicus::is_data_host(absolute));
+        assert_eq!(native::host(absolute), "download.dataspace.copernicus.eu");
+        assert_eq!(native::host("http://example.org.:8080/a"), "example.org:8080");
         // The newest job whose server has room.
         let full = native::cap("a.org");
         let active: HashMap<String, usize> = [("a.org".to_string(), full)].into();
         assert_eq!(native::pick(&["b.org", "a.org", "b.org", "a.org"], &active), Some(2));
         assert_eq!(native::pick(&["a.org", "a.org"], &active), None);
         assert_eq!(native::pick(&["a.org"], &HashMap::new()), Some(0));
+    }
+
+    /// A server that drops its first `drops` connections once their request is in and `cut` is
+    /// sent, then answers with `answer`, and how many requests it has had.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn serve_after_drops(drops: usize, cut: &'static str, answer: &'static str) -> (String, Arc<AtomicUsize>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = read_request(&mut stream);
+                let sent = if n.fetch_add(1, Ordering::SeqCst) < drops { cut } else { answer };
+                let _ = stream.write_all(sent.as_bytes());
+            }
+        });
+        (base, asked)
+    }
+
+    /// A range whose connection drops before its answer, or before its whole body, is asked for
+    /// again (#2886); a refusal, a connection refused and a request for a whole address aren't.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_range_whose_connection_drops_is_asked_for_again() {
+        const PART: &str =
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/9\r\nContent-Length: 4\r\nConnection: close\r\n\r\nrust";
+        let agent = native::agent();
+        // The start of `PART`, two of its four bytes in.
+        const CUT: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/9\r\nContent-Length: 4\r\nConnection: close\r\n\r\nru";
+        for cut in ["", CUT] {
+            let (base, asked) = serve_after_drops(2, cut, PART);
+            assert_eq!(native::get(&agent, &format!("{base}/a{RANGE}0-3"), &[]).unwrap(), b"rust");
+            assert_eq!(asked.load(Ordering::SeqCst), 3);
+            let (base, asked) = serve_after_drops(1, cut, PART);
+            assert_eq!(native::get(&agent, &format!("{base}/a{TAIL}4"), &[]).unwrap(), b"rust");
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+        }
+
+        let (base, asked) = serve_after_drops(1, "", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let e = native::get(&agent, &format!("{base}/a"), &[]).unwrap_err();
+        assert!(!connection_dropped(&e), "{e}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let (base, asked) = serve_after_drops(0, "", "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(native::get(&agent, &format!("{base}/a{RANGE}0-3"), &[]).unwrap_err(), "http status: 503");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = native::get(&agent, &format!("http://{closed}/a{RANGE}0-3"), &[]).unwrap_err();
+        assert!(!connection_dropped(&e), "{e}");
+    }
+
+    /// A range dropped every time fails after its tries, saying so; one no longer wanted stops
+    /// waiting for its next try.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_range_always_dropped_fails_after_its_tries() {
+        let agent = native::agent();
+        let (base, asked) = serve_after_drops(usize::MAX, "", "");
+        let url = format!("{base}/a{RANGE}0-3");
+        let e = native::get_detailed(&agent, &url).unwrap_err();
+        assert!(e.message.ends_with(" (the connection dropped, tries: 5)") && connection_dropped(&e.message), "{}", e.message);
+        assert_eq!(e.reason, crate::failure::Reason::Unreachable);
+        assert_eq!(asked.load(Ordering::SeqCst), 5);
+
+        let (base, asked) = serve_after_drops(usize::MAX, "", "");
+        let seen = asked.clone();
+        let still: Still = Arc::new(move || seen.load(Ordering::SeqCst) < 2);
+        let e = with_still(still, || native::get(&agent, &format!("{base}/a{RANGE}0-3"), &[])).unwrap_err();
+        assert!(!connection_dropped(&e), "{e}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn only_a_dropped_connection_is_read_back_as_one() {
+        assert!(connection_dropped("https://example.org/a.tif: io: Peer disconnected (the connection dropped, tries: 5)"));
+        for e in ["io: Peer disconnected", "http status: 503 (retry after 30 s)", "x (the connection dropped, tries: many)", ""] {
+            assert!(!connection_dropped(e), "{e}");
+        }
     }
 
     /// Many tiles from one server are fetched more than 8 at a time (the old pool), and never
@@ -7562,6 +8045,37 @@ Connection: close
         assert_eq!(ceiling_for(tif), crate::address::Reach::Local);
     }
 
+    /// While a thread's requests are held to the internet (a plugin's command), an address with
+    /// nothing recorded of it, as a listing or search derived from the one given, is read only
+    /// from the internet: one on this computer is refused, and read again once the hold ends.
+    #[test]
+    fn a_held_thread_reads_only_from_the_internet() {
+        let _turn = turn();
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string();
+        let base = serve(vec![ok.clone(), ok]);
+        let derived = format!("{base}/api/collections");
+        assert_eq!(ceiling_for(&derived), crate::address::Reach::Local);
+        let held = held_to_public(true, || {
+            held_to_public(false, || assert_eq!(ceiling_for(&derived), crate::address::Reach::Public, "nested, still held"));
+            // A worker carrying the request context on, as readers carry cancellation, is held.
+            let context = current_still();
+            let worker = derived.clone();
+            let ceiling = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || with_optional_still(context, || ceiling_for(&worker)))
+                    .unwrap()
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(ceiling, crate::address::Reach::Public, "a worker carrying the context");
+            download_blocking(&derived)
+        });
+        let e = held.unwrap_err();
+        assert!(e.contains("local network"), "{e}");
+        assert_eq!(ceiling_for(&derived), crate::address::Reach::Local, "the hold ends with it");
+        assert_eq!(download_blocking(&derived).unwrap(), b"ok");
+    }
+
     /// A read begun while its resource could reach the local network, and answered after a web
     /// document restricted it to public addresses, is not kept for a public read (#2055).
     #[test]
@@ -7595,12 +8109,15 @@ Connection: close
         let first_tpl = "https://dated.example/{YYYY}/{MM}/{DD}.tif";
         restrict_to_public(first_exact);
         restrict_to_public(first_tpl);
+        assert!(!take_public_only_full(), "nothing to say before the table fills");
         for i in 0..(MAX_PUBLIC_TEMPLATES + 8) {
             restrict_to_public(&format!("https://t{i}.example/{{z}}/{{x}}/{{y}}.png"));
         }
         for i in 0..(MAX_PUBLIC_ONLY + 8) {
             restrict_to_public(&format!("https://e.example/asset-{i}.tif"));
         }
+        assert!(take_public_only_full(), "a full table is said");
+        assert!(!take_public_only_full(), "once");
         assert_eq!(ceiling_for(first_exact), crate::address::Reach::Public);
         assert_eq!(ceiling_for("https://dated.example/2025/01/15.tif"), crate::address::Reach::Public);
         assert_eq!(ceiling_for("https://unseen.example/other.tif"), crate::address::Reach::Public, "saturated table fails closed");

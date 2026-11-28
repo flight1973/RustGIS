@@ -238,15 +238,13 @@ pub fn read(provider: &str, datasource: &str, dir: &str) -> Source {
             // any, runs to the end.
             let (head, sql) = datasource.rsplit_once(" sql=").unwrap_or((datasource, ""));
             let subset = Some(sql.trim().to_string()).filter(|q| !q.is_empty());
-            let kv = conninfo(head);
             // What QGIS always writes and RustGIS reads or needn't.
             const READ_OR_HARMLESS: [&str; 7] = ["dbname", "table", "key", "srid", "type", "estimatedmetadata", "checkPrimaryKeyUnicity"];
-            let ignored = kv
-                .iter()
-                .filter(|(k, _)| !READ_OR_HARMLESS.iter().any(|r| r.eq_ignore_ascii_case(k)))
-                .take(32)
-                .map(|(k, v)| noted_option(&format!("{k}={v}")))
-                .collect();
+            let harmless = |k: &str| READ_OR_HARMLESS.iter().any(|r| r.eq_ignore_ascii_case(k));
+            // Options past the 100 pairs read are counted with those not named (the table is read
+            // from the text itself).
+            let (kv, past, _) = conninfo_counted(head, |k| !harmless(k));
+            let ignored = named_options(kv.iter().filter(|(k, _)| !harmless(k)).map(|(k, v)| noted_option(&format!("{k}={v}"))), past);
             match (kv.iter().find(|(k, _)| k == "dbname"), table_of(head)) {
                 (Some((_, db)), Some(t)) => Source::File { path: absolute(db, dir), layer: Some(t), subset, ignored },
                 _ => Source::Other { provider: provider.into() },
@@ -516,22 +514,49 @@ fn file(datasource: &str, dir: &str) -> Source {
     let mut parts = datasource.split('|');
     let path = parts.next().unwrap_or_default().trim();
     let (mut layer, mut subset, mut ignored) = (None, None, Vec::new());
-    // Every part is read for the layer and the filter; at most 32 others are kept for the note.
+    // Every part is read for the layer and the filter; at most 32 others are named in the note,
+    // the rest counted.
+    // Only the named ones are kept (a project file is hostile input: the rest are only counted),
+    // the `layerid=` ones among the counted apart.
+    let (mut more, mut more_ids) = (0usize, 0usize);
     for p in parts {
         if let Some(v) = p.strip_prefix("layername=") {
             layer = Some(v.to_string());
         } else if let Some(v) = p.strip_prefix("subset=") {
             subset = Some(v.to_string()).filter(|s| !s.trim().is_empty());
-        } else if !p.trim().is_empty() && p.trim() != "layerid=0" && ignored.len() < 32 {
+        } else if !p.trim().is_empty() && p.trim() != "layerid=0" {
             // (layerid=0 is the first layer, which is what opens.)
-            ignored.push(noted_option(p.trim()));
+            if ignored.len() < 32 {
+                ignored.push(noted_option(p.trim()));
+            } else {
+                more += 1;
+                more_ids += usize::from(p.trim().starts_with("layerid="));
+            }
         }
     }
     // A layer named as well as numbered: the name is what's read.
     if layer.is_some() {
         ignored.retain(|o: &String| !o.starts_with("layerid="));
+        more = more.saturating_sub(more_ids);
     }
-    Source::File { path: absolute(path, dir), layer, subset, ignored }
+    Source::File { path: absolute(path, dir), layer, subset, ignored: named_options(ignored.into_iter(), more) }
+}
+
+/// At most 32 of a file source's unread `options`, as its note names them, and the rest, with
+/// `unread` more the source holds past what was read, counted in a last entry ("and 3 more").
+fn named_options(options: impl Iterator<Item = String>, unread: usize) -> Vec<String> {
+    let (mut named, mut more) = (Vec::new(), unread);
+    for o in options {
+        if named.len() < 32 {
+            named.push(o);
+        } else {
+            more += 1;
+        }
+    }
+    if more > 0 {
+        named.push(format!("and {more} more"));
+    }
+    named
 }
 
 /// A source option as the import notes it: with its value only for the options known to carry
@@ -570,13 +595,24 @@ fn file_url_path(url: &str) -> Option<&str> {
     Some(if drive { path.get(1..).unwrap_or(path) } else { path })
 }
 
+/// A `file:` address's path (see [`file_url_path`]) decoded as any address's parts are; `None` for any
+/// other address and for one with a host.
+pub(super) fn file_address_path(url: &str) -> Option<String> {
+    // Trimmed: what `absolute` trims after the checks must not decide them (`%20%2F%2Fhost` is `//host`).
+    let path = rustgis_data::address::percent_decode(file_url_path(url)?).trim().to_string();
+    // A drive's colon may be encoded (`/C%3A/x`): the drive form is recognized once decoded.
+    let b = path.as_bytes();
+    let drive = b.first() == Some(&b'/') && b.get(1).is_some_and(u8::is_ascii_alphabetic) && b.get(2) == Some(&b':');
+    Some(if drive { path.get(1..).unwrap_or_default().to_string() } else { path })
+}
+
 /// A tile archive's path: a `file://` address (`file:../x` when relative) as its path, a relative
 /// one from the project's folder; a web address as it is.
 fn archive_path(url: &str, dir: &str) -> String {
     let url = url.trim();
-    match file_url_path(url) {
+    match file_address_path(url) {
         // (Its parts are encoded as in any address.)
-        Some(path) => absolute(&rustgis_data::address::percent_decode(path), dir),
+        Some(path) => absolute(&path, dir),
         None if url.contains("://") => url.to_string(),
         None => absolute(url, dir),
     }
@@ -862,16 +898,11 @@ fn select_all(query: &str) -> Option<(String, Option<String>)> {
 fn csv(datasource: &str, dir: &str) -> Source {
     let (path, q) = datasource.split_once('?').unwrap_or((datasource, ""));
     // file:///absolute/path, or a relative one as file:./path.
-    let path = file_url_path(path).unwrap_or(path);
+    // A `file:` address is its path decoded, a drive's colon encoded or not; anything else is decoded as it is.
+    let path = file_address_path(path).unwrap_or_else(|| rustgis_data::address::percent_decode(path));
     let q = query(q);
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
-    Source::Csv {
-        path: absolute(&rustgis_data::address::percent_decode(path), dir),
-        x: get("xField"),
-        y: get("yField"),
-        wkt: get("wktField"),
-        crs: get("crs"),
-    }
+    Source::Csv { path: absolute(&path, dir), x: get("xField"), y: get("yField"), wkt: get("wktField"), crs: get("crs") }
 }
 
 /// The most `&`-joined parts of a web source, or of an address's query, read; the rest are
@@ -901,12 +932,20 @@ fn conninfo(s: &str) -> Vec<(String, String)> {
 /// [`conninfo`], and how many pairs it doesn't keep: those past the 100 it reads, and one for text
 /// it can't read as a pair (which stops it).
 fn conninfo_rest(s: &str) -> (Vec<(String, String)>, usize) {
+    let (out, past, stopped) = conninfo_counted(s, |_| true);
+    (out, past + usize::from(stopped))
+}
+
+/// [`conninfo`], with the pairs past the 100 it reads whose name `counts`, apart from whether it
+/// stopped at text it can't read as a pair (as a SpatiaLite source's `(geom)` after its table).
+fn conninfo_counted(s: &str, counts: impl Fn(&str) -> bool) -> (Vec<(String, String)>, usize, bool) {
     let mut out = Vec::new();
     let mut unread = 0usize;
+    let mut stopped = false;
     let mut rest = s.trim();
     while !rest.is_empty() {
         let Some((k, after)) = rest.split_once('=') else {
-            unread += 1;
+            stopped = true;
             break;
         };
         let k = k.trim().to_string();
@@ -932,12 +971,12 @@ fn conninfo_rest(s: &str) -> (Vec<(String, String)>, usize) {
         };
         if out.len() < 100 {
             out.push((k, v));
-        } else {
+        } else if counts(&k) {
             unread += 1;
         }
         rest = next.trim_start();
     }
-    (out, unread)
+    (out, unread, stopped)
 }
 
 /// A connection text's `table="schema"."table" (geom)`, as `schema.table` (or `table`).
@@ -1193,7 +1232,17 @@ mod tests {
         // The layer and the filter are read past the options kept for the note.
         let many = format!("./m.gpkg|{}|layername=late|subset=a = 1", vec!["x=1"; 40].join("|"));
         let Source::File { layer, subset, ignored, .. } = read("ogr", &many, dir) else { panic!() };
-        assert_eq!((layer.as_deref(), subset.as_deref(), ignored.len()), (Some("late"), Some("a = 1"), 32));
+        assert_eq!((layer.as_deref(), subset.as_deref(), ignored.len()), (Some("late"), Some("a = 1"), 33));
+        assert_eq!(ignored.last().map(String::as_str), Some("and 8 more"), "past 32, the rest counted");
+        let many =
+            format!("dbname='/a.sqlite' {} table=\"t\" (geom) sql=", (0..40).map(|i| format!("o{i}=1")).collect::<Vec<_>>().join(" "));
+        let Source::File { ignored, .. } = read("spatialite", &many, dir) else { panic!() };
+        assert_eq!((ignored.len(), ignored.last().map(String::as_str)), (33, Some("and 8 more")), "{ignored:?}");
+        // Past the 100 pairs a connection text is read to, the rest are counted too.
+        let many =
+            format!("dbname='/a.sqlite' {} table=\"t\" (geom) sql=", (0..110).map(|i| format!("o{i}=1")).collect::<Vec<_>>().join(" "));
+        let Source::File { ignored, .. } = read("spatialite", &many, dir) else { panic!() };
+        assert_eq!(ignored.last().map(String::as_str), Some("and 78 more"), "{ignored:?}");
         assert_eq!(
             read("gdal", "GPKG:./m.gpkg:relief", dir),
             Source::File { path: "/data/project/m.gpkg".into(), layer: Some("relief".into()), subset: None, ignored: Vec::new() }
@@ -1342,6 +1391,9 @@ mod tests {
             Source::Archive { path: "C:/maps/t.mbtiles".into(), kind: "mbtiles", vector: true, zoom: (None, None) }
         );
         let Source::Csv { path, .. } = read("delimitedtext", "file:///C:/maps/p.csv?xField=x", dir) else { panic!() };
+        assert_eq!(path, "C:/maps/p.csv");
+        // A drive's colon may be encoded, as an image's and an archive's is.
+        let Source::Csv { path, .. } = read("delimitedtext", "file:///C%3A/maps/p.csv?xField=x", dir) else { panic!() };
         assert_eq!(path, "C:/maps/p.csv");
         // An encoded file address is decoded once (QGIS encodes the address again as a parameter).
         assert_eq!(
@@ -1773,5 +1825,18 @@ mod tests {
         );
         assert_eq!(filtered("").as_deref(), Some(r#""kind" = 'a'"#));
         assert!(matches!(unnamed("pts"), Some(VirtualFrom::Missing(_))));
+    }
+
+    /// A tile archive at a `file:` address whose drive's colon is encoded is on that drive, as a
+    /// picture marker's image is (`file:///C%3A/…` is `C:/…`, not `/C:/…`).
+    #[test]
+    fn a_tile_archive_with_an_encoded_drive_colon_is_on_that_drive() {
+        for (url, path) in [
+            ("file:///C%3A/maps/t.mbtiles", "C:/maps/t.mbtiles"),
+            ("file:///C:/maps/t.mbtiles", "C:/maps/t.mbtiles"),
+            ("file:///maps/t.mbtiles", "/maps/t.mbtiles"),
+        ] {
+            assert_eq!(archive_path(url, "/p"), path, "{url}");
+        }
     }
 }

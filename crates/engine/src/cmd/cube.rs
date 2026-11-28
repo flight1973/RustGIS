@@ -26,10 +26,10 @@ use crate::{CmdResult, CommandSpec as C, Session};
 
 pub fn commands() -> Vec<C> {
     vec![C::new("cube.trend", "Trend Analysis", "Analyze › Workflows", trend_cmd).inputs(cube_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
-        r#"{"cube"?: an entry of cube.catalog (its STAC API, collection, band, cell size and cloud cap, or its Zarr store and variable) | "layers"?: [raster layers, a date each; one on another grid is resampled (nearest) onto the first's] | "layer"?: a Zarr layer (or "path" | "url", "variable", "index", "crs" as for zarr.reduce) or a raster of several bands, a date each (default: the active layer) | "collection": a STAC collection (desktop; read in place over an area, in pieces when large; with url, asset, bbox, maxCloud, cellSize and resampling below, and "start", "end"), "url"?: the collection's STAC API (as for stac.addCube), "asset"?: the collection's band, such as NDVI, "bbox"?: [w, s, e, n] | "view" (the collection's area), "maxCloud"?: a collection's cloud cover cap, "cellSize"?: a collection's cell size in the files' units (the overview level nearest it is read), "resampling"?: "nearest" (default: that overview's pixels as stored) | "average" (each cell the mean of the full images' pixels in it, which reads them), "band"?: 1-based (a stack's band), "dates"?: [dates] (a stack's or the bands' dates, in their order; default: read from the layers' names or files, or the bands' names), "start"?, "end"?: dates (a whole number from 1000 to 9999 is a year; an end given as a year or a month takes all of it), "months"?: [1–12] (one season across years), "test"?: "hamedRao" (default) | "yueWang" | "seasonal" | "original", "seasons"?: parts of a year for the seasonal test (default 12), "alpha"?: 0.05 (above 0, below 0.5), "minValid"?: dates a cell needs (default: half of them, at least 4; the seasonal test also needs 4 in seasons of two or more), "per"?: "year" (default) | "decade", "name"?: text, "ran"?: (internal: a trend the app has worked out)} → four raster layers: Sen's slope, the test's Z and p-value, and the slope where p < alpha"#,
+        r#"{"cube"?: an entry of cube.catalog (its STAC API, collection, band, cell size and cloud cap, or its Zarr store and variable) | "layers"?: [raster layers, a date each; one on another grid is resampled (nearest) onto the first's] | "layer"?: a Zarr layer (or "path" | "url", "variable", "index", "crs" as for zarr.reduce) or a raster of several bands, a date each (default: the active layer) | "collection": a STAC collection (desktop; read in place over an area, in pieces when large; with url, asset, bbox, maxCloud, cellSize and resampling below, and "start", "end"), "url"?: the collection's STAC API (as for stac.addCube), "asset"?: the collection's band, such as NDVI ("assets", several bands, is cube.reduce's: a trend refuses it), "mask"?: a collection's quality band (as for cube.reduce), "bbox"?: [w, s, e, n] | "view" (the collection's area), "maxCloud"?: a collection's cloud cover cap, "cellSize"?: a collection's cell size in the files' units (the overview level nearest it is read), "resampling"?: "nearest" (default: that overview's pixels as stored) | "average" (each cell the mean of the full images' pixels in it, which reads them), "band"?: 1-based (a stack's band), "dates"?: [dates] (a stack's or the bands' dates, in their order; default: read from the layers' names or files, or the bands' names), "start"?, "end"?: dates (a whole number from 1000 to 9999 is a year; an end given as a year or a month takes all of it), "months"?: [1–12] (one season across years), "test"?: "hamedRao" (default) | "yueWang" | "seasonal" | "original", "seasons"?: parts of a year for the seasonal test (default 12), "alpha"?: 0.05 (above 0, below 0.5), "minValid"?: dates a cell needs (default: half of them, at least 4; the seasonal test also needs 4 in seasons of two or more), "per"?: "year" (default) | "decade", "name"?: text, "ran"?: (internal: a trend the app has worked out)} → four raster layers: Sen's slope, the test's Z and p-value, and the slope where p < alpha"#,
     ),
     C::new("cube.reduce", "Summarise a Data Cube over Time", "Analyze › Workflows", reduce_cmd).inputs(cube_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
-        r#"{"cube"?: an entry of cube.catalog (as for cube.trend) | "layers"?: [raster layers, a date each; one on another grid is resampled (nearest) onto the first's] | "layer"?: a Zarr layer or a raster of several bands, a date each (default: the active layer) | "path"?: a Zarr store's folder | "url"?: a Zarr store's address, or a STAC collection's API (as for stac.addCube) | "collection": a STAC collection (desktop; read in place over an area, in pieces when large; with url, asset, bbox, maxCloud, cellSize and resampling below, and "start", "end"), "variable"?, "index"?, "crs"?: a Zarr variable's (as for zarr.reduce), "asset"?: the collection's band, such as NDVI, "bbox"?: [w, s, e, n] | "view" (the collection's area), "maxCloud"?: a collection's cloud cover cap, "cellSize"?: a collection's cell size in the files' units (the overview level nearest it is read), "resampling"?: "nearest" (default) | "average" (as for cube.trend), "band"?: 1-based (a stack's band), "dates"?: [dates] (a stack's or the bands' dates, in their order; default: read from the layers' names or files, or the bands' names), "stat": "mean"|"min"|"max"|"sum"|"std" (the population standard deviation, n)|"count"|"countAbove"|"mode" or "majority" (a categorical cube's most frequent class; the least of those tied)|"modeCount" (how many dates had the mode)|"variety" (how many classes)|"changes" (how many times the class changed from one valued date to the next)|"longestRun" (the class of the longest run of dates in one class; the least of those tied)|"longestRunLength" (how many dates that run lasted)|"frequency" (a layer for each class met: its count of dates)|"countIn" (how many dates in the classes given), "above"?: number (countAbove's threshold), "classes"?: [whole numbers 0–255, at most 256] (countIn's classes), "by"?: "all" (default: one layer) | "year" (a layer for each calendar year) | "month" (a layer for each month of the year, across years), "start"?, "end"?: dates (as for cube.trend), "months"?: [1–12] (a season across years), "minValid"?: 0–1 (a cell with a smaller share of its group's dates is left empty; default 0), "name"?: text} → raster layers of the statistic, one for each group (frequency: one for each class of each group)"#,
+        r#"{"cube"?: an entry of cube.catalog (as for cube.trend) | "layers"?: [raster layers, a date each; one on another grid is resampled (nearest) onto the first's] | "layer"?: a Zarr layer or a raster of several bands, a date each (default: the active layer) | "path"?: a Zarr store's folder | "url"?: a Zarr store's address, or a STAC collection's API (as for stac.addCube) | "collection": a STAC collection (desktop; read in place over an area, in pieces when large; with url, asset, bbox, maxCloud, cellSize and resampling below, and "start", "end"), "variable"?, "index"?, "crs"?: a Zarr variable's (as for zarr.reduce), "asset"?: the collection's band, such as NDVI, "assets"?: [2–16 of the collection's bands, such as ["B04", "B03", "B02"]] (instead of asset, for mean, median or first: one layer a group with a band for each, drawn as RGB when three; a cell goes in at a date only with a value in every band, and median takes each cell's bands from one date, the one whose bands' sum is the middle (the lower of two); items without all of them are left out), "mask"?: {"asset": the items' quality band, such as SCL, Fmask, qa_pixel or CMASK, and one of "keep": [classes] | "drop": [classes] | "bits": {"set"?: [bits on], "unset"?: [bits off]} (bits 0–63)} (a collection's: a cell is taken at a date only where the same item's quality band lets it through, read onto the band's grid by nearest neighbour; items without it are left out), "bbox"?: [w, s, e, n] | "view" (the collection's area), "maxCloud"?: a collection's cloud cover cap, "cellSize"?: a collection's cell size in the files' units (the overview level nearest it is read), "resampling"?: "nearest" (default) | "average" (as for cube.trend), "band"?: 1-based (a stack's band), "dates"?: [dates] (a stack's or the bands' dates, in their order; default: read from the layers' names or files, or the bands' names), "stat": "mean"|"median"|"min"|"max"|"sum"|"std" (the population standard deviation, n)|"count"|"countAbove"|"first" (the value at the cell's first date with one, in "order": the best pixel)|"mode" or "majority" (a categorical cube's most frequent class; the least of those tied)|"modeCount" (how many dates had the mode)|"variety" (how many classes)|"changes" (how many times the class changed from one valued date to the next)|"longestRun" (the class of the longest run of dates in one class; the least of those tied)|"longestRunLength" (how many dates that run lasted)|"frequency" (a layer for each class met: its count of dates)|"countIn" (how many dates in the classes given), "order"?: first's order of the dates: "clear" (the default with a mask: by the share of the area the mask lets through, the clearest first) | "date" (the default without one: the earliest first) | "-date" (the latest first), "above"?: number (countAbove's threshold), "classes"?: [whole numbers 0–255, at most 256] (countIn's classes), "by"?: "all" (default: one layer) | "year" (a layer for each calendar year) | "month" (a layer for each month of the year, across years), "start"?, "end"?: dates (as for cube.trend), "months"?: [1–12] (a season across years), "minValid"?: 0–1 (a cell with a smaller share of its group's dates is left empty; default 0), "name"?: text} → raster layers of the statistic, one for each group (frequency: one for each class of each group)"#,
     )]
 }
 
@@ -99,8 +99,24 @@ pub trait TimeCube: Send + Sync {
     /// What reading its slices said (a shift a Zarr store's system doesn't apply, …), once each,
     /// asked once every slice is read: the outputs are on their grid, so it is said of them too.
     /// A stack's slices are layers, whose notices were said when they were added.
-    fn lost(&self) -> Vec<String> {
+    fn lost(&self) -> Vec<rustgis_data::loss::Note> {
         Vec::new()
+    }
+    /// Whether its dates are masked by a quality band (a STAC collection's `"mask"`), so each
+    /// has a clear share ([`TimeCube::clear_share`]).
+    fn masked(&self) -> bool {
+        false
+    }
+    /// Date `i`'s clear share of the area, 0 to 1: the part its quality band lets through.
+    /// `None` for a cube with no mask. `cancel` stops it within its reads.
+    fn clear_share(&self, i: usize, cancel: &AtomicBool) -> Result<Option<f64>, String> {
+        let _ = (i, cancel);
+        Ok(None)
+    }
+    /// The bands a slice holds, when several (a STAC collection's `"assets"`), from the slice's
+    /// band on: empty for a cube of one band.
+    fn assets(&self) -> &[String] {
+        &[]
     }
 }
 
@@ -109,7 +125,7 @@ pub trait TimeCube: Send + Sync {
 fn with_lost(outputs: Result<Vec<Raster>, String>, cube: &dyn TimeCube) -> Result<Vec<Raster>, String> {
     let mut outputs = outputs?;
     if let Some(first) = outputs.first_mut() {
-        first.lost = cube.lost();
+        first.lost = cube.lost().into();
     }
     Ok(outputs)
 }
@@ -161,7 +177,7 @@ impl TimeCube for Stack {
 
 /// A Zarr variable along its time dimension, and what reading its slices said, once each.
 #[cfg(not(target_arch = "wasm32"))]
-struct ZarrCube(super::zarr::ZarrCube, std::sync::Mutex<Vec<String>>);
+struct ZarrCube(super::zarr::ZarrCube, std::sync::Mutex<Vec<rustgis_data::loss::Note>>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TimeCube for ZarrCube {
@@ -189,7 +205,7 @@ impl TimeCube for ZarrCube {
         }
         Ok(Some((r, 0)))
     }
-    fn lost(&self) -> Vec<String> {
+    fn lost(&self) -> Vec<rustgis_data::loss::Note> {
         self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
     fn label(&self) -> String {
@@ -301,6 +317,19 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
     let dates = date_list(p)?;
     let what = needs.what;
     let choice = cube_choice(s, p)?;
+    // A mask is the same item's quality asset: only a STAC collection's items have one.
+    if p.get("mask").is_some_and(|m| !m.is_null()) && !matches!(choice, CubeChoice::Collection) {
+        return Err("mask is read from a STAC collection's items (\"collection\"), each date's from its own item".into());
+    }
+    // Several bands are a STAC collection's items' assets, summarised together; a trend is of one.
+    if p.get("assets").is_some_and(|a| !a.is_null()) {
+        if needs.ordered {
+            return Err(format!("a {what} is of one band: give \"asset\", not \"assets\""));
+        }
+        if !matches!(choice, CubeChoice::Collection) {
+            return Err("assets are a STAC collection's bands (\"collection\"), read from the same items".into());
+        }
+    }
     if let CubeChoice::Layers(list) = choice {
         let list = list.as_array().ok_or("layers is a list of raster layers")?;
         if list.len() < needs.min_dates {
@@ -838,17 +867,34 @@ fn read_slices(
     in_order: bool,
     place: &mut dyn FnMut(usize, Option<(Arc<Raster>, usize)>) -> Result<(), String>,
 ) -> Result<(), String> {
+    read_each(cube, steps, cancel, in_order, &|i| cube.slice_of(i, piece), place)
+}
+
+/// Reads something of each of `steps`' dates with `read` (a slice, a clear share) and hands it
+/// to `place` with its place among the steps, as [`read_slices`] says.
+fn read_each<T: Send>(
+    cube: &dyn TimeCube,
+    steps: &[usize],
+    cancel: &AtomicBool,
+    in_order: bool,
+    read: &(dyn Fn(usize) -> Result<T, String> + Sync),
+    place: &mut dyn FnMut(usize, T) -> Result<(), String>,
+) -> Result<(), String> {
     // One at a time in the browser, which has no threads to read on, and where the slices must come
     // in their order (`in_order`): several readers place them as they are read, and one slow read
     // lets the others run ahead of it.
     let readers = if cfg!(target_arch = "wasm32") || in_order { 1 } else { cube.readers().clamp(1, 16).min(steps.len().max(1)) };
-    if readers == 1 {
+    let in_turn = |place: &mut dyn FnMut(usize, T) -> Result<(), String>| -> Result<(), String> {
         for (k, &i) in steps.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
-            place(k, cube.slice_of(i, piece)?)?;
+            place(k, read(i)?)?;
         }
+        Ok(())
+    };
+    if readers == 1 {
+        in_turn(place)?;
     } else {
         // Several dates read at once, placed here as they come; a few wait at most, so the
         // slices held stay a handful. An error (or Cancel) drops the receiver, which stops the
@@ -861,26 +907,31 @@ fn read_slices(
             let capture = rustgis_data::diagnostics::Capture::current();
             let still = crate::render::rustgis_tiles::cache::current_still();
             std::thread::scope(|scope| -> Result<(), String> {
-                type Read = Result<Option<(Arc<Raster>, usize)>, String>;
-                let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Read)>(readers);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<T, String>)>(readers);
+                let mut started = 0;
                 for _ in 0..readers {
                     let (tx, next) = (tx.clone(), &next);
                     let capture = &capture;
                     let still = still.clone();
-                    scope.spawn(move || {
+                    let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
                         crate::render::rustgis_tiles::cache::with_optional_still(still, || {
                             let _diagnostic_scope = capture.enter();
                             loop {
                                 let k = next.fetch_add(1, Ordering::Relaxed);
                                 let Some(&i) = steps.get(k) else { break };
-                                if cancel.load(Ordering::Relaxed) || tx.send((k, cube.slice_of(i, piece))).is_err() {
+                                if cancel.load(Ordering::Relaxed) || tx.send((k, read(i))).is_err() {
                                     break;
                                 }
                             }
                         })
                     });
+                    started += usize::from(reader.is_ok());
                 }
                 drop(tx);
+                // A thread the system refuses costs speed: with none, the dates are read here, in turn.
+                if started == 0 {
+                    return in_turn(&mut *place);
+                }
                 for (k, read) in rx {
                     if cancel.load(Ordering::Relaxed) {
                         return Err("cancelled".into());
@@ -1098,15 +1149,24 @@ fn run_telling<T: Send>(
     let total = total.max(1);
     let capture = rustgis_data::diagnostics::Capture::current();
     let still = crate::render::rustgis_tiles::cache::current_still();
+    // Taken by the worker, or here when the system refuses it a thread.
+    let held = std::sync::Mutex::new(Some(work));
+    let take = || held.lock().unwrap_or_else(|e| e.into_inner()).take();
     std::thread::scope(|scope| {
         let (sent, ended) = channel();
         let (c, d) = (&cancel, &done);
-        let worker = scope.spawn(move || {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
             crate::render::rustgis_tiles::cache::with_optional_still(still, || {
                 let _diagnostic_scope = capture.enter();
-                let _ = sent.send(work(c, d));
+                if let Some(work) = take() {
+                    let _ = sent.send(work(c, d));
+                }
             })
         });
+        // A thread the system refuses costs the progress told, not the run: it runs here.
+        let Ok(worker) = worker else {
+            return take().map_or_else(|| Err(format!("{what} failed unexpectedly")), |work| work(c, d));
+        };
         let mut told = usize::MAX;
         // Waited for, not polled, so a short run returns as soon as it ends.
         let r = loop {
@@ -1145,7 +1205,7 @@ pub fn add_outputs(s: &mut Session, rasters: Vec<Raster>, dates: usize) -> CmdRe
         let name = r.name.clone();
         let tif = raster::geotiff::write_all(&r).map_err(|e| e.to_string())?;
         let file: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
-        let layer = rustgis_map::raster::RasterLayer::from_bytes(r, format!("{file}.tif"), tif);
+        let layer = rustgis_map::raster::RasterLayer::from_written(r, format!("{file}.tif"), tif);
         let out = super::raster::add_raster(s, &name, layer)?;
         layers.push(out["layer"].clone());
     }
@@ -1182,6 +1242,10 @@ pub enum Stat {
     LongestRunLength,
     /// How many dates had each class: an output for each class met.
     Frequency,
+    /// The middle value (the mean of the two middle ones, for an even count).
+    Median,
+    /// The value at the first date with one, in the run's order ([`Order`]): the best pixel.
+    First,
 }
 
 impl Stat {
@@ -1202,6 +1266,8 @@ impl Stat {
             Stat::LongestRun => "longestRun",
             Stat::LongestRunLength => "longestRunLength",
             Stat::Frequency => "frequency",
+            Stat::Median => "median",
+            Stat::First => "first",
         }
     }
 
@@ -1238,7 +1304,7 @@ impl Stat {
     /// The statistic asked for: `stat`, countAbove's threshold (`above`) and countIn's classes
     /// (`classes`).
     pub(crate) fn parse(p: &Value) -> Result<Stat, String> {
-        const STATS: &str = "mean, min, max, sum, std, count, countAbove, mode (or majority), modeCount, variety, changes, longestRun, longestRunLength, frequency or countIn";
+        const STATS: &str = "mean, median, min, max, sum, std, count, countAbove, first, mode (or majority), modeCount, variety, changes, longestRun, longestRunLength, frequency or countIn";
         Ok(match ps(p, "stat").map(str::trim).ok_or_else(|| format!("stat is required ({STATS})"))? {
             x if x.eq_ignore_ascii_case("mean") => Stat::Mean,
             x if x.eq_ignore_ascii_case("min") || x.eq_ignore_ascii_case("minimum") => Stat::Min,
@@ -1257,6 +1323,8 @@ impl Stat {
             x if x.eq_ignore_ascii_case("longestRun") => Stat::LongestRun,
             x if x.eq_ignore_ascii_case("longestRunLength") => Stat::LongestRunLength,
             x if x.eq_ignore_ascii_case("frequency") => Stat::Frequency,
+            x if x.eq_ignore_ascii_case("median") => Stat::Median,
+            x if x.eq_ignore_ascii_case("first") => Stat::First,
             x => return Err(format!("unknown stat '{x}' ({STATS})")),
         })
     }
@@ -1313,12 +1381,19 @@ pub(crate) struct Totals {
     counts: Vec<Vec<u16>>,
     /// Why the values can't be summarised as classes, at the first that can't.
     refused: Option<String>,
+    /// Median: each cell's values, `per` a cell (its group's dates), in the order they came.
+    values: Vec<f32>,
+    per: usize,
+    /// First: each cell's value's rank so far (`acc` the value), and the rank of the date being
+    /// added ([`Totals::at`]).
+    rank: Vec<u32>,
+    at: u32,
 }
 
 impl Totals {
-    /// Totals for `cells` cells, their memory reserved first: totals the machine can't hold are an
-    /// error, not a crash (#1291).
-    pub(crate) fn new(stat: Stat, cells: usize) -> Result<Totals, String> {
+    /// Totals for `cells` cells over up to `dates` dates (the median holds them all), their memory
+    /// reserved first: totals the machine can't hold are an error, not a crash (#1291).
+    pub(crate) fn new(stat: Stat, cells: usize, dates: usize) -> Result<Totals, String> {
         fn each<T: Clone>(cells: usize, v: T) -> Result<Vec<T>, String> {
             let mut out = Vec::new();
             reserve(&mut out, cells)?;
@@ -1326,9 +1401,14 @@ impl Totals {
             Ok(out)
         }
         let acc = match stat {
-            Stat::Count | Stat::Mode | Stat::Variety | Stat::ModeCount | Stat::LongestRun | Stat::LongestRunLength | Stat::Frequency => {
-                Vec::new()
-            }
+            Stat::Count
+            | Stat::Mode
+            | Stat::Variety
+            | Stat::ModeCount
+            | Stat::LongestRun
+            | Stat::LongestRunLength
+            | Stat::Frequency
+            | Stat::Median => Vec::new(),
             Stat::Min => each(cells, f64::INFINITY)?,
             Stat::Max => each(cells, f64::NEG_INFINITY)?,
             _ => each(cells, 0.0)?,
@@ -1336,7 +1416,31 @@ impl Totals {
         let m2 = if matches!(stat, Stat::Std) { each(cells, 0.0)? } else { Vec::new() };
         let last = if stat.in_order() { each(cells, f32::NAN)? } else { Vec::new() };
         let (run, longest) = if stat.runs() { (each(cells, 0)?, each(cells, (f32::NAN, 0))?) } else { (Vec::new(), Vec::new()) };
-        Ok(Totals { stat, n: each(cells, 0)?, acc, m2, last, run, longest, classes: Vec::new(), counts: Vec::new(), refused: None })
+        let values = if stat == Stat::Median {
+            each(
+                cells.checked_mul(dates).ok_or_else(|| format!("not enough memory for the values of {cells} cells × {dates} dates"))?,
+                f32::NAN,
+            )?
+        } else {
+            Vec::new()
+        };
+        let rank = if stat == Stat::First { each(cells, u32::MAX)? } else { Vec::new() };
+        Ok(Totals {
+            stat,
+            n: each(cells, 0)?,
+            acc,
+            m2,
+            last,
+            run,
+            longest,
+            classes: Vec::new(),
+            counts: Vec::new(),
+            refused: None,
+            values,
+            per: dates,
+            rank,
+            at: 0,
+        })
     }
 
     /// How many class counts it holds: its cells × the classes it has met.
@@ -1355,6 +1459,11 @@ impl Totals {
         self.n.len()
     }
 
+    /// The rank of the date whose values come next, for first: the lowest rank's value is kept.
+    pub(crate) fn at(&mut self, rank: u32) {
+        self.at = rank;
+    }
+
     /// Cell `c`'s next value, a finite one; a categorical statistic's in date order.
     pub(crate) fn add(&mut self, c: usize, v: f64) {
         if self.refused.is_some() || c >= self.n.len() {
@@ -1369,11 +1478,28 @@ impl Totals {
         }
         let Some(k) = self.n.get_mut(c) else { return };
         *k += 1;
+        let nth = *k;
         if self.stat.runs() {
             self.extend_run(c, v as f32);
             return;
         }
-        let k = f64::from(*k);
+        if self.stat == Stat::Median {
+            if nth as usize <= self.per
+                && let Some(slot) = self.values.get_mut(c * self.per + nth as usize - 1)
+            {
+                *slot = v as f32;
+            }
+            return;
+        }
+        if self.stat == Stat::First {
+            if let (Some(r), Some(a)) = (self.rank.get_mut(c), self.acc.get_mut(c))
+                && self.at < *r
+            {
+                (*r, *a) = (self.at, v);
+            }
+            return;
+        }
+        let k = f64::from(nth);
         let (Some(a), m) = (self.acc.get_mut(c), self.m2.get_mut(c)) else { return };
         match self.stat {
             Stat::Mean | Stat::Std => {
@@ -1404,7 +1530,9 @@ impl Totals {
             | Stat::ModeCount
             | Stat::LongestRun
             | Stat::LongestRunLength
-            | Stat::Frequency => {}
+            | Stat::Frequency
+            | Stat::Median
+            | Stat::First => {}
         }
     }
 
@@ -1454,6 +1582,7 @@ impl Totals {
     pub(crate) fn finish(&self, min_share: f64, dates: usize) -> Vec<f32> {
         let need = (min_share.clamp(0.0, 1.0) * dates as f64 - 1e-9).ceil().max(1.0) as u32;
         let count = self.counts_zero();
+        let mut middle: Vec<f32> = Vec::new();
         self.n
             .iter()
             .enumerate()
@@ -1470,6 +1599,12 @@ impl Totals {
                     Stat::ModeCount => self.mode(c).map_or(0.0, |(n, _)| f64::from(n)),
                     Stat::LongestRun => self.longest.get(c).map_or(f64::NAN, |(class, _)| f64::from(*class)),
                     Stat::LongestRunLength => self.longest.get(c).map_or(0.0, |(_, length)| f64::from(*length)),
+                    Stat::Median => {
+                        let from = c * self.per;
+                        middle.clear();
+                        middle.extend_from_slice(self.values.get(from..from + (*k as usize).min(self.per)).unwrap_or_default());
+                        median(&mut middle)
+                    }
                     _ => a,
                 }) as f32
             })
@@ -1526,6 +1661,22 @@ impl Totals {
     }
 }
 
+/// The middle of `v` (the mean of the two middle values for an even count), reordering it; NaN
+/// when empty.
+fn median(v: &mut [f32]) -> f64 {
+    let n = v.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    let (_, upper, _) = v.select_nth_unstable_by(n / 2, f32::total_cmp);
+    let upper = f64::from(*upper);
+    if n % 2 == 1 {
+        return upper;
+    }
+    let lower = v[..n / 2].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    (f64::from(lower) + upper) / 2.0
+}
+
 /// Whether class `v` is one of countIn's.
 fn in_classes(set: &[u64; 4], v: f64) -> bool {
     (0.0..=255.0).contains(&v) && set.get(v as usize / 64).is_some_and(|w| w >> (v as usize % 64) & 1 == 1)
@@ -1555,6 +1706,15 @@ pub enum By {
     Month,
 }
 
+/// The order in which first takes a cell's dates: by their clear share of the area (a masked
+/// cube's, the clearest first), by date, or latest first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Order {
+    Clear,
+    Date,
+    Latest,
+}
+
 /// A summary over time of any cube (#579), prepared on the session and computed anywhere with
 /// [`ReduceRun::run`]: the slices folded into running totals as they are read, so a long period
 /// takes no more memory than a short one.
@@ -1567,12 +1727,49 @@ pub struct ReduceRun {
     group_of: Vec<usize>,
     /// Each group's output name and how many of the steps it has.
     groups: Vec<(String, usize)>,
+    /// First's order of the dates.
+    order: Order,
 }
 
 impl ReduceRun {
-    /// The work, for a progress bar: the slices read, every piece's.
+    /// The work, for a progress bar: the slices read, every piece's, and the dates' clear shares
+    /// when first takes them in that order.
     pub fn total(&self) -> usize {
-        self.steps.len() * self.cube.pieces().max(1)
+        self.steps.len() * self.cube.pieces().max(1) + if self.ranks_clear() { self.steps.len() } else { 0 }
+    }
+
+    /// Whether the dates are ranked by their clear share, read before the slices.
+    fn ranks_clear(&self) -> bool {
+        self.stat == Stat::First && self.order == Order::Clear
+    }
+
+    /// Each step's rank for first, 0 the first taken: in date order, latest first, or by the clear
+    /// share of the area (read here, each date's masks, as many at once as the cube reads slices),
+    /// the clearest first and the earliest of those tied.
+    fn ranks(&self, cancel: &AtomicBool, done: &AtomicUsize) -> Result<Vec<u32>, String> {
+        let date = |k: usize| self.steps.get(k).and_then(|i| self.cube.dates().get(*i)).copied().unwrap_or(f64::NAN);
+        let mut by: Vec<usize> = (0..self.steps.len()).collect();
+        match self.order {
+            Order::Date => by.sort_by(|a, b| date(*a).total_cmp(&date(*b))),
+            Order::Latest => by.sort_by(|a, b| date(*b).total_cmp(&date(*a))),
+            Order::Clear => {
+                let mut share = vec![0.0f64; self.steps.len()];
+                let cube = self.cube.as_ref();
+                read_each(cube, &self.steps, cancel, false, &|i| cube.clear_share(i, cancel), &mut |k, got| {
+                    if let Some(s) = share.get_mut(k) {
+                        *s = got.unwrap_or(0.0);
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })?;
+                by.sort_by(|a, b| share[*b].total_cmp(&share[*a]).then(date(*a).total_cmp(&date(*b))));
+            }
+        }
+        let mut rank = vec![0u32; by.len()];
+        for (r, k) in by.into_iter().enumerate() {
+            rank[k] = u32::try_from(r).unwrap_or(u32::MAX - 1);
+        }
+        Ok(rank)
     }
 
     /// How many dates it reads.
@@ -1586,10 +1783,14 @@ impl ReduceRun {
     /// stops it between slices.
     pub fn run(&self, cancel: &AtomicBool, done: &AtomicUsize) -> Result<Vec<Raster>, String> {
         let outputs = self.groups.len();
+        // A slot for each band of each group (one band but for "assets"): group `g`'s are
+        // `g * nb..(g + 1) * nb`, folded together so a cell's bands take the same dates.
+        let nb = self.cube.assets().len().max(1);
+        let slots = outputs * nb;
         let too_many = |cells: usize| {
-            let values = (cells as u64).saturating_mul(outputs as u64);
+            let values = (cells as u64).saturating_mul(slots as u64);
             (values > MAX_REDUCED).then(|| {
-                format!("{cells} cells × {outputs} outputs is {values} values, more than {MAX_REDUCED}: take a smaller area, a coarser cell size or fewer outputs")
+                format!("{cells} cells × {slots} output bands is {values} values, more than {MAX_REDUCED}: take a smaller area, a coarser cell size or fewer outputs")
             })
         };
         // A cube that knows its size is refused before it reads anything.
@@ -1597,11 +1798,12 @@ impl ReduceRun {
         if let Some(e) = whole.and_then(too_many) {
             return Err(e);
         }
+        let rank = if self.stat == Stat::First { self.ranks(cancel, done)? } else { Vec::new() };
         let mut stitch = Stitch::default();
         // Each group's columns so far, by class for frequency; and for frequency each group's
         // value where a class is missing, for a class met first in a later piece.
-        let mut bands: Vec<Columns> = vec![Vec::new(); outputs];
-        let mut masks: Vec<Vec<f32>> = vec![Vec::new(); outputs];
+        let mut bands: Vec<Columns> = vec![Vec::new(); slots];
+        let mut masks: Vec<Vec<f32>> = vec![Vec::new(); slots];
         let frequency = self.stat == Stat::Frequency;
         // The cells of the pieces read so far, for a cube that didn't know its size.
         let mut read_cells = 0usize;
@@ -1613,36 +1815,55 @@ impl ReduceRun {
             // cube's) they come as read, and the groups open are those of the dates in flight, a
             // couple of years' for 16-day composites. Totals are f64 and the outputs f32, so the
             // order of arrival can move an output's last bit at most, and only then.
-            let mut totals: Vec<Option<Totals>> = (0..outputs).map(|_| None).collect();
+            let mut totals: Vec<Option<Totals>> = (0..slots).map(|_| None).collect();
             let mut seen = vec![0usize; outputs];
-            let mut finished: Vec<Option<(Columns, Vec<f32>)>> = vec![None; outputs];
+            let mut finished: Vec<Option<(Columns, Vec<f32>)>> = vec![None; slots];
             let mut place = |k: usize, slice: Option<(Arc<Raster>, usize)>| -> Result<(), String> {
                 let g = self.group_of.get(k).copied().filter(|g| *g < outputs).ok_or("a date in no group")?;
+                let span = g * nb..(g + 1) * nb;
                 // A date with nothing written only lowers the counts.
                 if let Some((r, b)) = slice {
                     let i = self.steps.get(k).copied().unwrap_or(0);
-                    let vals = &r.bands.get(b).ok_or("the slice has no such band")?.data;
+                    let layers: Vec<&[f32]> = (b..b + nb)
+                        .map(|j| r.bands.get(j).map(|x| x.data.as_slice()).ok_or("the slice has no such band"))
+                        .collect::<Result<_, _>>()?;
+                    let vals = layers.first().copied().unwrap_or_default();
                     match &grid {
                         None => {
                             if let Some(e) = too_many(vals.len()) {
+                                return Err(e);
+                            }
+                            // The median holds every date's value of the piece's cells, each band's.
+                            if self.stat == Stat::Median
+                                && let Some(e) = too_many_values(vals.len().saturating_mul(nb), self.steps.len())
+                            {
                                 return Err(e);
                             }
                             grid = Some(r.clone());
                         }
                         Some(first) => off_grid(self.cube.as_ref(), i, first, &r)?,
                     }
-                    let slot = totals.get_mut(g).ok_or("a date in no group")?;
-                    if slot.is_none() {
-                        *slot = Some(Totals::new(self.stat, vals.len())?);
+                    let group = totals.get_mut(span.clone()).ok_or("a date in no group")?;
+                    let dates = self.groups.get(g).map_or(0, |(_, d)| *d);
+                    for slot in group.iter_mut().filter(|t| t.is_none()) {
+                        *slot = Some(Totals::new(self.stat, vals.len(), dates)?);
                     }
-                    let t = slot.as_mut().ok_or("a date in no group")?;
+                    let mut ts: Vec<&mut Totals> = group.iter_mut().flatten().collect();
+                    let cells = ts.first().map_or(0, |t| t.cells());
+                    for t in &mut ts {
+                        t.at(rank.get(k).copied().unwrap_or(0));
+                    }
                     let nodata = r.nodata.map(|v| v as f32);
-                    for (c, v) in vals.iter().enumerate().take(t.cells()) {
-                        if v.is_finite() && Some(*v) != nodata {
-                            t.add(c, f64::from(*v));
+                    let valued = |v: Option<&f32>| v.is_some_and(|v| v.is_finite() && Some(*v) != nodata);
+                    // A cell goes in at a date only with a value in every band, so they keep together.
+                    for c in 0..cells {
+                        if layers.iter().all(|l| valued(l.get(c))) {
+                            for (t, l) in ts.iter_mut().zip(&layers) {
+                                t.add(c, f64::from(l.get(c).copied().unwrap_or(f32::NAN)));
+                            }
                         }
                     }
-                    if let Some(e) = t.refused() {
+                    if let Some(e) = ts.iter().find_map(|t| t.refused()) {
                         return Err(e.to_string());
                     }
                     // The groups being read at once (every month's, by month) share the cap.
@@ -1654,9 +1875,11 @@ impl ReduceRun {
                 *n += 1;
                 let dates = self.groups.get(g).map_or(0, |(_, d)| *d);
                 if *n >= dates
-                    && let (Some(t), Some(out)) = (totals.get_mut(g).and_then(Option::take), finished.get_mut(g))
+                    && let Some(outs) = finish_group(totals.get_mut(span.clone()).unwrap_or_default(), self.min_share, dates, frequency)
                 {
-                    *out = Some(finish(&t, self.min_share, dates, frequency));
+                    for (out, slot) in outs.into_iter().zip(finished.get_mut(span).unwrap_or_default()) {
+                        *slot = Some(out);
+                    }
                     if let Some(e) = classes_over(&totals, &finished, class_cap(self.stat)) {
                         return Err(e);
                     }
@@ -1675,22 +1898,33 @@ impl ReduceRun {
             {
                 return Err(e);
             }
-            for (g, (band, mask)) in bands.iter_mut().zip(&mut masks).enumerate() {
+            for g in 0..outputs {
                 let dates = self.groups.get(g).map_or(0, |(_, d)| *d);
+                let span = g * nb..(g + 1) * nb;
+                let done_before: Vec<_> = finished.get_mut(span.clone()).unwrap_or_default().iter_mut().filter_map(Option::take).collect();
                 // A group with no data written in this piece: no values, as its totals would give.
-                let (columns, piece_mask) = match (finished.get_mut(g).and_then(Option::take), totals.get_mut(g).and_then(Option::take)) {
-                    (Some(out), _) => out,
-                    (None, Some(t)) => finish(&t, self.min_share, dates, frequency),
-                    (None, None) => finish(&Totals::new(self.stat, cells)?, self.min_share, dates, frequency),
-                };
-                // Their full length when the cube knows it, so they don't grow by doubling.
-                stack_columns(band, mask, columns, &piece_mask, whole)?;
-                if let (0, Some(total)) = (piece, whole)
-                    && frequency
+                let outs = if done_before.len() == nb {
+                    done_before
+                } else if let Some(outs) = finish_group(totals.get_mut(span.clone()).unwrap_or_default(), self.min_share, dates, frequency)
                 {
-                    reserve(mask, total)?;
+                    outs
+                } else {
+                    let none = finish(&Totals::new(self.stat, cells, 0)?, self.min_share, dates, frequency);
+                    vec![none; nb]
+                };
+                for ((columns, piece_mask), (band, mask)) in outs
+                    .into_iter()
+                    .zip(bands.get_mut(span.clone()).unwrap_or_default().iter_mut().zip(masks.get_mut(span).unwrap_or_default()))
+                {
+                    // Their full length when the cube knows it, so they don't grow by doubling.
+                    stack_columns(band, mask, columns, &piece_mask, whole)?;
+                    if let (0, Some(total)) = (piece, whole)
+                        && frequency
+                    {
+                        reserve(mask, total)?;
+                    }
+                    mask.extend(piece_mask);
                 }
-                mask.extend(piece_mask);
             }
             // Frequency's columns are known as they are met: their values within the outputs' cap.
             let columns: usize = bands.iter().map(Vec::len).sum();
@@ -1711,6 +1945,29 @@ impl ReduceRun {
         }
         done.store(self.total(), Ordering::Relaxed);
         let grid = &grid;
+        // Several bands: one raster a group, a band for each asset (drawn as RGB when three).
+        if nb > 1 {
+            let mut slots = bands.into_iter();
+            let outputs = self
+                .groups
+                .iter()
+                .map(|(name, _)| {
+                    let columns: Vec<Vec<f32>> = slots
+                        .by_ref()
+                        .take(nb)
+                        .map(|c| c.into_iter().next().map(|(_, b)| b).ok_or_else(|| format!("{name}: a band came out with no values")))
+                        .collect::<Result<_, _>>()?;
+                    let hint = if nb == 3 { raster::ColorHint::Rgb { alpha: false } } else { raster::ColorHint::Gray };
+                    let mut r = Raster::new(name.clone(), grid.width, height, columns, grid.transform, grid.crs, None, hint, "Float32")
+                        .map_err(|e| e.to_string())?;
+                    for (band, asset) in r.bands.iter_mut().zip(self.cube.assets()) {
+                        band.name.clone_from(asset);
+                    }
+                    Ok(r)
+                })
+                .collect();
+            return with_lost(outputs, self.cube.as_ref());
+        }
         let outputs = self
             .groups
             .iter()
@@ -1737,6 +1994,51 @@ type Columns = Vec<(Option<f32>, Vec<f32>)>;
 fn finish(t: &Totals, min_share: f64, dates: usize, frequency: bool) -> (Columns, Vec<f32>) {
     let mask = if frequency { t.mask(min_share, dates) } else { Vec::new() };
     (t.columns(min_share, dates), mask)
+}
+
+/// A group's slots' columns (a slot for each band), their totals taken: `None` when the group has
+/// none yet. Several bands' median is taken whole ([`median_of_dates`]).
+fn finish_group(slots: &mut [Option<Totals>], min_share: f64, dates: usize, frequency: bool) -> Option<Vec<(Columns, Vec<f32>)>> {
+    let ts: Vec<Totals> = slots.iter_mut().filter_map(Option::take).collect();
+    if ts.is_empty() {
+        return None;
+    }
+    if ts.len() > 1 && ts.first().is_some_and(|t| t.stat == Stat::Median) {
+        return Some(median_of_dates(&ts, min_share, dates).into_iter().map(|b| (vec![(None, b)], Vec::new())).collect());
+    }
+    Some(ts.iter().map(|t| finish(t, min_share, dates, frequency)).collect())
+}
+
+/// Several bands' median (`ts`, a band each over the same cells, each cell's values of the same
+/// dates in the same order): each cell's bands from one date, the one whose bands' sum is the
+/// middle (the lower of the two for an even count; ties by the bands' values), so a cell is
+/// one date's pixel rather than each band's own middle, which can mix dates into a colour no
+/// date had.
+fn median_of_dates(ts: &[Totals], min_share: f64, dates: usize) -> Vec<Vec<f32>> {
+    let need = (min_share.clamp(0.0, 1.0) * dates as f64 - 1e-9).ceil().max(1.0) as u32;
+    let Some(t0) = ts.first() else { return Vec::new() };
+    let per = t0.per;
+    let mut out: Vec<Vec<f32>> = ts.iter().map(|_| Vec::with_capacity(t0.n.len())).collect();
+    let mut keys: Vec<(f64, usize)> = Vec::new();
+    for (c, k) in t0.n.iter().enumerate() {
+        let value = |t: &Totals, j: usize| t.values.get(c * per + j).copied().unwrap_or(f32::NAN);
+        keys.clear();
+        if *k >= need {
+            keys.extend((0..(*k as usize).min(per)).map(|j| (ts.iter().map(|t| f64::from(value(t, j))).sum(), j)));
+        }
+        let pick = keys.len().checked_sub(1).map(|n| n / 2).map(|m| {
+            let by = |a: &(f64, usize), b: &(f64, usize)| {
+                a.0.total_cmp(&b.0).then_with(|| {
+                    ts.iter().map(|t| value(t, a.1).total_cmp(&value(t, b.1))).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            };
+            keys.select_nth_unstable_by(m, by).1.1
+        });
+        for (o, t) in out.iter_mut().zip(ts) {
+            o.push(pick.map_or(f32::NAN, |j| value(t, j)));
+        }
+    }
+    out
 }
 
 /// The most cells × classes the groups being read count at once: [`MAX_VALUES`], or for frequency,
@@ -1808,6 +2110,13 @@ pub fn reduce_start(s: &mut Session, p: &Value) -> Result<ReduceRun, String> {
     let merged = super::cube_catalog::with_entry(p)?;
     let p: &Value = &merged;
     let stat = Stat::parse(p)?;
+    // Several bands keep a cell's bands together: from the same dates (mean), or one date's.
+    if p.get("assets").is_some_and(|a| !a.is_null()) && !matches!(stat, Stat::Mean | Stat::Median | Stat::First) {
+        return Err(format!(
+            "assets takes mean, median or first, which keep each cell's bands of the same dates, not {}: give one \"asset\" for it",
+            stat.code()
+        ));
+    }
     let min_share = min_share(p)?;
     let by = match ps(p, "by").map(str::trim) {
         None | Some("") => By::All,
@@ -1816,7 +2125,26 @@ pub fn reduce_start(s: &mut Session, p: &Value) -> Result<ReduceRun, String> {
         Some(x) if x.eq_ignore_ascii_case("month") => By::Month,
         Some(x) => return Err(format!("by is all, year or month, not {x}")),
     };
+    // First's order, checked before the cube is read; a masked cube's dates by clear share by default.
+    let order = match p.get("order").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) if stat != Stat::First => return Err(format!("order is first's (which date a cell takes first), not {}'s", stat.code())),
+        Some(v) => Some(match v.as_str().map(str::trim) {
+            Some(x) if x.eq_ignore_ascii_case("clear") => Order::Clear,
+            Some(x) if x.eq_ignore_ascii_case("date") => Order::Date,
+            Some(x) if x.eq_ignore_ascii_case("-date") => Order::Latest,
+            _ => return Err(format!("order is clear, date or -date, not {v}")),
+        }),
+    };
     let cube = cube_from(s, p, SUMMARY)?;
+    let order = match order {
+        Some(Order::Clear) if !cube.masked() => {
+            return Err("order clear ranks the dates by the share of the area their mask lets through: give \"mask\"".into());
+        }
+        Some(o) => o,
+        None if cube.masked() => Order::Clear,
+        None => Order::Date,
+    };
     let mut steps = steps(cube.dates(), cube.period(), p)?;
     let date = |i: usize| cube.dates().get(i).copied().unwrap_or(f64::NAN);
     // Changes and runs are counted from each date to the next: the dates in order, which a Zarr
@@ -1871,7 +2199,7 @@ pub fn reduce_start(s: &mut Session, p: &Value) -> Result<ReduceRun, String> {
             (name, keys.iter().filter(|k| **k == key).count())
         })
         .collect();
-    Ok(ReduceRun { cube, steps, stat, min_share, group_of, groups })
+    Ok(ReduceRun { cube, steps, stat, min_share, group_of, groups, order })
 }
 
 /// `cube.reduce`: the summary computed here (blocking), its progress told where only a shell waits
@@ -2068,9 +2396,9 @@ mod tests {
     #[test]
     fn totals_and_columns_too_large_to_hold_are_errors() {
         for stat in [super::Stat::Min, super::Stat::Std, super::Stat::Count] {
-            let e = super::Totals::new(stat, usize::MAX / 2).err().unwrap_or_default();
+            let e = super::Totals::new(stat, usize::MAX / 2, 1).err().unwrap_or_default();
             assert!(e.contains("not enough memory"), "{e}");
-            assert!(super::Totals::new(stat, 4).is_ok());
+            assert!(super::Totals::new(stat, 4, 1).is_ok());
         }
         let mut outs = Vec::new();
         let e = super::stack_columns(&mut outs, &[], vec![(Some(1.0), vec![2.0])], &[], Some(usize::MAX / 2)).unwrap_err();
@@ -2083,7 +2411,7 @@ mod tests {
     #[test]
     fn groups_being_read_share_the_class_cap() {
         let group = |classes: &[f64]| {
-            let mut t = super::Totals::new(super::Stat::Mode, 10).unwrap();
+            let mut t = super::Totals::new(super::Stat::Mode, 10, 1).unwrap();
             for (c, v) in classes.iter().enumerate() {
                 t.add(c, *v);
             }

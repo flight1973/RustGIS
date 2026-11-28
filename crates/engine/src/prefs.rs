@@ -328,7 +328,7 @@ fn lock(path: &Path) -> Result<Locked, String> {
         }
         Ok(Locked::Unlockable)
     };
-    std::fs::create_dir_all(dir).map_err(|error| format!("could not save preferences: couldn't create {}: {error}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|error| format!("couldn't create {}: {error}", dir.display()))?;
     let file = match rustgis_data::io::open_lock_file(&lock_path, true, 0o600) {
         Ok(file) => file,
         Err(error) => return unlockable(format!("couldn't open {}: {error}", lock_path.display())),
@@ -406,17 +406,13 @@ fn write_with(
     map.insert(key.to_string(), Value::String(value));
     let text = serde_json::to_vec(&map).map_err(|_| "could not serialize preferences")?;
     let dir = path.parent().ok_or("the settings folder isn't available")?;
-    std::fs::create_dir_all(dir).and_then(|_| rustgis_data::io::replace_atomic(path, &text)).map_err(|error| match &set_aside {
-        Some(backup) => format!("could not save preferences: {error}; malformed preferences were kept at {}", backup.display()),
-        None => format!("could not save preferences: {error}"),
-    })?;
-    sync(path).map_err(|error| match &set_aside {
-        Some(backup) => format!(
-            "preferences were replaced, but their durability could not be confirmed: {error}; malformed preferences were kept at {}",
-            backup.display()
-        ),
-        None => format!("preferences were replaced, but their durability could not be confirmed: {error}"),
-    })?;
+    // The app wraps these in "Settings could not be saved reliably (…)", so they don't repeat it.
+    let kept = |message: String| match &set_aside {
+        Some(backup) => format!("{message}; malformed preferences were kept at {}", backup.display()),
+        None => message,
+    };
+    std::fs::create_dir_all(dir).and_then(|_| rustgis_data::io::replace_atomic(path, &text)).map_err(|error| kept(error.to_string()))?;
+    sync(path).map_err(|error| kept(format!("preferences were replaced, but their durability could not be confirmed: {error}")))?;
     Ok(Updated::Saved(set_aside))
 }
 
@@ -496,7 +492,8 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 }
 
 /// Returns the open copy when its bytes match, so the caller can confirm its durability.
-/// Symlink paths and read errors do not establish a match; sync failures remain distinct.
+/// Symlink paths and read errors do not establish a match. This doesn't sync: the caller confirms
+/// durability on the returned file.
 fn same_contents(source: &[u8], target: &Path) -> std::io::Result<Option<std::fs::File>> {
     if !std::fs::symlink_metadata(target)?.file_type().is_file() {
         return Ok(None);
@@ -665,10 +662,12 @@ mod tests {
         // At exit the retry waits (a little) for the other copy to let go.
         let held = lock(&path).unwrap();
         assert_eq!(write_in(&path, "theme", "exit").unwrap(), Updated::Busy);
-        let other = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200)); // test-wait: another copy holding the lock briefly
-            drop(held);
-        });
+        let other = std::thread::Builder::new()
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200)); // test-wait: another copy holding the lock briefly
+                drop(held);
+            })
+            .unwrap();
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::from_millis(1500));
         other.join().unwrap();
         assert_eq!((said.len(), left), (1, false), "{said:?}");
@@ -832,10 +831,12 @@ mod tests {
         // The other copy, a newer RustGIS, stores the key as an object, then lets go.
         let newer = r#"{"data_sources":{"version":2}}"#;
         std::fs::write(&path, newer).unwrap();
-        let other = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100)); // test-wait: another copy holding the lock briefly
-            drop(held);
-        });
+        let other = std::thread::Builder::new()
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100)); // test-wait: another copy holding the lock briefly
+                drop(held);
+            })
+            .unwrap();
         let started = std::time::Instant::now();
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::from_millis(1500));
         other.join().unwrap();
