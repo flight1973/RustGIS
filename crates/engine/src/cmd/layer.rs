@@ -520,9 +520,11 @@ pub fn commands() -> Vec<C> {
             let name = s_req(p, "field")?.to_string();
             let id = s.layer_id(p)?;
             let l = s.map().layer(id).ok_or("no such layer")?;
-            // A field a class labels with already, as stored, or one named anew (a case twin's name
-            // refused, as it would read the first twin; #1955).
-            let own = std::iter::once(&l.labels.default).chain(&l.labels.classes).any(|c| c.field == name);
+            // The field the class labels with already, as stored, or one named anew (a case twin's
+            // name refused, as it would read the first twin; #1955). Only the class given: another
+            // class's stored name is a name given anew to this one.
+            let mut probe = l.labels.clone();
+            let own = super::labels::class_in(&mut probe, p)?.field == name;
             let fi = if own { l.dataset.field_index(&name) } else { super::edit::kept_field(&l.dataset, &name, "a label class")? };
             let fname = fi.and_then(|i| l.dataset.fields.get(i)).map(|f| f.name.clone());
             let fname = fname.ok_or_else(|| format!("no field named '{name}'"))?;

@@ -2910,12 +2910,12 @@ mod tests {
         s.run("report.new", &json!({"layer": "wide", "name": "R"})).unwrap();
         assert_eq!(s.project.reports[1].fields.len(), 64);
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert!(said.iter().any(|n| n == "R: the report lists the first 64 of the layer's 66 fields"), "{said:?}");
+        assert!(said.iter().any(|n| n == "R: the report lists the first 64 of the layer's 66 fields without a case twin"), "{said:?}");
         assert!(said.iter().any(|n| n.starts_with("R: fields named the same but for case are left out (Pop, pop)")), "{said:?}");
         let mark = s.notice_mark();
         s.run("report.autofill", &json!({"report": "R"})).unwrap();
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert!(said.iter().any(|n| n == "R: the first 64 of the layer's 66 fields are filled in"), "{said:?}");
+        assert!(said.iter().any(|n| n == "R: the first 64 of the layer's 66 fields without a case twin are filled in"), "{said:?}");
         assert!(said.iter().any(|n| n.contains("(Pop, pop)")), "{said:?}");
         // Nothing to remove: refused, naming it; there to remove: removed.
         for (command, extra, error) in [
@@ -3018,6 +3018,42 @@ mod tests {
         s.run("labels.field", &json!({"layer": id, "field": "V"})).unwrap();
         s.run("report.update", &json!({"report": "R", "sort": "V"})).unwrap();
         assert_eq!(s.project.reports[0].sort.as_deref(), Some("v"));
+    }
+
+    /// A twin's name a setting stores already is kept only by that setting: a label class's own,
+    /// not another class's, and a report's own chart, picture and attachments fields; a twin's
+    /// name given anew is refused (#1955).
+    #[test]
+    fn a_stored_twin_name_is_kept_only_by_its_own_setting() {
+        let mut s = Session::new(crate::Project::default());
+        let mut ds = Dataset::new("twins", GeometryType::Point, ["X", "x", "v"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); 3]);
+        let id = s.map_mut().add_dataset(ds);
+        s.run("labels.class.add", &json!({"layer": id, "name": "A"})).unwrap();
+        s.run("labels.class.add", &json!({"layer": id, "name": "B"})).unwrap();
+        s.run("report.new", &json!({"layer": "twins", "name": "R", "fields": ["v"]})).unwrap();
+        // As an older project stored them.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.labels.class_mut("A").unwrap().field = "x".into();
+        let r = &mut s.project.reports[0];
+        (r.picture_field, r.attachments_field) = (Some("x".into()), Some("x".into()));
+        r.chart = Some(rustgis_map::report::ReportChart { category: "x".into(), value: Some("x".into()) });
+        let twin = |error: String| assert!(error.contains("names 'X' and 'x' ignoring case"), "{error}");
+        // Another class's stored name is a name given anew to B.
+        twin(s.run("labels.field", &json!({"layer": id, "class": "B", "field": "x"})).unwrap_err());
+        s.run("labels.field", &json!({"layer": id, "class": "A", "field": "x"})).unwrap();
+        // The report's own, sent again as stored: kept.
+        s.run("report.dynamicPicture", &json!({"report": "R", "field": "x"})).unwrap();
+        s.run("report.attachments", &json!({"report": "R", "field": "x"})).unwrap();
+        s.run("report.chart", &json!({"report": "R", "category": "x", "value": "x"})).unwrap();
+        let r = &s.project.reports[0];
+        assert_eq!((r.picture_field.as_deref(), r.attachments_field.as_deref()), (Some("x"), Some("x")));
+        assert_eq!(r.chart.as_ref().map(|c| (c.category.as_str(), c.value.as_deref())), Some(("x", Some("x"))));
+        // The other twin's name, given anew: refused.
+        twin(s.run("report.dynamicPicture", &json!({"report": "R", "field": "X"})).unwrap_err());
+        twin(s.run("report.attachments", &json!({"report": "R", "field": "X"})).unwrap_err());
+        twin(s.run("report.chart", &json!({"report": "R", "category": "X"})).unwrap_err());
+        twin(s.run("report.chart", &json!({"report": "R", "category": "x", "value": "X"})).unwrap_err());
     }
 
     /// Deleting the first of two twins a report on the layer named (fields, groups, statistics,

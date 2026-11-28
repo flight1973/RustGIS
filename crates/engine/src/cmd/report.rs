@@ -149,9 +149,16 @@ pub fn commands() -> Vec<C> {
             r.fields = names;
             let (answer, report) = (json!({"fields": r.fields}), r.name.clone());
             // A layer with more fields than a report takes: the first are filled in, and that is
-            // said (#1896), with the layer's own count of fields.
+            // said (#1896), with the count of the layer's fields a report may take (those without
+            // a case twin, which are said apart).
             if full {
-                s.notify(format!("{report}: the first {MAX_ITEMS} of the layer's {all} fields are filled in"), false);
+                let key = if twins.is_empty() {
+                    "{report}: the first {count} of the layer's {all} fields are filled in"
+                } else {
+                    "{report}: the first {count} of the layer's {all} fields without a case twin are filled in"
+                };
+                let args = [("report", report.clone().into()), ("count", MAX_ITEMS.to_string().into()), ("all", all.to_string().into())];
+                s.notify_text(NoticeText::format(key, args), false);
             }
             if let Some(note) = twins_left_out(&report, &twins) {
                 s.notify_text(note, false);
@@ -198,19 +205,19 @@ pub fn commands() -> Vec<C> {
         .when(need_report)
         .params(r#"{"report"?, "field": name, "remove"?: bool}"#),
         C::new("report.attachments", "Attachments", "Data › Data Design", |s, p| {
-            let (i, field) = optional_field(s, p)?;
+            let (i, field) = optional_field(s, p, own_attachments)?;
             let r = s.project.reports.get_mut(i).ok_or("no report")?;
             r.attachments_field = field;
             Ok(json!({"field": r.attachments_field}))
-        }).inputs(optional_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        }).inputs(attachments_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_report)
         .params(r#"{"report"?, "field": name of a field listing each record's attachments (paths separated by ';')|null}"#),
         C::new("report.dynamicPicture", "Dynamic Picture", "Data › Data Design", |s, p| {
-            let (i, field) = optional_field(s, p)?;
+            let (i, field) = optional_field(s, p, own_picture)?;
             let r = s.project.reports.get_mut(i).ok_or("no report")?;
             r.picture_field = field;
             Ok(json!({"field": r.picture_field}))
-        }).inputs(optional_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        }).inputs(picture_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_report)
         .params(r#"{"report"?, "field": name of a field holding a picture path or base64 PNG/JPEG|null}"#),
         C::new("report.chart", "Chart Frame", "Data › Data Design", |s, p| {
@@ -218,9 +225,9 @@ pub fn commands() -> Vec<C> {
             let chart = match p.get("category") {
                 None | Some(Value::Null) => None,
                 Some(_) => {
-                    let (_, category) = field_of(s, p, "category")?;
+                    let (_, category) = own_field_of(s, p, "category", own_category)?;
                     let value = match ps(p, "value") {
-                        Some(_) => Some(field_of(s, p, "value")?.1),
+                        Some(_) => Some(own_field_of(s, p, "value", own_value)?.1),
                         None => None,
                     };
                     Some(ReportChart { category, value })
@@ -296,11 +303,43 @@ fn field_of(input: &impl super::InputSource, p: &Value, key: &str) -> Result<(us
     Ok((i, field))
 }
 
-/// `field` as a field of the report's layer, or `None` for null/absent.
-fn optional_field(input: &impl super::InputSource, p: &Value) -> Result<(usize, Option<String>), String> {
+/// What a report stores already for a command's field ([`own_field_of`]).
+type Own = fn(&Report) -> Option<&str>;
+
+fn own_attachments(r: &Report) -> Option<&str> {
+    r.attachments_field.as_deref()
+}
+
+fn own_picture(r: &Report) -> Option<&str> {
+    r.picture_field.as_deref()
+}
+
+fn own_category(r: &Report) -> Option<&str> {
+    r.chart.as_ref().map(|c| c.category.as_str())
+}
+
+fn own_value(r: &Report) -> Option<&str> {
+    r.chart.as_ref().and_then(|c| c.value.as_deref())
+}
+
+/// [`field_of`], except that the name the report stores already for it (`own`), given again as
+/// stored, is kept as it is: a case twin's name an older project stored can be set again, as
+/// report.update's sort can; a twin's name given anew is refused (#1955).
+fn own_field_of(input: &impl super::InputSource, p: &Value, key: &str, own: Own) -> Result<(usize, String), String> {
+    let i = index_input(input, p)?;
+    let name = ps(p, key).ok_or_else(|| format!("{key} is required"))?;
+    let context = input.input_context();
+    if context.project.reports.get(i).and_then(own) == Some(name) {
+        return Ok((i, name.to_string()));
+    }
+    field_of(input, p, key)
+}
+
+/// `field` as a field of the report's layer ([`own_field_of`]), or `None` for null/absent.
+fn optional_field(input: &impl super::InputSource, p: &Value, own: Own) -> Result<(usize, Option<String>), String> {
     match p.get("field") {
         None | Some(Value::Null) => Ok((index_input(input, p)?, None)),
-        Some(_) => field_of(input, p, "field").map(|(i, f)| (i, Some(f))),
+        Some(_) => own_field_of(input, p, "field", own).map(|(i, f)| (i, Some(f))),
     }
 }
 
@@ -575,7 +614,14 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
     let i = s.project.reports.len() - 1;
     s.active_report = Some(i);
     if first_of {
-        s.notify(format!("{name}: the report lists the first {MAX_ITEMS} of the layer's {all} fields"), false);
+        // Counting the fields a report may take: those without a case twin, said apart.
+        let key = if twins.is_empty() {
+            "{report}: the report lists the first {count} of the layer's {all} fields"
+        } else {
+            "{report}: the report lists the first {count} of the layer's {all} fields without a case twin"
+        };
+        let args = [("report", name.clone().into()), ("count", MAX_ITEMS.to_string().into()), ("all", all.to_string().into())];
+        s.notify_text(NoticeText::format(key, args), false);
     }
     if let Some(note) = twins_left_out(&name, &twins) {
         s.notify_text(note, false);
@@ -1377,7 +1423,6 @@ fn import_layer(input: &impl super::InputSource, p: &Value, r: &mut Report) -> R
     Ok(())
 }
 
-/// Finds a literal feature layer active-map first, then in project order.
 /// Whether a report naming layer `name` reads layer `id` of the active map, resolved as
 /// [`find_layer_map`] resolves it: a same-named layer of another map is another layer.
 pub(super) fn names_layer(s: &Session, name: &str, id: u32) -> bool {
@@ -1390,6 +1435,7 @@ pub(super) fn named_elsewhere(s: &Session, name: &str) -> bool {
     s.project.maps.iter().filter(|m| !std::ptr::eq(*m, s.map())).any(|m| m.layer_by_name(name).is_some())
 }
 
+/// Finds a literal feature layer active-map first, then in project order.
 fn find_layer_map<'a>(input: &'a impl super::InputSource, name: &str) -> Option<(&'a rustgis_map::Map, &'a Layer)> {
     let context = input.input_context();
     let s = &context;
@@ -1414,9 +1460,19 @@ fn layer_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     inputs.extend(object_inputs(input, p)?);
     Ok(inputs)
 }
+/// [`optional_inputs`] of report.attachments.
+fn attachments_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    optional_inputs(input, p, own_attachments)
+}
+
+/// [`optional_inputs`] of report.dynamicPicture.
+fn picture_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    optional_inputs(input, p, own_picture)
+}
+
 /// Binds a field-dependent layer only when an optional field is actually supplied.
-fn optional_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    let (i, field) = optional_field(input, p)?;
+fn optional_inputs(input: &super::InputContext<'_>, p: &Value, own: Own) -> Result<super::Inputs, String> {
+    let (i, field) = optional_field(input, p, own)?;
     let mut inputs =
         if field.is_some() { owning_inputs(input, layer_of_input(input, i)?) } else { super::Inputs::layers(std::iter::empty()) };
     inputs.extend(object_inputs(input, p)?);
@@ -1427,7 +1483,7 @@ fn chart_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     if p.get("category").is_none_or(Value::is_null) {
         return object_inputs(input, p);
     }
-    let (i, _) = field_of(input, p, "category")?;
+    let (i, _) = own_field_of(input, p, "category", own_category)?;
     {
         let mut inputs = owning_inputs(input, layer_of_input(input, i)?);
         inputs.extend(object_inputs(input, p)?);
