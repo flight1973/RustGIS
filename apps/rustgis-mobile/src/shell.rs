@@ -652,8 +652,11 @@ fn use_picker<P: Phone + 'static>(
 impl<P: Phone> eframe::App for App<P> {
     /// When the event loop exits, give the recovery writer a short chance to finish the latest
     /// edit. The next launch offers the last complete copy, if one exists.
+    /// Settings left to save are tried once more, as on the desktop, within a shorter wait: the
+    /// phone may end the app soon after. What still isn't saved is logged with why.
     fn on_exit(&mut self) {
         self.app.finish_recovery_copy();
+        self.app.save_prefs_at_exit(std::time::Duration::from_millis(500));
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
