@@ -2233,7 +2233,7 @@ fn traverse(s: &mut Session, p: &Json) -> CmdResult {
 /// The field design names `name` ([`super::edit::kept_field`]): design reads its field by name,
 /// the first so named ignoring case, so a name with case twins is refused. Every design command
 /// finds its fields through this (#1955).
-fn design_field(ds: &rustgis_data::Dataset, name: &str, what: &str) -> Result<usize, String> {
+fn design_field(ds: &rustgis_data::Dataset, name: &str, what: &'static str) -> Result<usize, String> {
     super::edit::kept_field(ds, name, what)?.ok_or_else(|| format!("no field named '{name}'"))
 }
 

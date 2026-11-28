@@ -233,13 +233,14 @@ pub(crate) use rustgis_data::find_field as field_in;
 /// `name`: the first field so named ignoring case ([`Dataset::field_index`]). Refused when the layer
 /// has more than one field so named, even if one is named exactly so, since it would read the
 /// first of them whichever was meant (#1955).
-pub(crate) fn kept_field(ds: &Dataset, name: &str, what: &str) -> Result<Option<usize>, String> {
+pub(crate) fn kept_field(ds: &Dataset, name: &str, what: &'static str) -> Result<Option<usize>, String> {
     if ds.has_case_twin(name) {
         let twins: Vec<String> = ds.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(name)).map(|f| format!("'{}'", f.name)).collect();
-        return Err(format!(
-            "'{name}' names {} ignoring case, and {what} reads its field by name ignoring case, so it would use the first: copy the first into a field of another name (Add Field, then Calculate Field) and delete it, or rename one in the source data",
-            twins.join(" and ")
-        ));
+        return Err(NoticeText::format(
+            "'{name}' names {twins} ignoring case, and {what} reads its field by name ignoring case, so it would use the first: copy the first into a field of another name (Add Field, then Calculate Field) and delete it, or rename one in the source data",
+            [("name", name.to_string().into()), ("twins", twins.join(" and ").into()), ("what", NoticeText::term(what))],
+        )
+        .english());
     }
     Ok(ds.field_index(name))
 }
@@ -1439,11 +1440,14 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         }
     }
     let clause_note = (!clauses_gone.is_empty()).then(|| {
-        let (classes, they) = if clauses_gone.len() == 1 { ("class", "the class is") } else { ("classes", "the classes are") };
-        format!(
-            "{}: the clause of its label {classes} {} read the deleted field {removed}, so {they} turned off",
-            l.name,
-            clauses_gone.join(", ")
+        let key = if clauses_gone.len() == 1 {
+            "{layer}: the clause of its label class {classes} read the deleted field {field}, so the class is turned off"
+        } else {
+            "{layer}: the clause of its label classes {classes} read the deleted field {field}, so the classes are turned off"
+        };
+        NoticeText::format(
+            key,
+            [("layer", l.name.clone().into()), ("classes", clauses_gone.join(", ").into()), ("field", removed.clone().into())],
         )
     });
     let label_note = match label_gone.as_slice() {
@@ -1487,11 +1491,18 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let moved = l.labels.repoint_fields(&l.dataset, names_removed);
     let moved_note = (!moved.is_empty()).then(|| {
         let on = match l.labels.classes.iter().find(|c| moved.contains(&c.name)).map(|c| c.field.as_str()) {
-            Some(f) if !f.is_empty() => format!("field {f}"),
-            _ => "no field".to_string(),
+            Some(f) if !f.is_empty() => NoticeText::format("field {field}", [("field", f.to_string().into())]),
+            _ => NoticeText::term("no field"),
         };
-        let (classes, it) = if moved.len() == 1 { ("class", "it labels") } else { ("classes", "they label") };
-        format!("{}: its label {classes} {} used the deleted field {removed}, so {it} {on}", l.name, moved.join(", "))
+        let key = if moved.len() == 1 {
+            "{layer}: its label class {classes} used the deleted field {field}, so it labels {on}"
+        } else {
+            "{layer}: its label classes {classes} used the deleted field {field}, so they label {on}"
+        };
+        NoticeText::format(
+            key,
+            [("layer", l.name.clone().into()), ("classes", moved.join(", ").into()), ("field", removed.clone().into()), ("on", on)],
+        )
     });
     // A definition query that reads the field was refused above; one that already didn't read is
     // kept as it is, so its text isn't lost.
@@ -1503,12 +1514,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     d.domains.retain(|x| !names_removed(&x.field));
     match domains - d.domains.len() {
         0 => {}
-        1 => design_gone.push("its domain".to_string()),
-        n => design_gone.push(format!("{n} domains")),
+        1 => design_gone.push(NoticeText::term("its domain")),
+        n => design_gone.push(NoticeText::format("{count} domains", [("count", n.to_string().into())])),
     }
     if d.subtypes.as_ref().is_some_and(|st| names_removed(&st.field)) {
         d.subtypes = None;
-        design_gone.push("the subtypes".into());
+        design_gone.push(NoticeText::term("the subtypes"));
     }
     if let Some(st) = &mut d.subtypes {
         let mut defaults = 0;
@@ -1519,8 +1530,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         }
         match defaults {
             0 => {}
-            1 => design_gone.push("1 subtype default".into()),
-            n => design_gone.push(format!("{n} subtype defaults")),
+            1 => design_gone.push(NoticeText::term("1 subtype default")),
+            n => design_gone.push(NoticeText::format("{count} subtype defaults", [("count", n.to_string().into())])),
         }
     }
     let quoted = |names: Vec<String>| names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
@@ -1528,7 +1539,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         d.contingent.iter().filter(|c| c.fields.iter().any(|f| names_removed(f))).map(|c| c.name.clone()).collect();
     d.contingent.retain(|c| !c.fields.iter().any(|f| names_removed(f)));
     if !contingent.is_empty() {
-        design_gone.push(format!("contingent values {}", quoted(contingent)));
+        design_gone.push(NoticeText::format("contingent values {names}", [("names", quoted(contingent).into())]));
     }
     let ds = rustgis_data::Dataset::new(l.dataset.name.clone(), l.dataset.geometry_type, l.dataset.fields.clone());
     let reads_on = |r: &rustgis_map::design::AttributeRule| {
@@ -1555,10 +1566,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         )
     });
     let design_note = (!design_gone.is_empty()).then(|| {
-        format!(
-            "{}: its data design used the deleted field {removed}, so it loses {}",
-            l.name,
-            and_list(&design_gone.iter().map(String::as_str).collect::<Vec<_>>())
+        NoticeText::format(
+            "{layer}: its data design used the deleted field {field}, so it loses {parts}",
+            [("layer", l.name.clone().into()), ("field", removed.clone().into()), ("parts", and_text(design_gone))],
         )
     });
     // Nor its diagram: the field's slice or bar goes, the range of sums a scaled size grows over is
@@ -1632,11 +1642,22 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             Some(format!("{}: its symbol's {} expressions read the deleted field {removed}, so they are removed", l.name, and_list(many)))
         }
     };
-    for note in [extrusion_note, rotation_note, size_note, by_note, label_note, clause_note, restart_note, moved_note, design_note]
-        .into_iter()
-        .flatten()
+    let plain = |note: Option<String>| note.map(NoticeText::from);
+    for note in [
+        plain(extrusion_note),
+        plain(rotation_note),
+        plain(size_note),
+        plain(by_note),
+        plain(label_note),
+        clause_note,
+        plain(restart_note),
+        moved_note,
+        design_note,
+    ]
+    .into_iter()
+    .flatten()
     {
-        s.notify(note, false);
+        s.notify_text(note, false);
     }
     if let Some(note) = diagram_note {
         s.notify(note, false);
@@ -1694,22 +1715,47 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         s.notify(note, false);
     }
     // Nor the reports on the layer, when a twin is left that they would go on to read: what they
-    // named the deleted field by goes, said once a report (#1955).
+    // named the deleted field by goes, said once a report (#1955). Only a report that reads this
+    // layer ([`super::report::names_layer`]); one whose layer name another map has too may be
+    // meant for that layer, which still has the field: kept as it is, and said.
     if twin_left {
         let mut report_notes = Vec::new();
-        for r in s.project.reports.iter_mut().filter(|r| r.layer.eq_ignore_ascii_case(&layer_name)) {
+        let reads: Vec<(bool, bool)> = s
+            .project
+            .reports
+            .iter()
+            .map(|r| (super::report::names_layer(s, &r.layer, id), super::report::named_elsewhere(s, &r.layer)))
+            .collect();
+        for (r, (ours, elsewhere)) in s.project.reports.iter_mut().zip(reads) {
+            if !ours {
+                continue;
+            }
+            if elsewhere {
+                let names = r.fields.iter().chain(&r.groups).chain(r.stats.iter().map(|x| &x.field)).any(|f| names_removed(f))
+                    || [&r.sort, &r.picture_field, &r.attachments_field].into_iter().any(|f| f.as_deref().is_some_and(names_removed))
+                    || r.chart.as_ref().is_some_and(|c| names_removed(&c.category) || c.value.as_deref().is_some_and(names_removed));
+                if names {
+                    report_notes.push(NoticeText::format(
+                        "{report}: it names the deleted field {field}, which on this map it would read as its twin; another map has a layer named {layer} too, so the report is kept as it is",
+                        [("report", r.name.clone().into()), ("field", removed.clone().into()), ("layer", r.layer.clone().into())],
+                    ));
+                }
+                continue;
+            }
             let mut gone = Vec::new();
             let (fields, groups, stats) = (r.fields.len(), r.groups.len(), r.stats.len());
             r.fields.retain(|f| !names_removed(f));
             r.groups.retain(|f| !names_removed(f));
             r.stats.retain(|x| !names_removed(&x.field));
-            for (before, after, what) in
-                [(fields, r.fields.len(), "field"), (groups, r.groups.len(), "group"), (stats, r.stats.len(), "statistic")]
-            {
+            for (before, after, one, many) in [
+                (fields, r.fields.len(), "a field", "{count} fields"),
+                (groups, r.groups.len(), "a group", "{count} groups"),
+                (stats, r.stats.len(), "a statistic", "{count} statistics"),
+            ] {
                 match before.saturating_sub(after) {
                     0 => {}
-                    1 => gone.push(format!("a {what}")),
-                    n => gone.push(format!("{n} {what}s")),
+                    1 => gone.push(NoticeText::term(one)),
+                    n => gone.push(NoticeText::format(many, [("count", n.to_string().into())])),
                 }
             }
             for (slot, what) in [
@@ -1719,26 +1765,34 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             ] {
                 if slot.as_deref().is_some_and(names_removed) {
                     *slot = None;
-                    gone.push(what.to_string());
+                    gone.push(NoticeText::term(what));
                 }
             }
             if r.chart.as_ref().is_some_and(|c| names_removed(&c.category) || c.value.as_deref().is_some_and(names_removed)) {
                 r.chart = None;
-                gone.push("its chart".to_string());
+                gone.push(NoticeText::term("its chart"));
             }
             if !gone.is_empty() {
-                report_notes.push(format!(
-                    "{}: it named the deleted field {removed} in {}, so they are removed",
-                    r.name,
-                    and_list(&gone.iter().map(String::as_str).collect::<Vec<_>>())
+                report_notes.push(NoticeText::format(
+                    "{report}: it named the deleted field {field} in {parts}, so they are removed",
+                    [("report", r.name.clone().into()), ("field", removed.clone().into()), ("parts", and_text(gone))],
                 ));
             }
         }
         for note in report_notes {
-            s.notify(note, false);
+            s.notify_text(note, false);
         }
     }
     Ok(json!({"rulesRemoved": removed_rules}))
+}
+
+/// [`and_list`] of translatable parts: `a`, `a and b`, `a, b and c`.
+fn and_text(mut parts: Vec<NoticeText>) -> NoticeText {
+    match parts.pop() {
+        None => String::new().into(),
+        Some(last) if parts.is_empty() => last,
+        Some(last) => NoticeText::format("{rest} and {last}", [("rest", NoticeText::list(parts)), ("last", last)]),
+    }
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -3001,6 +3055,43 @@ mod tests {
                 assert!(said.iter().all(|n| !n.starts_with("R:")), "{said:?}");
             }
         }
+    }
+
+    /// A report whose layer name another map has too may be meant for that map's layer, which still
+    /// has the field: deleting the first twin here keeps the report as it is, and says so; a report
+    /// on another layer is left alone (#1955).
+    #[test]
+    fn deleting_a_twin_keeps_a_report_another_map_may_read() {
+        let mut s = Session::new(crate::Project::default());
+        let twins = |name: &str, fields: &[&str]| {
+            let mut ds = Dataset::new(name, GeometryType::Point, fields.iter().map(|f| Field::new(*f, FieldType::Double)).collect());
+            ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1.0, 1.0))), vec![Value::Float(1.0); fields.len()]);
+            ds
+        };
+        s.map_mut().add_dataset(twins("twins", &["Pop", "pop", "n"]));
+        s.map_mut().add_dataset(twins("other", &["Pop", "n"]));
+        for (report, layer) in [("R", "twins"), ("O", "other")] {
+            s.run("report.new", &json!({"layer": layer, "name": report, "fields": ["n"]})).unwrap();
+        }
+        for r in &mut s.project.reports {
+            r.fields.push("Pop".into());
+            r.sort = Some("Pop".into());
+        }
+        s.run("map.new", &json!({"name": "Second"})).unwrap();
+        s.map_mut().add_dataset(twins("twins", &["Pop", "n"]));
+        s.run("map.activate", &json!({"name": "Map"})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.deleteField", &json!({"layer": "twins", "field": "Pop"})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        for r in &s.project.reports {
+            assert!(r.fields == ["n", "Pop"] && r.sort.as_deref() == Some("Pop"), "{}: {:?}", r.name, r.fields);
+        }
+        assert!(
+            said.iter().any(|n| n
+                == "R: it names the deleted field Pop, which on this map it would read as its twin; another map has a layer named twins too, so the report is kept as it is"),
+            "{said:?}"
+        );
+        assert!(said.iter().all(|n| !n.starts_with("O:")), "{said:?}");
     }
 
     /// Deleting a field removes the label class clauses that read it and would go on to read its

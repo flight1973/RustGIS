@@ -10,6 +10,7 @@ use rustgis_map::symbology::fmt_num;
 use serde_json::{Value, json};
 
 use super::{b, f, ps};
+use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// Report files and report templates: JSON with these extensions.
@@ -153,7 +154,7 @@ pub fn commands() -> Vec<C> {
                 s.notify(format!("{report}: the first {MAX_ITEMS} of the layer's {all} fields are filled in"), false);
             }
             if let Some(note) = twins_left_out(&report, &twins) {
-                s.notify(note, false);
+                s.notify_text(note, false);
             }
             Ok(answer)
         }).inputs(layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -335,13 +336,15 @@ fn filled_in(ds: &rustgis_data::Dataset) -> FilledIn {
 
 /// The notice for the fields [`filled_in`] left out of report `report`, if any: the first
 /// [`TWINS_NAMED`] named, the rest counted.
-fn twins_left_out(report: &str, twins: &[String]) -> Option<String> {
+fn twins_left_out(report: &str, twins: &[String]) -> Option<NoticeText> {
     (!twins.is_empty()).then(|| {
-        let shown = twins.iter().take(TWINS_NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+        let shown: NoticeText = twins.iter().take(TWINS_NAMED).map(String::as_str).collect::<Vec<_>>().join(", ").into();
         let more = twins.len().saturating_sub(TWINS_NAMED);
-        let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
-        format!(
-            "{report}: fields named the same but for case are left out ({shown}{tail}): a report reads its field by name ignoring case, so it would use the first"
+        let shown =
+            if more > 0 { NoticeText::format("{names}, and {count} more", [("names", shown), ("count", more.to_string().into())]) } else { shown };
+        NoticeText::format(
+            "{report}: fields named the same but for case are left out ({names}): a report reads its field by name ignoring case, so it would use the first",
+            [("report", report.to_string().into()), ("names", shown)],
         )
     })
 }
@@ -396,7 +399,6 @@ struct Fitted {
 impl Fitted {
     /// Publishes only completed changes, with literal report names and translated operation text.
     fn notify(self, s: &mut Session, name: &str, when: &'static str) {
-        use crate::notice_text::NoticeText;
         for (n, key) in [
             (self.fields, "{name}: {n} report column(s) missing from the layer removed {when}"),
             (self.groups, "{name}: {n} report grouping field(s) missing from the layer removed {when}"),
@@ -576,7 +578,7 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
         s.notify(format!("{name}: the report lists the first {MAX_ITEMS} of the layer's {all} fields"), false);
     }
     if let Some(note) = twins_left_out(&name, &twins) {
-        s.notify(note, false);
+        s.notify_text(note, false);
     }
     if let Some(cut) = cut {
         s.notify(cut, false);
@@ -1376,6 +1378,18 @@ fn import_layer(input: &impl super::InputSource, p: &Value, r: &mut Report) -> R
 }
 
 /// Finds a literal feature layer active-map first, then in project order.
+/// Whether a report naming layer `name` reads layer `id` of the active map, resolved as
+/// [`find_layer_map`] resolves it: a same-named layer of another map is another layer.
+pub(super) fn names_layer(s: &Session, name: &str, id: u32) -> bool {
+    find_layer_map(s, name).is_some_and(|(map, layer)| std::ptr::eq(map, s.map()) && layer.id == id)
+}
+
+/// Whether a map other than the active one has a layer named `name`, which a report naming it
+/// reads while that map is active.
+pub(super) fn named_elsewhere(s: &Session, name: &str) -> bool {
+    s.project.maps.iter().filter(|m| !std::ptr::eq(*m, s.map())).any(|m| m.layer_by_name(name).is_some())
+}
+
 fn find_layer_map<'a>(input: &'a impl super::InputSource, name: &str) -> Option<(&'a rustgis_map::Map, &'a Layer)> {
     let context = input.input_context();
     let s = &context;
