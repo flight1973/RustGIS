@@ -6408,7 +6408,7 @@ impl RustGisApp {
             // command reads it.
             let window = cfg!(not(target_arch = "wasm32")) && p.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
             if !window && url.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|u| u.ends_with(".pmtiles")) {
-                let before = self.session.sources.generation;
+                let before = self.session.sources.changes();
                 let result = if let Some(id) = claim {
                     self.run_with_prepared("layer.addUrl", p.clone(), AppDispatch::InPlace(id))
                 } else {
@@ -6630,7 +6630,7 @@ impl RustGisApp {
                     if !rustgis_engine::data::source::is_remote_name(&url) {
                         p["cog"] = json!(true);
                     }
-                    let before = self.session.sources.generation;
+                    let before = self.session.sources.changes();
                     let pending = p.clone();
                     let added = if let Some(id) = claim {
                         self.run_with_prepared("layer.addUrl", p, AppDispatch::InPlace(id))
@@ -7057,7 +7057,7 @@ impl RustGisApp {
         if zoom && self.ui.link_zoomed {
             p["zoom"] = json!(false);
         }
-        let before = self.session.sources.generation;
+        let before = self.session.sources.changes();
         let pending = p.clone();
         match self.run_with_prepared("layer.addDownload", p, AppDispatch::Download(id)) {
             Ok(r) => {
@@ -7225,7 +7225,7 @@ impl RustGisApp {
                     let mut p = resolve.params;
                     p["tiles"] = json!(template);
                     let title = p["name"].as_str().unwrap_or("").to_string();
-                    let before = self.session.sources.generation;
+                    let before = self.session.sources.changes();
                     let r = self.run_with_prepared(
                         "service.add",
                         p,

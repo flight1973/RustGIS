@@ -45,6 +45,10 @@ pub struct Sources {
     /// Bumped on every change, so the app knows when to keep them.
     #[serde(skip)]
     pub generation: u64,
+    /// Of those, the bumps of [`Sources::rebase`]: a save laying this session's changes over
+    /// what is stored, which [`Sources::changes`] leaves out.
+    #[serde(skip)]
+    rebases: u64,
     /// What of the preference this version couldn't use, written back as it was.
     #[serde(skip)]
     kept: Kept,
@@ -419,6 +423,7 @@ impl Sources {
             self.removed.clear();
             self.details_changed.clear();
             self.generation += 1;
+            self.rebases += 1;
             return Ok(());
         };
         let mut next = Sources::from_json(stored);
@@ -534,8 +539,17 @@ impl Sources {
         next.removed.clear();
         next.details_changed.clear();
         next.generation = self.generation + 1;
+        next.rebases = self.rebases + 1;
         *self = next;
         Ok(())
+    }
+
+    /// Counts the changes this session made to the lists (a source noted, kept or forgotten),
+    /// leaving out saves ([`Sources::rebase`]), which also bump [`Sources::generation`]: a
+    /// caller asking whether a command noted a source compares two of these, so a save that
+    /// happens meanwhile doesn't count as one.
+    pub fn changes(&self) -> u64 {
+        self.generation.wrapping_sub(self.rebases)
     }
 
     /// Classifies the fields kept for each listed source again, against the source as it is now
