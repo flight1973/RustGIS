@@ -1502,6 +1502,16 @@ pub fn write_atomic_with<T, E: From<std::io::Error>>(
 /// `mode` on Unix, set through the open handle so the umask doesn't narrow it (`0o600` for one
 /// user's own, `0o666` for a lock accounts share); an existing one keeps its own.
 pub fn open_lock_file(path: &Path, create: bool, mode: u32) -> std::io::Result<std::fs::File> {
+    open_lock_file_with(path, create, mode, &mut || {})
+}
+
+/// How many times [`open_lock_file`] creates the file again when another process removes it
+/// between finding it there and opening it.
+const LOCK_FILE_TRIES: usize = 8;
+
+/// [`open_lock_file`], with `between` run after an existing file is found and before it is
+/// opened (a test removes it there, as another process may).
+fn open_lock_file_with(path: &Path, create: bool, mode: u32, between: &mut dyn FnMut()) -> std::io::Result<std::fs::File> {
     let refused = || std::io::Error::other(format!("{} isn't a regular file", path.display()));
     #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
     let _ = mode;
@@ -1519,10 +1529,21 @@ pub fn open_lock_file(path: &Path, create: bool, mode: u32) -> std::io::Result<s
     if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(refused());
     }
-    let (file, created) = match create.then(|| open(true)) {
-        Some(Ok(file)) => (file, true),
-        Some(Err(e)) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
-        _ => (open(false)?, false),
+    // Created here, else the one there: one removed in between (another process releasing or
+    // sweeping it) is created again, a bounded number of times.
+    let mut tries = 0;
+    let (file, created) = loop {
+        match create.then(|| open(true)) {
+            Some(Ok(file)) => break (file, true),
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        between();
+        match open(false) {
+            Ok(file) => break (file, false),
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound && tries + 1 < LOCK_FILE_TRIES => tries += 1,
+            Err(e) => return Err(e),
+        }
     };
     if !file.metadata()?.is_file() || std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(refused());
@@ -6405,6 +6426,31 @@ pub(crate) fn group_rings(rings: Vec<(Vec<Coord>, bool)>) -> Geometry {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A lock file another process removes between finding it there and opening it is created
+    /// again, not an error; without `create`, a missing one stays an error, and one there opens.
+    #[test]
+    fn a_lock_file_removed_meanwhile_is_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        std::fs::write(&path, b"").unwrap();
+        let mut removed = 0;
+        let file = open_lock_file_with(&path, true, 0o600, &mut || {
+            if removed == 0 {
+                std::fs::remove_file(&path).unwrap();
+            }
+            removed += 1;
+        });
+        assert!(file.is_ok_and(|f| f.metadata().is_ok_and(|m| m.is_file())), "created again");
+        assert!(path.is_file());
+        assert_eq!(removed, 1, "found there once, then made here");
+        // Not to create: a missing one is an error, one there opens.
+        std::fs::remove_file(&path).unwrap();
+        assert!(open_lock_file(&path, false, 0o600).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        std::fs::write(&path, b"").unwrap();
+        assert!(open_lock_file(&path, false, 0o600).is_ok());
+        assert!(open_lock_file(&path, true, 0o600).is_ok());
+    }
 
     /// A Shapefile's `.dbf` header holds the day it was written, which `dbase` takes from `time`'s
     /// clock: std's unless `time`'s `wasm-bindgen` feature is on, and std's clock panics on
