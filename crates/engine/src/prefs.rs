@@ -174,9 +174,7 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Resu
     if todo().is_empty() {
         return (said, false);
     }
-    // The browser keeps no preferences file: nothing is ever left to write there.
-    #[cfg(not(target_arch = "wasm32"))]
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     loop {
         let mut busy = false;
         {
@@ -222,13 +220,15 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Resu
                 }
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if busy && start.elapsed() < wait {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            continue;
+            // The browser keeps no preferences file, so nothing is ever left there to wait for
+            // (nor a thread to wait on).
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = wait;
         return (said, busy || !todo().is_empty());
     }
 }
