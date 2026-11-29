@@ -709,8 +709,11 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Null) => r.sort = None,
         // Its own sort set again, as stored, stays, a field of the layer still: only the twin
         // refusal is skipped.
+        // (Without its layer, as before, it is left as it is.)
         Some(Value::String(n)) if r.sort.as_deref() == Some(n.as_str()) => {
-            if l.ok_or("the report's layer isn't in the project")?.dataset.field_index(n).is_none() {
+            if let Some(layer) = l
+                && layer.dataset.field_index(n).is_none()
+            {
                 return Err(format!("no field '{n}'"));
             }
         }

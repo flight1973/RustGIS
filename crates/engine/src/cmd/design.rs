@@ -2636,10 +2636,20 @@ fn template(s: &mut Session, p: &Json) -> CmdResult {
     l.design.templates.push(FeatureTemplate { name: name.clone(), description, defaults });
     let (answer, layer) = (json!({"template": name, "templates": l.design.templates.len()}), l.name.clone());
     if !twins.is_empty() {
+        use crate::notice_text::NoticeText;
+        // The first ones named, the rest counted, as a report's twins are.
+        const NAMED: usize = 20;
+        let shown: NoticeText = twins.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ").into();
+        let more = twins.len().saturating_sub(NAMED);
+        let names = if more > 0 {
+            NoticeText::format("{names}, and {count} more", [("names", shown), ("count", more.to_string().into())])
+        } else {
+            shown
+        };
         s.notify_text(
-            crate::notice_text::NoticeText::format(
-                "{layer}: fields named the same but for case are left out of template {template} ({names}): a template default reads its field by name ignoring case, so it would fill the first",
-                [("layer", layer.into()), ("template", name.into()), ("names", twins.join(", ").into())],
+            NoticeText::format(
+                "{layer}: {count} fields named the same but for case are left out of template {template} ({names}): a template default reads its field by name ignoring case, so it would fill the first",
+                [("layer", layer.into()), ("count", twins.len().to_string().into()), ("template", name.into()), ("names", names)],
             ),
             false,
         );

@@ -3078,6 +3078,10 @@ mod tests {
         );
         assert_eq!(r.chart.as_ref().map(|c| c.category.as_str()), Some("gone"));
         assert_eq!(s.map().layer(id).unwrap().labels.class("A").map(|c| c.field.as_str()), Some("gone"));
+        // Without its layer, a report's stored sort set again with another change is left as it is.
+        s.project.reports[0].layer = "missing".into();
+        s.run("report.update", &json!({"report": "R", "name": "R2", "sort": "gone"})).unwrap();
+        assert_eq!((s.project.reports[0].name.as_str(), s.project.reports[0].sort.as_deref()), ("R2", Some("gone")));
         // Without a twin, a class's own name sent in another case is spelled as the field is.
         s.map_mut().layer_mut(id).unwrap().labels.class_mut("A").unwrap().field = "V".into();
         s.run("labels.field", &json!({"layer": id, "class": "A", "field": "V"})).unwrap();
@@ -3101,7 +3105,7 @@ mod tests {
             if twins {
                 assert_eq!(kept, ["n"]);
                 assert!(
-                    said.iter().any(|n| n.starts_with("t: fields named the same but for case are left out of template T (Pop, pop)")),
+                    said.iter().any(|n| n.starts_with("t: 2 fields named the same but for case are left out of template T (Pop, pop)")),
                     "{said:?}"
                 );
             } else {
@@ -3109,6 +3113,21 @@ mod tests {
                 assert!(said.iter().all(|n| !n.contains("left out of template")), "{said:?}");
             }
         }
+        // Many twins: the first named, the rest counted.
+        let mut s = Session::new(crate::Project::default());
+        let names: Vec<String> = (0..25).flat_map(|i| [format!("T{i}"), format!("t{i}")]).collect();
+        let ds = Dataset::new("t", GeometryType::Point, names.iter().map(|f| Field::new(f, FieldType::Double)).collect());
+        let id = s.map_mut().add_dataset(ds);
+        let defaults: serde_json::Map<String, Json> = names.iter().map(|f| (f.clone(), json!(1))).collect();
+        let mark = s.notice_mark();
+        s.run("edit.template", &json!({"layer": id, "name": "T", "defaults": defaults})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(
+            said.iter()
+                .any(|n| n.starts_with("t: 50 fields named the same but for case are left out of template T (")
+                    && n.contains(", and 30 more)")),
+            "{said:?}"
+        );
     }
 
     /// Deleting the first of two twins a report on the layer named (fields, groups, statistics,
