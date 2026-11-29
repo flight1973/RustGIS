@@ -2913,6 +2913,47 @@ fn settings_left_to_save_share_one_deadline_at_exit() {
     assert!(said.iter().any(|t| t.contains("Some settings changed in this session weren't saved")), "{said:?}");
 }
 
+/// What a save's fresh read of the stored sources leaves out is said, though more was said
+/// before: a password another window stored since is said at its own count; a save over what this
+/// window wrote says nothing again.
+#[test]
+fn secrets_another_window_stored_since_are_said_again() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let row = |address: &str, key: &str| json!({"kind": "file", "name": "", "address": address, key: "hidden"});
+    let stored = json!({"favourites": [row("/a.csv", "password"), row("/b.csv", "password")]}).to_string();
+    let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), stored)])));
+    let mut app = window_over(&store, &PrefOutcomes::default());
+    let said = |app: &RustGisApp| -> Vec<String> {
+        app.session
+            .notices_since(0)
+            .iter()
+            .filter(|n| n.text.contains("a password, key or token: not kept"))
+            .map(|n| n.text.clone())
+            .collect()
+    };
+    app.run("sources.favourite", json!({"kind": "file", "address": "/c.csv"})).unwrap();
+    assert!(said(&app).iter().any(|t| t.starts_with("2 values")), "{:?}", said(&app));
+    // Another window stores one more with a key.
+    {
+        let mut store = store.lock().unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&store["data_sources"]).unwrap();
+        v["favourites"].as_array_mut().unwrap().push(row("/d.csv", "api_key"));
+        store.insert("data_sources".into(), v.to_string());
+    }
+    let before = said(&app).len();
+    app.run("sources.favourite", json!({"kind": "file", "address": "/e.csv"})).unwrap();
+    let now = said(&app);
+    assert_eq!(now.len(), before + 1, "{now:?}");
+    assert!(now.last().is_some_and(|t| t.starts_with("1 value ")), "{now:?}");
+    // Over what this window wrote: nothing new, nothing said.
+    app.run("sources.favourite", json!({"kind": "file", "address": "/f.csv"})).unwrap();
+    assert_eq!(said(&app).len(), before + 1, "{:?}", said(&app));
+    let mut kept = stored_favorites(&store);
+    kept.sort();
+    assert_eq!(kept, ["/a.csv", "/b.csv", "/c.csv", "/d.csv", "/e.csv", "/f.csv"]);
+}
+
 /// A data sources save refused because a newer RustGIS stored them in a form this version can't
 /// read is said once and not tried again on a timer, only after another change here.
 #[test]
