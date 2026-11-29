@@ -32,9 +32,10 @@ pub struct State {
     /// What the first read of them found stored: until this session writes, a save that finds it
     /// still stored reads nothing new.
     last_read: Option<String>,
-    /// Whether the retries counted in `retry` are of another copy being busy, not of failed
-    /// writes: each counts its own run, so one doesn't lengthen the other's wait.
-    retry_busy: bool,
+    /// Busy answers and failed writes in a row since the last save that happened (or was
+    /// refused), counted apart: each backs off on its own count, whichever comes between.
+    busy_tries: u32,
+    failed_tries: u32,
     /// When a data sources save that didn't happen (the preferences busy, unreadable or
     /// failing) is tried again.
     retry: Retry,
@@ -54,6 +55,8 @@ struct Retry {
     at: Option<web_time::Instant>,
     /// Failed tries in a row.
     failures: u32,
+    /// The delay the last failure set.
+    last: std::time::Duration,
 }
 
 impl Retry {
@@ -63,7 +66,8 @@ impl Retry {
     /// One more failure in a row: tried again after `first`, doubling each time up to `most`.
     fn failed(&mut self, now: web_time::Instant, first: std::time::Duration, most: std::time::Duration) {
         self.failures = self.failures.saturating_add(1);
-        self.at = Some(now + first.saturating_mul(1 << self.failures.saturating_sub(1).min(16)).min(most));
+        self.last = first.saturating_mul(1 << self.failures.saturating_sub(1).min(16)).min(most);
+        self.at = Some(now + self.last);
     }
     fn done(&mut self) {
         *self = Retry::default();
@@ -206,6 +210,7 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
     match (outcome, next) {
         (crate::PrefUpdate::Saved, Some((sources, text))) => {
             state.retry.done();
+            (state.busy_tries, state.failed_tries) = (0, 0);
             (state.busy_since, state.refusal_said, state.last_written, state.refused_at) = (None, false, Some(text), None);
             // Saved: a later busy spell or refusal is said again. What the write left out of what
             // it read (secrets, cut names, repeated rows) is gone from the store, so what a fresh
@@ -218,12 +223,10 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
         }
         (crate::PrefUpdate::Busy, _) => {
             let since = *state.busy_since.get_or_insert(now);
-            // A run of busy answers counts apart from failed writes.
-            if !state.retry_busy {
-                state.retry.failures = 0;
-                state.retry_busy = true;
-            }
+            // Busy answers count apart from failed writes.
+            state.retry.failures = state.busy_tries;
             state.retry.failed(now, BUSY_RETRY.0, BUSY_RETRY.1);
+            state.busy_tries = state.retry.failures;
             if now.duration_since(since) >= BUSY_SAY {
                 let said =
                     crate::tl!("The data sources aren't saved yet: another copy of RustGIS keeps its preferences busy. Trying again.");
@@ -235,6 +238,7 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
         (crate::PrefUpdate::Refused, _) => {
             state.busy_since = None;
             state.retry.done();
+            (state.busy_tries, state.failed_tries) = (0, 0);
             state.refused_at = Some(app.session.sources.generation);
             let said = crate::tl!(
                 "The data sources aren't saved: a newer RustGIS saved them in a form this version can't read, so they are kept as they are."
@@ -243,11 +247,9 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
         }
         _ => {
             state.busy_since = None;
-            if state.retry_busy {
-                state.retry.failures = 0;
-                state.retry_busy = false;
-            }
+            state.retry.failures = state.failed_tries;
             state.retry.failed(now, FAILED_RETRY.0, FAILED_RETRY.1);
+            state.failed_tries = state.retry.failures;
             // Said when a save refuses, though the same was said when the sources were read.
             if let Some(why) = unreadable
                 && !state.refusal_said
@@ -822,26 +824,24 @@ mod tests {
             extra: serde_json::Value::Null,
         };
         app.session.note_source(source("a"));
-        let mut waits = Vec::new();
+        let mut delays = Vec::new();
         for _ in 0..7 {
             // Due now, whatever the delay was.
             app.ui.sources.retry.at = None;
             save(&mut app);
-            waits.push(retry_in(&app).unwrap_or_default());
+            delays.push(app.ui.sources.retry.last.as_millis());
         }
-        let ms: Vec<u128> = waits.iter().map(std::time::Duration::as_millis).collect();
-        for (got, most) in ms.iter().zip([250, 500, 1000, 2000, 4000, 5000, 5000]) {
-            assert!(*got <= most && *got + 50 >= most, "{ms:?}");
-        }
+        assert_eq!(delays, [250, 500, 1000, 2000, 4000, 5000, 5000]);
         *busy.lock().unwrap() = false;
         app.ui.sources.retry.at = None;
         save(&mut app);
         assert_eq!(retry_in(&app), None, "saved");
-        assert_eq!(app.ui.sources.retry.failures, 0);
+        assert_eq!((app.ui.sources.retry.failures, app.ui.sources.busy_tries), (0, 0));
     }
 
-    /// Busy answers and failed writes each count their own run of retries: a write failing after
-    /// a busy spell waits a failure's first delay, and busy again starts from a quarter second.
+    /// Busy answers and failed writes each count their own retries: a write failing after a busy
+    /// spell waits a failure's first delay, and busy again goes on from its own count, so
+    /// alternating still backs off to each one's cap.
     #[test]
     fn busy_and_failed_saves_back_off_apart() {
         use std::sync::{Arc, Mutex};
@@ -855,19 +855,19 @@ mod tests {
             address: "/a.csv".into(),
             extra: serde_json::Value::Null,
         });
-        let wait = |app: &mut RustGisApp, outcome: crate::PrefUpdate| {
+        let delay = |app: &mut RustGisApp, outcome: crate::PrefUpdate| {
             *answer.lock().unwrap() = outcome;
             app.ui.sources.retry.at = None;
             save(app);
-            retry_in(app).unwrap_or_default().as_millis()
+            app.ui.sources.retry.last.as_millis()
         };
-        let near = |got: u128, want: u128| got <= want && got + 50 >= want;
-        let busy = [wait(&mut app, crate::PrefUpdate::Busy), wait(&mut app, crate::PrefUpdate::Busy)];
-        let failed = [wait(&mut app, crate::PrefUpdate::Failed), wait(&mut app, crate::PrefUpdate::Failed)];
-        let again = wait(&mut app, crate::PrefUpdate::Busy);
-        assert!(near(busy[0], 250) && near(busy[1], 500), "{busy:?}");
-        assert!(near(failed[0], FAILED_RETRY.0.as_millis()) && near(failed[1], 2 * FAILED_RETRY.0.as_millis()), "{failed:?}");
-        assert!(near(again, 250), "{again}");
+        let (busy, failed) = (crate::PrefUpdate::Busy, crate::PrefUpdate::Failed);
+        let first = FAILED_RETRY.0.as_millis();
+        let delays: Vec<u128> = [busy, busy, failed, failed, busy, failed].into_iter().map(|o| delay(&mut app, o)).collect();
+        assert_eq!(delays, [250, 500, first, 2 * first, 1000, 4 * first]);
+        // Alternating still reaches each cap.
+        let alternating: Vec<u128> = (0..16).map(|i| delay(&mut app, if i % 2 == 0 { busy } else { failed })).collect();
+        assert_eq!(alternating[14..], [BUSY_RETRY.1.as_millis(), FAILED_RETRY.1.as_millis()]);
     }
     use rustgis_engine::render::rustgis_tiles::{
         address::{Origin, Reach},
