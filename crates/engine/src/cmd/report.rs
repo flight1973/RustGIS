@@ -330,6 +330,11 @@ fn own_field_of(input: &impl super::InputSource, p: &Value, key: &str, own: Own)
     let name = ps(p, key).ok_or_else(|| format!("{key} is required"))?;
     let context = input.input_context();
     if context.project.reports.get(i).and_then(own) == Some(name) {
+        // Still a field of the layer: only the twin refusal is skipped.
+        let l = layer_of_input(input, i)?;
+        if l.dataset.field_index(name).is_none() {
+            return Err(format!("'{}' has no field '{name}'", l.name));
+        }
         return Ok((i, name.to_string()));
     }
     field_of(input, p, key)

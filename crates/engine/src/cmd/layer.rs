@@ -525,8 +525,12 @@ pub fn commands() -> Vec<C> {
             // class's stored name is a name given anew to this one.
             let mut probe = l.labels.clone();
             let own = super::labels::class_in(&mut probe, p)?.field == name;
-            let fi = if own { l.dataset.field_index(&name) } else { super::edit::kept_field(&l.dataset, &name, "a label class")? };
-            let fname = fi.and_then(|i| l.dataset.fields.get(i)).map(|f| f.name.clone());
+            // Its own stays as stored (a field of the layer still), not respelled as the first twin.
+            let fname = if own {
+                l.dataset.field_index(&name).map(|_| name.clone())
+            } else {
+                super::edit::kept_field(&l.dataset, &name, "a label class")?.and_then(|i| l.dataset.fields.get(i)).map(|f| f.name.clone())
+            };
             let fname = fname.ok_or_else(|| format!("no field named '{name}'"))?;
             super::labels::with_labels(s, p, |labels| {
                 super::labels::class_in(labels, p)?.field = fname;

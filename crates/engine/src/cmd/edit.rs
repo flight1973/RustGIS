@@ -3042,6 +3042,7 @@ mod tests {
         // Another class's stored name is a name given anew to B.
         twin(s.run("labels.field", &json!({"layer": id, "class": "B", "field": "x"})).unwrap_err());
         s.run("labels.field", &json!({"layer": id, "class": "A", "field": "x"})).unwrap();
+        assert_eq!(s.map().layer(id).unwrap().labels.class("A").map(|c| c.field.as_str()), Some("x"), "kept as stored");
         // The report's own, sent again as stored: kept.
         s.run("report.dynamicPicture", &json!({"report": "R", "field": "x"})).unwrap();
         s.run("report.attachments", &json!({"report": "R", "field": "x"})).unwrap();
@@ -3054,6 +3055,20 @@ mod tests {
         twin(s.run("report.attachments", &json!({"report": "R", "field": "X"})).unwrap_err());
         twin(s.run("report.chart", &json!({"report": "R", "category": "X"})).unwrap_err());
         twin(s.run("report.chart", &json!({"report": "R", "category": "x", "value": "X"})).unwrap_err());
+        // A stored name the layer no longer has: refused, as before.
+        let r = &mut s.project.reports[0];
+        (r.picture_field, r.attachments_field) = (Some("gone".into()), Some("gone".into()));
+        r.chart = Some(rustgis_map::report::ReportChart { category: "gone".into(), value: None });
+        for (command, p) in [
+            ("report.dynamicPicture", json!({"report": "R", "field": "gone"})),
+            ("report.attachments", json!({"report": "R", "field": "gone"})),
+            ("report.chart", json!({"report": "R", "category": "gone"})),
+        ] {
+            let error = s.run(command, &p).unwrap_err();
+            assert!(error.contains("has no field 'gone'"), "{command}: {error}");
+        }
+        s.map_mut().layer_mut(id).unwrap().labels.class_mut("A").unwrap().field = "gone".into();
+        assert!(s.run("labels.field", &json!({"layer": id, "class": "A", "field": "gone"})).unwrap_err().contains("no field named 'gone'"));
     }
 
     /// Deleting the first of two twins a report on the layer named (fields, groups, statistics,
