@@ -4,13 +4,18 @@
 
 **Home › Select** picks features by clicking or dragging a box. Open **Select options** to choose
 **Select by Polygon** (click vertices; click the first vertex or double-click to finish), **Select by
-Lasso** (drag a freehand outline), or **Select by Radius** (drag from the centre to set a distance). Shift adds to the
-selection; Ctrl/Cmd removes; Esc cancels an unfinished outline. Area tools use even-odd fill, so a
-self-crossing outline selects its alternating filled regions. Radius uses the Neighborhood Explorer's
-local Mercator distance and retained geographic prefilter; its outline and readout are approximate
-and some features near the outline may be excluded. A feature reaching beyond 85.05°, where Web
-Mercator stops, is measured on the ground instead, so it may be selected outside the outline, which
-stops at 85.05°, or left out inside it. The main Select button remains click/rectangle selection.
+Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance and click
+its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
+centre to reuse that distance or edit the box to correct it. Bare numbers use metres or feet,
+following the measurement setting; `m`, `km`, `ft` and `mi` suffixes select units explicitly.
+Use a decimal point and no thousands separators. Shift adds to the selection; Ctrl/Cmd removes;
+Esc cancels an unfinished outline. Area tools use even-odd fill, so a self-crossing outline
+selects its alternating filled regions. Radius uses the Neighborhood Explorer's local Mercator
+distance and retained geographic prefilter; its outline and readout are approximate and some
+features near the outline may be excluded. The radius outline must stay between 85.05°S and
+85.05°N; a radius crossing that limit is refused. A feature reaching beyond 85.05°, where Web
+Mercator stops, is measured on the ground instead, so it may be selected outside the outline or
+left out inside it. The main Select button remains click/rectangle selection.
 All selection tools take only features that are drawn, in selectable layers: a definition query or
 a display filter hiding a feature keeps it out, and a click picks the feature drawn on top among the
 selectable layers. **Select By Attributes** takes a SQL clause and checks it as you type and shows how many rows
@@ -469,6 +474,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Ordinary Kriging | `kriging` | Analysis › Interpolation |
 | Zonal Statistics | `zonalStats` | Analysis › Raster |
 | Tabulate Area | `tabulateArea` | Analysis › Raster |
+| Check DEM | `checkDem` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
 **Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
@@ -522,7 +528,9 @@ vertex per ring allows for implicit ring closure. The work-limit error is distin
 the memory-limit error: simplify polygon rings, reduce the input extent, or narrow the zoom
 range. These limits reject the whole export rather than sampling or truncating it.
 Browser task, model and script runs can queue at most eight files or 256 MiB of archive bytes
-before downloads are submitted; split larger batches into separate runs. Browser success
+before downloads are submitted; split larger batches into separate runs, and start each run only after the previous run's downloads are submitted. A file still waiting when
+its script, model or task fails, or when another project replaces its own, is dropped with a
+notice, and its run is left out of the geoprocessing history. Browser success
 means the download was submitted, not confirmation that the browser saved it. Example:
 
 ```text
@@ -1691,6 +1699,14 @@ statistics; converting a mean angle would not give the mean percent. The result'
 named **Slope (degrees)** or **Slope (percent)**, which `raster.info` shows and a saved project
 or GeoTIFF export keeps; a later step in a chain names it again.
 
+Slope, aspect and hillshade keep a missing centre cell as NoData. At the raster boundary,
+they use the nearest edge cell for a neighbour outside the grid. An invalid neighbour inside
+the grid is replaced by the centre cell's elevation. A notice names the function and counts
+the valid output cells using each treatment; a cell can appear in both counts. These choices
+also apply in the Function Editor. A function run in blocks counts only kept output cells.
+For an intermediate terrain step in a tiled chain, the notice gives an upper bound that can
+include repeated margin evaluations needed by later steps; it says when this applies.
+
 Slope, aspect and hillshade need the cell size in the elevation's unit. On a projected DEM the
 cell size is taken as it is, so elevations must be in the same unit as the coordinates (feet
 aren't converted). On a geographic DEM the cell size is worked out in metres once for the whole
@@ -2309,10 +2325,20 @@ an even count), **min**, **max**, **sum**, **std** (the population standard devi
 of values, or **countAbove** a threshold (`"above"`), as Summarise over time does for a Zarr
 variable (see [Data](data.md)); or **first**, each cell's value at its first date with one, in the
 order `"order"` gives: `"date"` (the earliest first, the default without a mask), `"-date"` (the
-latest first) or `"clear"` (below). The median holds every date's value of the cells being read,
-within the run's 64 million values on the desktop and 16 million in the web app (cells × dates,
+latest first) or `"clear"` (below); or **firstDate**, the date of the value first takes in each
+cell, as the number of days since 1970-01-01 (empty where no date has a value), its legend naming
+each date held, a colour each (past 256 dates, the default stretch, the dates still named in the
+band; a day before 1970 is labelled by its number). A band's names are indexed by day, so a run's
+layers hold 2 million of them in all, about a hundred layers of today's dates: the layers past
+that keep their days unnamed, drawn as a stretch, and that is said. First and firstDate read the dates in that order and leave out what can't change a cell: a
+date whose cells all hold a better date's value is not read, nor a STAC item whose mask lets
+through only such cells (an item whose mask file doesn't cover all of its part of the area is
+read, so the pixels outside it are counted and said; and nothing is left out when `"minValid"`
+asks a cell for more than one date), so a dry season's composite reads little past its clearest
+dates. The median holds every date's value of
+the cells being read, within the run's 64 million values on the desktop and 16 million in the web app (cells × dates,
 4 bytes each: up to 256 MB; a STAC collection is read in pieces that keep to it), and like first
-is the data cube summary's only.
+and firstDate is the data cube summary's only.
 
 - **Cloud-free composites:** a STAC collection's dates can be masked by each item's own quality band
   with `"mask"`: `{"asset": "SCL", "keep": [4, 5, 6]}` takes a cell at a date only where the same
@@ -2335,7 +2361,8 @@ is the data cube summary's only.
 
 - **Several bands:** `"assets": ["B04", "B03", "B02"]` (instead of `"asset"`) reads 2 to 16 of a
   collection's bands from the same items and makes one layer of a band for each, drawn as RGB when
-  there are three. It takes **mean**, **median** and **first**, which keep each cell's bands
+  there are three. It takes **mean**, **median**, **first** and **firstDate** (one band: the date
+  all of them were taken at), which keep each cell's bands
   together: a pixel goes in at a date only with a value in every band (one with a value in only
   some is left out at that date, and said with how many), so an averaged cell's bands are the mean
   of the same pixels, first takes all its bands from the
@@ -2385,7 +2412,10 @@ is the data cube summary's only.
   outputs hold up to 32 million values (cells times groups; 8 million in the web app). A summary by
   month keeps every month's totals while it reads, up to five times the outputs' memory for
   **std** (three for mean, min, max, sum and countAbove), so a large area by month may need a
-  coarser cell size or a smaller area. `rustgis-cli run` takes a STAC collection's search up to
+  coarser cell size or a smaller area. First and firstDate read one group after another, so they
+  hold the totals of the groups of the dates being read, one at a time read in turn (16 bytes a
+  cell, and 4 more for the best date's rank).
+  `rustgis-cli run` takes a STAC collection's search up to
   10,000 items, as for a trend (the app and Python 2,000), and prints a summary's progress
   (`cube.reduce: 42%`). The layers
   are named after what they hold (`NDVI mean 2001`, `NDVI mean 2001–2025 month 03`, or the
@@ -2451,6 +2481,27 @@ refuses more than 1,000 class columns or 10 million output values. On the deskto
 the background with progress and Cancel; independent zones use several threads within the
 mask memory budget. Each zone's mask is filled as one step before its cells are scanned, so
 Cancel can wait for that mask fill to finish.
+
+## Checking an elevation model
+
+**Check DEM** (`checkDem`) finds what a relief shading shows glaring and a stretched grey raster
+hides: seams between tiles, voids filled at another level, cliffs at a reservoir's edge in a
+surface model, spikes and pits. It writes a point per finding, with `kind` (`step`, `spike` or
+`pit`), `size` and the `elevation` there, and a summary of the counts and the share of the model's
+cells affected, each cell once. It reports and changes nothing.
+
+A **step** is a drop to a neighbour of more than `stepHeight` (default 20) and more than
+`stepRatio` (default 5) times the larger of the drops just before and after it on the same line. A
+cliff whose face goes on dropping, cell after cell, is not one; a face one cell high between
+flatter ground is. Its `size` is the drop. A **spike** or a **pit** is a cell more than
+`spikeHeight` (default 30) above or below the median of its eight neighbours; its `size` is how
+far. Heights are in the model's elevation unit. Cells at the edge or next to no-data can't follow
+every line, and the summary says how many; the spike and pit rule skips a cell missing one of its
+eight neighbours. The layer holds the first 100,000 findings, from the top row down; the rest are
+counted. On a 1-second SRTM tile of the Quadrilátero Ferrífero, 82% of the steps lie within a cell
+of where SRTM and the Copernicus 30 m model differ by more than 10 m, and 88% of the spikes and
+pits; the clean ANADEM terrain model of the Serra do Brigadeiro has 16 steps per million cells, and
+no spikes or pits. On the desktop it runs in the background with progress and Cancel.
 
 ## Zonal statistics and polygon clipping
 

@@ -635,6 +635,13 @@ pub fn picture_marker_check(b64: &str) -> Result<f32, MarkerRefusal> {
     picture::check(b64)
 }
 
+/// Base64 `b64`, an SVG marker's image from a style that sets its colours, with its `param(…)`
+/// values set from `colours`, or `None` for an image with none; to be checked after
+/// ([`picture_marker_check`]).
+pub fn picture_marker_with_params(b64: &str, colours: &rustgis_map::qgis::SvgColours) -> Result<Option<String>, MarkerRefusal> {
+    picture::with_params(b64, colours)
+}
+
 /// [`picture_marker_check`] for picture marker `p` (one a file gives).
 pub fn picture_marker_kept_check(p: rustgis_map::Picture) -> Result<f32, MarkerRefusal> {
     picture::marker_drawn(p)
@@ -3230,18 +3237,42 @@ fn drape_terrain(
     match walls {
         Some(b) if polygon => {
             let mut scratch = Vec::new();
-            block::draw_walls(pm, view, ground, b, &edges, &block::runs(map, b, scale, env), &water, fog, far, |pm, key| {
-                let go_on = draw_to(pm, key, &mut scratch);
-                scratch.clear();
-                go_on
-            });
+            block::draw_walls(
+                pm,
+                view,
+                ground,
+                b,
+                &edges,
+                &block::runs(map, b, scale, env),
+                &block::band_runs(map, b, ground, scale, env),
+                &water,
+                fog,
+                far,
+                |pm, key| {
+                    let go_on = draw_to(pm, key, &mut scratch);
+                    scratch.clear();
+                    go_on
+                },
+            );
             draw_to(pm, f64::NEG_INFINITY, &mut scratch);
         }
         _ => {
             draw_to(pm, f64::NEG_INFINITY, &mut edges);
             // A cancelled frame is thrown away: its walls aren't drawn.
             if let Some(b) = walls.filter(|_| !stopped) {
-                block::draw_walls(pm, view, ground, b, &edges, &block::runs(map, b, scale, env), &water, fog, far, |_, _| true);
+                block::draw_walls(
+                    pm,
+                    view,
+                    ground,
+                    b,
+                    &edges,
+                    &block::runs(map, b, scale, env),
+                    &block::band_runs(map, b, ground, scale, env),
+                    &water,
+                    fog,
+                    far,
+                    |_, _| true,
+                );
             }
         }
     }
@@ -4833,6 +4864,10 @@ fn render_frame(
     }
     // Set when tiny-skia actually rasterizes into the accumulator.
     let mut cpu_dirty = false;
+    // The GPU scene's mesh vertices so far, against its budget: a layer may take more than its
+    // own limit only from what is left (`mesh::layer_room`).
+    let scene_budget = if backend.is_gpu() { mesh::scene_vertices() } else { 0 };
+    let mut scene_meshed = 0usize;
     // The pictures flushed so far, as the CPU fallback counts them (see `Runs`).
     let mut runs = Runs::default();
     // The see-through layers drawn as pictures of their own so far (see `GPU_ALONE`); none unless
@@ -5088,6 +5123,8 @@ fn render_frame(
             cmds = g.cmds();
             gpu_alone = g.alone;
             runs = g.runs;
+            // The layers below took their share of the scene's budget.
+            scene_meshed = g.meshed;
             cpu_dirty = c.pixels.is_some();
             kept_pictures.extend(c.pixels.iter().map(|p| (cmds.len(), std::sync::Arc::clone(p))));
         }
@@ -5171,7 +5208,7 @@ fn render_frame(
             && complete(&tile_out)
             && let Some(gpu_part) = if gpu {
                 share_kept_pictures(&mut cmds, &mut kept_pictures);
-                frame_cache::GpuPart::of(&cmds, gpu_alone, runs).map(Some)
+                frame_cache::GpuPart::of(&cmds, gpu_alone, runs, scene_meshed).map(Some)
             } else {
                 Some(None)
             }
@@ -5422,8 +5459,11 @@ fn render_frame(
         };
         let mut highlights: Vec<(usize, Geometry, Symbol, Vec<LineStroke>, f32)> = Vec::new();
         // The GPU mesh vertices the layer has left: a streamed layer's batches share them, so
-        // one too dense to mesh goes to the CPU however it is split.
-        let mut mesh_room = mesh::MAX_LAYER_VERTICES;
+        // one too dense to mesh goes to the CPU however it is split. A layer cut into tiles,
+        // each within its own limit, may take more, from what the scene has left; not a streamed
+        // one, whose batches are tiled apart, nor one mesh (a tilted view).
+        let mut mesh_room =
+            if mesh_tiled.is_some() && !complete_source { mesh::layer_room(scene_budget, scene_meshed) } else { mesh::MAX_LAYER_VERTICES };
         let mut extrusions = if complete_source
             && layer.geometry_type() == GeometryType::Polygon
             && layer.extrusion.is_some()
@@ -5587,7 +5627,8 @@ fn render_frame(
                 && layer.renderer.expression().is_none()
                 && !upright.contains(&layer.id);
             // Lyon refuses degenerate geometry tiny-skia draws fine, a layer too dense to mesh
-            // (`MAX_LAYER_VERTICES`) is quicker splatted, and zoomed in far, markers reaching too
+            // (past the room `mesh::layer_room` gives it, or past its own limit with a tile past
+            // `MAX_TILE_VERTICES`) is quicker splatted, and zoomed in far, markers reaching too
             // far for f32 are drawn where they are by the CPU (#902; lines and polygons are meshed
             // in tiles, each from its own corner, `mesh_tiles`): collect_layer reports all three,
             // and the layer runs the CPU branch below like any ineligible one. It meshes the
@@ -5620,9 +5661,19 @@ fn render_frame(
                     Some((rustgis_map::look::LayerLook::of(layer)?, made))
                 });
                 let before = cmds.len();
-                let collected = match keeping.as_ref().and_then(|(look, made)| layer_meshes::take(&mut cmds, look, made, &rows)) {
+                // A kept mesh past the layer's room now (the layers before it took more of the
+                // scene's budget) isn't taken: the layer is made again within it.
+                let taken = keeping.as_ref().and_then(|(look, made)| layer_meshes::take(&mut cmds, look, made, &rows, mesh_room));
+                let collected = match taken {
                     Some(used) => Ok(used),
                     None => {
+                        // Panned since, the tiles still in the scene are taken as they were made.
+                        let kept_tiles = match &keeping {
+                            Some((look, made)) if mesh_tiled.is_some() => layer_meshes::tiles(look, made, &rows),
+                            _ => std::sync::Arc::from(Vec::new()),
+                        };
+                        let mut made_tiles = Vec::new();
+                        let tiling = mesh_tiled.map(|area| mesh_tiles::Tiling { area, kept: &kept_tiles, made: &mut made_tiles });
                         let collected = mesh::collect_layer(
                             &mut cmds,
                             layer,
@@ -5630,7 +5681,7 @@ fn render_frame(
                             extents,
                             &rows,
                             &mesh_visible,
-                            mesh_tiled,
+                            tiling,
                             ctx.wireframe,
                             ctx.ppp,
                             map_per_px,
@@ -5638,13 +5689,16 @@ fn render_frame(
                         );
                         if let (Ok(used), Some((look, made))) = (collected, keeping) {
                             let kept = cmds.get(before..).unwrap_or_default();
-                            layer_meshes::keep(layer.instance_id(), look, made, &rows, kept, used, layer.selection.len());
+                            layer_meshes::keep(layer.instance_id(), look, made, &rows, kept, made_tiles, used, layer.selection.len());
                         }
                         collected
                     }
                 };
                 // Once a batch is too dense, the layer's later ones fall back too (they get no
                 // room); one lyon refused leaves the room to the batches after it.
+                if let Ok(used) = collected {
+                    scene_meshed = scene_meshed.saturating_add(used);
+                }
                 mesh_room = match collected {
                     Ok(used) => mesh_room.saturating_sub(used),
                     Err(mesh::TessError::TooDense) => 0,
@@ -6159,15 +6213,17 @@ fn render_frame(
                         let (bw, bh) = (text::spaced_block_width(&text, csize, face, class.spacing), text::block_height(&text, csize));
                         // Where a placement puts it, moved as its class says (points, as the
                         // text's size), unless along a line.
-                        let place = |p: LabelPlacement| {
+                        let place_at = |(x, y): (f32, f32), p: LabelPlacement| {
                             let (dx, dy) = p.offset(bw, bh, marker, is_point);
                             let (dx, dy) = ((dx + class.offset[0] * 1.33) * label_factor, (dy + class.offset[1] * 1.33) * label_factor);
-                            (x as f32 + dx, y as f32 + dy)
+                            (x + dx, y + dy)
                         };
+                        let place = |p: LabelPlacement| place_at((x as f32, y as f32), p);
                         // Where it goes, each with its repeat's index: by its feature (0), or along
                         // a line at its middle and, repeated, every so far either side.
                         let mut places: Vec<(usize, f32, f32, Option<f32>, Vec<LabelGlyph>)> = Vec::new();
                         let mut curves = None;
+                        // (A polygon's too: its label point, after its pole.)
                         let mut line_alternatives = Vec::new();
                         let mut line_places = None;
                         // Turned square to a line: no other places round its point.
@@ -6507,7 +6563,60 @@ fn render_frame(
                                 .filter(|a| *a != 0.0)
                                 .map(|a| rustgis_tiles::symbols::upright(a.to_radians()))
                                 .filter(|a| *a != 0.0);
-                            places.push((0, lx, ly, turned, Vec::new()));
+                            // A polygon's label trying other places (#3268) goes first where its
+                            // shape fits best inside (a pole of inaccessibility), then here. A curved
+                            // or guided one has its own course, which this is only what's left of.
+                            let tries = class.other_positions
+                                && moved.is_none()
+                                && class.places_inside_polygons()
+                                && matches!(g, Geometry::Polygon(_));
+                            // The view the frame is shown in, where that isn't its own.
+                            let shown = match &labels_to {
+                                Labels::Turned(to) | Labels::Tilted(to, _) => Some(*to),
+                                Labels::Own | Labels::Shared => None,
+                            };
+                            let key = (lid, label_id(row), ci, 0);
+                            let locked_at = lock.as_ref().and_then(|k| k.get(&key)).map(|won| won.place);
+                            // Where it goes first, when that isn't its label point: locked there,
+                            // the map place it was locked at (not what a search finds now, as along
+                            // a flat stretch many places are as good); not locked, the pole, when a
+                            // search finds one in view. Locked at the place after, neither.
+                            let first = match locked_at {
+                                _ if !tries => None,
+                                Some(0) => {
+                                    let target = map.label_lock_line_anchors.get(&key).copied().and_then(|anchor| match &globe {
+                                        Some(globe) => globe.forward(anchor),
+                                        None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                                    });
+                                    let Some((x, y)) = target else { continue };
+                                    Some((x as f32, y as f32))
+                                }
+                                Some(_) => None,
+                                None => area_labels::pole(ctx, g, bw / bh, shown)
+                                    .filter(|&(_, (px, py))| {
+                                        let (w, h) = shown.map_or((vw, vh), |to| (to.width, to.height));
+                                        (0.0..=w).contains(&f64::from(px)) && (0.0..=h).contains(&f64::from(py))
+                                    })
+                                    .map(|(here, _)| here),
+                            };
+                            // The first place and the label point on the map, while the lock is
+                            // taken (never from a tilted view), for it to keep.
+                            if tries && display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
+                                let on_map = |(x, y): (f32, f32)| match &globe {
+                                    Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
+                                    None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
+                                };
+                                let own = (x as f32, y as f32);
+                                let anchors = vec![on_map(first.unwrap_or(own)), on_map(own)];
+                                line_places = Some(LinePlaces { anchors, ..Default::default() });
+                            }
+                            // The label point is the place after the first, so a lock that took it
+                            // there finds it.
+                            if tries {
+                                line_alternatives.push(LabelPlace { x: lx, y: ly, angle: turned, glyphs: Vec::new() });
+                            }
+                            let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
+                            places.push((0, px, py, turned, Vec::new()));
                         }
                         // Heavier classes first (#2803; labels moved by hand before all of them,
                         // so the others keep off them), then, among equals, layers above, the
@@ -11472,6 +11581,39 @@ mod tests {
         }
     }
 
+    /// A layer past `MAX_LAYER_VERTICES` whose tiles each keep to `MAX_TILE_VERTICES` meshes,
+    /// from what the scene's budget has left, instead of being drawn on the CPU.
+    #[test]
+    fn gpu_backend_meshes_a_layer_past_its_own_limit_in_tiles_within_theirs() {
+        // 72,900 stroked triangles a few pixels across, over about 1,500 × 1,200 pixels.
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("spread", GeometryType::Polygon, vec![]);
+        for i in 0..270 {
+            for j in 0..270 {
+                let (x, y) = (f64::from(i) * 0.05, f64::from(j) * 0.04);
+                let ring = vec![Coord::new(x, y), Coord::new(x + 0.03, y), Coord::new(x, y + 0.03)];
+                d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            }
+        }
+        m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(6.75, 5.4)), res: 1000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 1600.0, height: 1300.0, pixels_per_point: 1.0, camera, sky: false };
+        let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("gpu scene") };
+        let kinds = cmd_kinds(&scene);
+        assert!(!kinds.contains(&"image"), "no CPU picture: {kinds:?}");
+        let meshes: Vec<usize> = scene
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                gpu_scene::DrawCmd::Mesh { vertices, .. } => Some(vertices.len()),
+                _ => None,
+            })
+            .collect();
+        assert!(meshes.len() > 4, "in tiles: {}", meshes.len());
+        assert!(meshes.iter().sum::<usize>() > mesh::MAX_LAYER_VERTICES, "past a layer's own limit: {}", meshes.iter().sum::<usize>());
+        assert!(meshes.iter().all(|v| *v <= mesh::MAX_TILE_VERTICES), "each tile within its own: {meshes:?}");
+    }
+
     /// A turned or tilted view with a layer too dense to mesh is drawn on the CPU, as the CPU
     /// backend draws it, and the GPU frame tried first stops at that layer: the one above it is
     /// never meshed (#2540). Without it, the view stays a GPU scene.
@@ -12301,6 +12443,8 @@ mod tests {
                 rock: None,
                 ambient: None,
                 balanced: false,
+                shadow_softness: None,
+                aerial: 0.0,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -12338,6 +12482,8 @@ mod tests {
             rock: None,
             ambient: None,
             balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -12386,6 +12532,8 @@ mod tests {
                 rock: None,
                 ambient: None,
                 balanced: false,
+                shadow_softness: None,
+                aerial: 0.0,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -12736,6 +12884,7 @@ mod tests {
             depth: Some(1000.0),
             walls: rustgis_map::view::BLOCK_WALLS,
             walls_layer: None,
+            walls_top: None,
             water: None,
             shape: rustgis_map::view::BlockShape::Box,
         };
@@ -12817,6 +12966,7 @@ mod tests {
                     depth: Some(1000.0),
                     walls: rustgis_map::view::BLOCK_WALLS,
                     walls_layer: None,
+                    walls_top: None,
                     water: None,
                     shape,
                 }),
@@ -12891,6 +13041,7 @@ mod tests {
                     depth: Some(1000.0),
                     walls: rustgis_map::view::BLOCK_WALLS,
                     walls_layer: None,
+                    walls_top: None,
                     water: None,
                     shape,
                 }),
@@ -12959,6 +13110,7 @@ mod tests {
                 depth: Some(1000.0),
                 walls: rustgis_map::view::BLOCK_WALLS,
                 walls_layer: None,
+                walls_top: None,
                 water: None,
                 shape,
             }),
@@ -13017,6 +13169,7 @@ mod tests {
                     depth: Some(1000.0),
                     walls: rustgis_map::view::BLOCK_WALLS,
                     walls_layer: None,
+                    walls_top: None,
                     shape,
                     water: None,
                 }),
@@ -13087,6 +13240,7 @@ mod tests {
                 depth: Some(1000.0),
                 walls: rustgis_map::view::BLOCK_WALLS,
                 walls_layer: Some("geo".into()),
+                walls_top: None,
                 water: None,
                 shape: rustgis_map::view::BlockShape::Box,
             }),
@@ -13140,6 +13294,117 @@ mod tests {
     }
 
     #[test]
+    fn a_walls_top_band_takes_its_fill_at_the_drawing_scale_as_the_ground_does() {
+        // #2607: the soils both drape the ground and give the near wall's top band, 100 m deep,
+        // filled by an expression reading `@map_scale`: green at a drawing scale, red without
+        // one. The band shows the ground's green, not red.
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        use rustgis_map::symbol_by::SymbolBy;
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 60.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        let gt = GeoTransform { origin_x: -5000.0, origin_y: 5000.0, pixel_width: 20.0, pixel_height: -20.0 };
+        let dem =
+            Raster::new("dem", 500, 500, vec![vec![500.0; 500 * 500]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.add_raster("dem", rustgis_map::RasterLayer::from_path(dem, "dem.tif"));
+        let deg = |x: f64, y: f64| rustgis_geom::merc_to_lonlat(Coord::new(x, y));
+        let all = vec![deg(-3000.0, -3000.0), deg(3000.0, -3000.0), deg(3000.0, 3000.0), deg(-3000.0, 3000.0), deg(-3000.0, -3000.0)];
+        let mut d = Dataset::new("solos", GeometryType::Polygon, Vec::new());
+        d.push(Some(Geometry::Polygon(vec![vec![all]])), Vec::new());
+        m.add_dataset(d);
+        if let Some(l) = m.layers.iter_mut().find(|l| l.name == "solos") {
+            l.symbol_by =
+                SymbolBy { fill: Some("CASE WHEN @map_scale IS NULL THEN '#ff0000' ELSE '#00ff00' END".into()), ..Default::default() };
+        }
+        m.view.terrain = Some(rustgis_map::view::Terrain {
+            source: rustgis_map::view::TerrainSource::Layer("dem".into()),
+            exaggeration: 1.0,
+            block: Some(rustgis_map::view::TerrainBlock {
+                extent: Some([-1000.0, -1000.0, 1000.0, 1000.0]),
+                depth: Some(1000.0),
+                walls: rustgis_map::view::BLOCK_WALLS,
+                walls_layer: None,
+                walls_top: Some(rustgis_map::view::WallsTop {
+                    layer: "solos".into(),
+                    thickness: rustgis_map::view::BandThickness::Metres(100.0),
+                }),
+                water: None,
+                shape: rustgis_map::view::BlockShape::Box,
+            }),
+            water: None,
+        });
+        let frame = render(&mut m, &view).expect("a frame");
+        let g = terrain::Ground::of(&m, &camera).expect("terrain");
+        let px = |x: f64, y: f64, metres: f64| {
+            let at = Coord::new(x, y);
+            let (u, v) = camera.ground_px(at);
+            let p = camera.project_raised(u, v, metres / g.per_unit(at) / camera.res, view.width, view.height).expect("in view");
+            let c = frame.pixmap.pixel(p.0 as u32, p.1 as u32).expect("in the frame").demultiply();
+            (c.red(), c.green(), c.blue())
+        };
+        let green = |c: (u8, u8, u8)| u16::from(c.1) > 2 * u16::from(c.0) && u16::from(c.1) > 2 * u16::from(c.2);
+        let (ground, band) = (px(0.0, -700.0, 500.0), px(0.0, -1000.0, 450.0));
+        assert!(green(ground), "the ground: {ground:?}");
+        assert!(green(band), "the band, halfway down: {band:?}");
+    }
+
+    #[test]
+    fn a_walls_layer_takes_its_fill_at_the_drawing_scale_as_the_ground_does() {
+        // #2173, #2607: the soils both drape the ground and colour the near wall (`walls.layer`),
+        // filled by an expression reading `@map_scale`: green at a drawing scale, red without
+        // one. The wall shows the ground's green, as the top band does, not red.
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        use rustgis_map::symbol_by::SymbolBy;
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 20.0, bearing: 0.0, pitch: 60.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        let gt = GeoTransform { origin_x: -5000.0, origin_y: 5000.0, pixel_width: 20.0, pixel_height: -20.0 };
+        let dem =
+            Raster::new("dem", 500, 500, vec![vec![500.0; 500 * 500]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.add_raster("dem", rustgis_map::RasterLayer::from_path(dem, "dem.tif"));
+        let deg = |x: f64, y: f64| rustgis_geom::merc_to_lonlat(Coord::new(x, y));
+        let all = vec![deg(-3000.0, -3000.0), deg(3000.0, -3000.0), deg(3000.0, 3000.0), deg(-3000.0, 3000.0), deg(-3000.0, -3000.0)];
+        let mut d = Dataset::new("solos", GeometryType::Polygon, Vec::new());
+        d.push(Some(Geometry::Polygon(vec![vec![all]])), Vec::new());
+        m.add_dataset(d);
+        if let Some(l) = m.layers.iter_mut().find(|l| l.name == "solos") {
+            l.symbol_by =
+                SymbolBy { fill: Some("CASE WHEN @map_scale IS NULL THEN '#ff0000' ELSE '#00ff00' END".into()), ..Default::default() };
+        }
+        m.view.terrain = Some(rustgis_map::view::Terrain {
+            source: rustgis_map::view::TerrainSource::Layer("dem".into()),
+            exaggeration: 1.0,
+            block: Some(rustgis_map::view::TerrainBlock {
+                extent: Some([-1000.0, -1000.0, 1000.0, 1000.0]),
+                depth: Some(1000.0),
+                walls: rustgis_map::view::BLOCK_WALLS,
+                walls_layer: Some("solos".into()),
+                walls_top: None,
+                water: None,
+                shape: rustgis_map::view::BlockShape::Box,
+            }),
+            water: None,
+        });
+        let frame = render(&mut m, &view).expect("a frame");
+        let g = terrain::Ground::of(&m, &camera).expect("terrain");
+        let px = |x: f64, y: f64, metres: f64| {
+            let at = Coord::new(x, y);
+            let (u, v) = camera.ground_px(at);
+            let p = camera.project_raised(u, v, metres / g.per_unit(at) / camera.res, view.width, view.height).expect("in view");
+            let c = frame.pixmap.pixel(p.0 as u32, p.1 as u32).expect("in the frame").demultiply();
+            (c.red(), c.green(), c.blue())
+        };
+        let green = |c: (u8, u8, u8)| u16::from(c.1) > 2 * u16::from(c.0) && u16::from(c.1) > 2 * u16::from(c.2);
+        let (ground, wall) = (px(0.0, -700.0, 500.0), px(0.0, -1000.0, 0.0));
+        assert!(green(ground), "the ground: {ground:?}");
+        assert!(green(wall), "the wall, halfway down: {wall:?}");
+    }
+
+    #[test]
     fn a_block_diagrams_wall_shows_the_water_its_edge_cuts() {
         // #2317: the near wall of a 2 km box, seen from the south, crosses a blue lake over its
         // east half, 300 m deep: blue from the lake's level down to its floor there, the walls'
@@ -13171,6 +13436,7 @@ mod tests {
             depth: Some(1000.0),
             walls: rustgis_map::view::BLOCK_WALLS,
             walls_layer: None,
+            walls_top: None,
             shape: rustgis_map::view::BlockShape::Box,
             water,
         };
@@ -16739,3 +17005,6 @@ mod lod_tests;
 
 #[cfg(test)]
 mod line_positions_tests;
+
+#[cfg(test)]
+mod polygon_labels_tests;
