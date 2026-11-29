@@ -1500,13 +1500,15 @@ pub fn write_atomic_with<T, E: From<std::io::Error>>(
 /// can be swapped in between a check and the open) and only a regular file; elsewhere a link or
 /// other non-regular file is refused before and after the open. A file this call creates gets
 /// `mode` on Unix, set through the open handle so the umask doesn't narrow it (`0o600` for one
-/// user's own, `0o666` for a lock accounts share); an existing one keeps its own.
+/// user's own, `0o666` for a lock accounts share); an existing one keeps its own. With `create`,
+/// one another process removes between this call finding it and opening it is created again,
+/// with `mode`, up to eight tries in all.
 pub fn open_lock_file(path: &Path, create: bool, mode: u32) -> std::io::Result<std::fs::File> {
     open_lock_file_with(path, create, mode, &mut || {})
 }
 
-/// How many times [`open_lock_file`] creates the file again when another process removes it
-/// between finding it there and opening it.
+/// How many times in all [`open_lock_file`] tries to open the file when another process keeps
+/// removing it between this call finding it there and opening it.
 const LOCK_FILE_TRIES: usize = 8;
 
 /// [`open_lock_file`], with `between` run after an existing file is found and before it is

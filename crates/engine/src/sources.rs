@@ -45,8 +45,8 @@ pub struct Sources {
     /// Bumped on every change, so the app knows when to keep them.
     #[serde(skip)]
     pub generation: u64,
-    /// Of those, the bumps of [`Sources::rebase`]: a save laying this session's changes over
-    /// what is stored, which [`Sources::changes`] leaves out.
+    /// Of those, the bumps of reading the stored lists in ([`Sources::merge`]) and of saving
+    /// over them ([`Sources::rebase`]), which [`Sources::changes`] leaves out.
     #[serde(skip)]
     rebases: u64,
     /// What of the preference this version couldn't use, written back as it was.
@@ -401,6 +401,7 @@ impl Sources {
         }
         self.recheck_fields();
         self.generation += 1;
+        self.rebases += 1;
     }
 
     /// Lays this session's changes over the sources kept with the preferences as they are now,
@@ -545,9 +546,10 @@ impl Sources {
     }
 
     /// Counts the changes this session made to the lists (a source noted, kept or forgotten),
-    /// leaving out saves ([`Sources::rebase`]), which also bump [`Sources::generation`]: a
-    /// caller asking whether a command noted a source compares two of these, so a save that
-    /// happens meanwhile doesn't count as one.
+    /// leaving out reading the stored lists in ([`Sources::merge`]) and saves
+    /// ([`Sources::rebase`]), which also bump [`Sources::generation`]: a caller asking whether a
+    /// command noted a source compares two of these, so a first read or a save that happens
+    /// meanwhile doesn't count as one.
     pub fn changes(&self) -> u64 {
         self.generation.wrapping_sub(self.rebases)
     }

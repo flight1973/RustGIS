@@ -754,6 +754,20 @@ mod tests {
 
     type Harness = egui_kittest::Harness<'static, RustGisApp>;
 
+    /// The first read of the stored data sources, while a connection's add runs, isn't a source
+    /// that add noted: the stored Recent entry keeps its name.
+    #[test]
+    fn a_first_read_meanwhile_does_not_rename_a_stored_recent_source() {
+        let stored = serde_json::json!({"recent": [{"kind": "file", "name": "Stored", "address": "/stored.csv"}]}).to_string();
+        let services = crate::Services { load_pref: Some(Box::new(move |_| Some(stored.clone()))), ..Default::default() };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        let before = app.session.sources.changes();
+        crate::sourcespane::load(&mut app);
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("Stored"));
+        name_recent(&mut app, before, Some("Conn"));
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("Stored"));
+    }
+
     /// A data sources save left for later that succeeds while a connection's add runs isn't a
     /// source that add noted: the older Recent entry keeps its name.
     #[test]
