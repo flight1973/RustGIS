@@ -2614,8 +2614,16 @@ fn template(s: &mut Session, p: &Json) -> CmdResult {
         return if l.design.templates.len() == before { Err(format!("no template '{name}'")) } else { Ok(Json::Null) };
     }
     let mut defaults = Vec::new();
+    // A field with a case twin is left out, and said: a default reads its field by name ignoring
+    // case, so it would fill the first twin. From Selection sends every field of the feature it
+    // copies, so refusing would refuse the whole template (#1955).
+    let mut twins = Vec::new();
     if let Some(o) = p.get("defaults").and_then(Json::as_object) {
         for (k, v) in o {
+            if l.dataset.has_case_twin(k) {
+                twins.push(k.clone());
+                continue;
+            }
             let fi = design_field(&l.dataset, k, "a template default")?;
             let ty = l.dataset.fields.get(fi).map(|f| f.ty).unwrap_or(FieldType::Text);
             let coerced = super::edit::held_default(k, &Value::from_json(v), ty)?;
@@ -2626,7 +2634,17 @@ fn template(s: &mut Session, p: &Json) -> CmdResult {
     let description = super::within("description", "a template's description", ps(p, "description").unwrap_or(""), 500)?;
     l.design.templates.retain(|t| !t.name.eq_ignore_ascii_case(&name));
     l.design.templates.push(FeatureTemplate { name: name.clone(), description, defaults });
-    Ok(json!({"template": name, "templates": l.design.templates.len()}))
+    let (answer, layer) = (json!({"template": name, "templates": l.design.templates.len()}), l.name.clone());
+    if !twins.is_empty() {
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{layer}: fields named the same but for case are left out of template {template} ({names}): a template default reads its field by name ignoring case, so it would fill the first",
+                [("layer", layer.into()), ("template", name.into()), ("names", twins.join(", ").into())],
+            ),
+            false,
+        );
+    }
+    Ok(answer)
 }
 
 /// The nearest vertex, line end or edge of a visible feature layer within the snapping tolerance.

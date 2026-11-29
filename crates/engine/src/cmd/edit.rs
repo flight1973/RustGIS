@@ -3055,7 +3055,7 @@ mod tests {
         twin(s.run("report.attachments", &json!({"report": "R", "field": "X"})).unwrap_err());
         twin(s.run("report.chart", &json!({"report": "R", "category": "X"})).unwrap_err());
         twin(s.run("report.chart", &json!({"report": "R", "category": "x", "value": "X"})).unwrap_err());
-        // A stored name the layer no longer has: refused, as before.
+        // A stored name the layer no longer has: refused, and left as it is.
         let r = &mut s.project.reports[0];
         (r.picture_field, r.attachments_field) = (Some("gone".into()), Some("gone".into()));
         r.chart = Some(rustgis_map::report::ReportChart { category: "gone".into(), value: None });
@@ -3069,6 +3069,46 @@ mod tests {
         }
         s.map_mut().layer_mut(id).unwrap().labels.class_mut("A").unwrap().field = "gone".into();
         assert!(s.run("labels.field", &json!({"layer": id, "class": "A", "field": "gone"})).unwrap_err().contains("no field named 'gone'"));
+        s.project.reports[0].sort = Some("gone".into());
+        assert!(s.run("report.update", &json!({"report": "R", "sort": "gone"})).unwrap_err().contains("no field 'gone'"));
+        let r = &s.project.reports[0];
+        assert_eq!(
+            (r.picture_field.as_deref(), r.attachments_field.as_deref(), r.sort.as_deref()),
+            (Some("gone"), Some("gone"), Some("gone"))
+        );
+        assert_eq!(r.chart.as_ref().map(|c| c.category.as_str()), Some("gone"));
+        assert_eq!(s.map().layer(id).unwrap().labels.class("A").map(|c| c.field.as_str()), Some("gone"));
+        // Without a twin, a class's own name sent in another case is spelled as the field is.
+        s.map_mut().layer_mut(id).unwrap().labels.class_mut("A").unwrap().field = "V".into();
+        s.run("labels.field", &json!({"layer": id, "class": "A", "field": "V"})).unwrap();
+        assert_eq!(s.map().layer(id).unwrap().labels.class("A").map(|c| c.field.as_str()), Some("v"));
+    }
+
+    /// A template's defaults leave out the fields with a case twin, and say which, rather than
+    /// refusing the template (From Selection sends every field); without twins, all are kept and
+    /// nothing is said (#1955).
+    #[test]
+    fn a_template_leaves_out_twin_defaults() {
+        for (fields, twins) in [(["Pop", "pop", "n"], true), (["Pop", "a", "n"], false)] {
+            let mut s = Session::new(crate::Project::default());
+            let ds = Dataset::new("t", GeometryType::Point, fields.map(|f| Field::new(f, FieldType::Double)).to_vec());
+            let id = s.map_mut().add_dataset(ds);
+            let defaults: serde_json::Map<String, Json> = fields.iter().map(|f| (f.to_string(), json!(1))).collect();
+            let mark = s.notice_mark();
+            s.run("edit.template", &json!({"layer": id, "name": "T", "defaults": defaults})).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let kept: Vec<String> = s.map().layer(id).unwrap().design.templates[0].defaults.iter().map(|(f, _)| f.clone()).collect();
+            if twins {
+                assert_eq!(kept, ["n"]);
+                assert!(
+                    said.iter().any(|n| n.starts_with("t: fields named the same but for case are left out of template T (Pop, pop)")),
+                    "{said:?}"
+                );
+            } else {
+                assert_eq!(kept.len(), 3, "{kept:?}");
+                assert!(said.iter().all(|n| !n.contains("left out of template")), "{said:?}");
+            }
+        }
     }
 
     /// Deleting the first of two twins a report on the layer named (fields, groups, statistics,

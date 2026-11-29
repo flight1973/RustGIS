@@ -707,8 +707,13 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     match p.get("sort") {
         Some(Value::Null) => r.sort = None,
-        // Its own sort set again, as stored, stays.
-        Some(Value::String(n)) if r.sort.as_deref() == Some(n.as_str()) => {}
+        // Its own sort set again, as stored, stays, a field of the layer still: only the twin
+        // refusal is skipped.
+        Some(Value::String(n)) if r.sort.as_deref() == Some(n.as_str()) => {
+            if l.ok_or("the report's layer isn't in the project")?.dataset.field_index(n).is_none() {
+                return Err(format!("no field '{n}'"));
+            }
+        }
         Some(Value::String(n)) => r.sort = Some(field(n)?),
         _ => {}
     }

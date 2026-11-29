@@ -525,9 +525,13 @@ pub fn commands() -> Vec<C> {
             // class's stored name is a name given anew to this one.
             let mut probe = l.labels.clone();
             let own = super::labels::class_in(&mut probe, p)?.field == name;
-            // Its own stays as stored (a field of the layer still), not respelled as the first twin.
-            let fname = if own {
+            // Its own, with a case twin, stays as stored (a field of the layer still), not respelled
+            // as the first twin; without one, it is spelled as the field is.
+            let spelled = |i: usize| l.dataset.fields.get(i).map(|f| f.name.clone());
+            let fname = if own && l.dataset.has_case_twin(&name) {
                 l.dataset.field_index(&name).map(|_| name.clone())
+            } else if own {
+                l.dataset.field_index(&name).and_then(spelled)
             } else {
                 super::edit::kept_field(&l.dataset, &name, "a label class")?.and_then(|i| l.dataset.fields.get(i)).map(|f| f.name.clone())
             };
