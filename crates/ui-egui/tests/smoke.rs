@@ -2933,7 +2933,9 @@ fn secrets_another_window_stored_since_are_said_again() {
             .collect()
     };
     app.run("sources.favourite", json!({"kind": "file", "address": "/c.csv"})).unwrap();
-    assert!(said(&app).iter().any(|t| t.starts_with("2 values")), "{:?}", said(&app));
+    // Said once by the first read; the first save, over what that read found, doesn't say it again.
+    assert_eq!(said(&app).iter().filter(|t| t.starts_with("2 values")).count(), 1, "{:?}", said(&app));
+    assert_eq!(said(&app).len(), 1, "{:?}", said(&app));
     // Another window stores one more with a key.
     {
         let mut store = store.lock().unwrap();

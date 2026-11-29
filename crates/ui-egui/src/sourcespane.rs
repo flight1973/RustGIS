@@ -29,6 +29,12 @@ pub struct State {
     /// What this session last wrote: a save that finds it stored has nothing to lay its changes
     /// over.
     last_written: Option<String>,
+    /// What the first read of them found stored: until this session writes, a save that finds it
+    /// still stored reads nothing new.
+    last_read: Option<String>,
+    /// Whether the retries counted in `retry` are of another copy being busy, not of failed
+    /// writes: each counts its own run, so one doesn't lengthen the other's wait.
+    retry_busy: bool,
     /// When a data sources save that didn't happen (the preferences busy, unreadable or
     /// failing) is tried again.
     retry: Retry,
@@ -115,6 +121,7 @@ pub fn load(app: &mut RustGisApp) {
         // stays; the stored lists are added after it. What of them isn't used here is said.
         let stored = rustgis_engine::sources::Sources::from_json(&text);
         app.session.sources.merge(stored);
+        app.ui.sources.last_read = Some(text);
         // After the merge: sources it moved past a list's limit are said too.
         say_unread(app);
     }
@@ -175,10 +182,12 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
     let now = web_time::Instant::now();
     let (mut next, mut unreadable, mut fresh) = (None, None, false);
     let (sources, last) = (&app.session.sources, app.ui.sources.last_written.as_deref());
+    // What this session last wrote, else what its first read found: what was said of it is known.
+    let known = last.or(app.ui.sources.last_read.as_deref());
     let outcome = update(PREF, &mut |stored| {
-        // What is stored isn't what this session last wrote: read again, so what reading it
-        // leaves out is counted from it alone.
-        fresh = stored.filter(|s| !s.trim_start_matches('\u{feff}').trim().is_empty()).is_some_and(|s| Some(s) != last);
+        // What is stored isn't what this session last wrote or first read: another window changed
+        // it, and what reading it leaves out is counted from it alone.
+        fresh = stored.filter(|s| !s.trim_start_matches('\u{feff}').trim().is_empty()).is_some_and(|s| Some(s) != known);
         let mut rebased = sources.clone();
         match rebased.rebase(stored, last) {
             Ok(()) => {
@@ -209,6 +218,11 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
         }
         (crate::PrefUpdate::Busy, _) => {
             let since = *state.busy_since.get_or_insert(now);
+            // A run of busy answers counts apart from failed writes.
+            if !state.retry_busy {
+                state.retry.failures = 0;
+                state.retry_busy = true;
+            }
             state.retry.failed(now, BUSY_RETRY.0, BUSY_RETRY.1);
             if now.duration_since(since) >= BUSY_SAY {
                 let said =
@@ -229,6 +243,10 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
         }
         _ => {
             state.busy_since = None;
+            if state.retry_busy {
+                state.retry.failures = 0;
+                state.retry_busy = false;
+            }
             state.retry.failed(now, FAILED_RETRY.0, FAILED_RETRY.1);
             // Said when a save refuses, though the same was said when the sources were read.
             if let Some(why) = unreadable
@@ -820,6 +838,36 @@ mod tests {
         save(&mut app);
         assert_eq!(retry_in(&app), None, "saved");
         assert_eq!(app.ui.sources.retry.failures, 0);
+    }
+
+    /// Busy answers and failed writes each count their own run of retries: a write failing after
+    /// a busy spell waits a failure's first delay, and busy again starts from a quarter second.
+    #[test]
+    fn busy_and_failed_saves_back_off_apart() {
+        use std::sync::{Arc, Mutex};
+        let answer = Arc::new(Mutex::new(crate::PrefUpdate::Busy));
+        let given = answer.clone();
+        let services = crate::Services { update_pref: Some(Box::new(move |_, _| *given.lock().unwrap())), ..Default::default() };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        app.session.note_source(rustgis_engine::sources::Source {
+            kind: "file".into(),
+            name: "a".into(),
+            address: "/a.csv".into(),
+            extra: serde_json::Value::Null,
+        });
+        let wait = |app: &mut RustGisApp, outcome: crate::PrefUpdate| {
+            *answer.lock().unwrap() = outcome;
+            app.ui.sources.retry.at = None;
+            save(app);
+            retry_in(app).unwrap_or_default().as_millis()
+        };
+        let near = |got: u128, want: u128| got <= want && got + 50 >= want;
+        let busy = [wait(&mut app, crate::PrefUpdate::Busy), wait(&mut app, crate::PrefUpdate::Busy)];
+        let failed = [wait(&mut app, crate::PrefUpdate::Failed), wait(&mut app, crate::PrefUpdate::Failed)];
+        let again = wait(&mut app, crate::PrefUpdate::Busy);
+        assert!(near(busy[0], 250) && near(busy[1], 500), "{busy:?}");
+        assert!(near(failed[0], FAILED_RETRY.0.as_millis()) && near(failed[1], 2 * FAILED_RETRY.0.as_millis()), "{failed:?}");
+        assert!(near(again, 250), "{again}");
     }
     use rustgis_engine::render::rustgis_tiles::{
         address::{Origin, Reach},
