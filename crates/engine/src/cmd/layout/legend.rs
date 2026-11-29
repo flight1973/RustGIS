@@ -5,6 +5,9 @@ use super::*;
 pub(in crate::cmd::layout) const ONLY_LEGEND_COLUMNS: &str = "only legends have columns";
 /// A legend's layer names given to another element.
 pub(in crate::cmd::layout) const ONLY_LEGEND_NAMES: &str = "only legends take showLayerNames";
+pub(in crate::cmd::layout) const ONLY_LEGEND_COUNTS: &str = "only legends take showCounts";
+/// A legend's order of layers given to another element.
+pub(in crate::cmd::layout) const ONLY_LEGEND_ORDER: &str = "only legends take layerOrder";
 /// A fit given to an element that is neither a legend nor a scale bar, each of which reads `fit`
 /// as its own.
 pub(in crate::cmd::layout) const ONLY_FIT: &str = "only legends and scale bars take fit";
@@ -119,8 +122,9 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
     let ElementKind::Legend { columns, text_size, fit, .. } = kind else { return false };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let watched = *columns > 1 || *text_size != rustgis_map::layout::LEGEND_TEXT_PT || fit.kept() != LegendFit::Manual;
-    let refitted = ["w", "h", "title", "allClasses", "hideOther", "exclude", "labels"].iter().any(|k| given(k));
-    ["columns", "showNoData", "labels", "fit", "showLayerNames"].iter().any(|k| given(k))
+    let refitted =
+        ["w", "h", "title", "allClasses", "hideOther", "exclude", "layerOrder", "labels", "classLabels"].iter().any(|k| given(k));
+    ["columns", "showNoData", "labels", "classLabels", "fit", "showLayerNames", "showCounts"].iter().any(|k| given(k))
         || p.get("textSize").is_some()
         || (watched && refitted)
 }
@@ -139,11 +143,14 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         hide_other,
         show_no_data,
         exclude,
+        layer_order,
         columns,
         labels,
         text_size,
         fit,
         show_layer_names,
+        class_labels,
+        show_counts,
         ..
     } = &e.kind
     else {
@@ -156,7 +163,9 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     let room = (e.w, e.h - if title.is_empty() { 0.0 } else { crate::render::layout::legend_title_mm(*text_size) });
     let (all_classes, hide_other, show_no_data, exclude, columns, labels, text_size) =
         (*all_classes, *hide_other, *show_no_data, exclude.clone(), *columns, labels.clone(), *text_size);
-    let (fit, layer_names) = (fit.kept(), show_layer_names.shown());
+    let (fit, layer_names, class_labels) = (fit.kept(), show_layer_names.shown(), class_labels.clone());
+    let show_counts = show_counts.shown();
+    let layer_order = layer_order.clone();
     let found = shown
         .and_then(|(name, center, scale)| Some((s.project.maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
     let Some((map, center, scale)) = found else {
@@ -171,7 +180,10 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         layer_names,
         text_size,
         exclude: &exclude,
+        layer_order: &layer_order,
         labels: &labels,
+        class_labels: &class_labels,
+        show_counts,
     };
     let measured = if fit == LegendFit::Manual {
         let n = rustgis_map::layout::legend_columns_in_range(columns);
@@ -279,6 +291,16 @@ pub(crate) fn legend_names_param(p: &Value) -> Result<Option<bool>, String> {
     }
 }
 
+/// The `"showCounts"` a legend is given, `true` or `false` only (`null` is not given): the one
+/// reader the commands and the `layout-legend-counts` capability check share.
+pub(crate) fn legend_counts_param(p: &Value) -> Result<Option<bool>, String> {
+    match p.get("showCounts") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(shown)) => Ok(Some(*shown)),
+        Some(_) => Err("showCounts is true or false".into()),
+    }
+}
+
 /// What a colorbar with no layer of its own on `frame` says when the frame's map shows no raster
 /// with a colour scale for it but one drawn by classes (#1679): it draws an empty placeholder; the
 /// legend lists those classes, unless a colour table has more values than it can list. `None`
@@ -355,13 +377,31 @@ pub(in crate::cmd::layout) fn legend_exclude(
 
 /// The layers of `map` that `v`, a legend's `exclude`, names, as the map spells them, each once.
 pub(in crate::cmd::layout) fn excluded_layers(map: &Map, v: &Value) -> Result<Vec<String>, String> {
-    let names = v.as_array().ok_or("exclude is a list of layer names")?;
+    listed_layers(map, v, "exclude", "leaves out")
+}
+
+/// A legend's `layerOrder` from `p` (#3279), read as [`legend_exclude`] reads its list.
+pub(in crate::cmd::layout) fn legend_layer_order(
+    input: &impl crate::cmd::InputSource,
+    l: &Layout,
+    frame: u32,
+    p: &Value,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(v) = p.get("layerOrder").filter(|v| !v.is_null()) else { return Ok(None) };
+    listed_layers(legend_map(input, l, frame)?, v, "layerOrder", "orders").map(Some)
+}
+
+/// The layers of `map` that `v`, a legend's list `key`, names, as the map spells them, each once;
+/// `does` is what the legend does with them, for the refusal of too long a list.
+fn listed_layers(map: &Map, v: &Value, key: &str, does: &str) -> Result<Vec<String>, String> {
+    let not_names = || format!("{key} is a list of layer names");
+    let names = v.as_array().ok_or_else(not_names)?;
     if names.len() > rustgis_map::layout::MAX_LEGEND_EXCLUDED {
-        return Err(format!("a legend leaves out at most {} layers", rustgis_map::layout::MAX_LEGEND_EXCLUDED));
+        return Err(format!("a legend {does} at most {} layers", rustgis_map::layout::MAX_LEGEND_EXCLUDED));
     }
     let mut out: Vec<String> = Vec::new();
     for n in names {
-        let n = n.as_str().ok_or("exclude is a list of layer names")?;
+        let n = n.as_str().ok_or_else(not_names)?;
         let name = legend_layer(map, n)?;
         if !out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
             out.push(name.clone());
@@ -381,14 +421,15 @@ pub(in crate::cmd::layout) fn legend_map<'m>(input: &'m impl crate::cmd::InputSo
     s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map_name)).ok_or_else(|| format!("no map '{map_name}'"))
 }
 
-/// The name of the layer `n` (any case, ends trimmed) of a legend's `map`, as the map spells it:
-/// one of its layers, or a WMS or WMTS layer's (whose legend is its service's picture). One the
-/// map hasn't is an error.
+/// The name of the layer `n` (any case) of a legend's `map`, as the map spells it: one of its
+/// layers, or a WMS or WMTS layer's (whose legend is its service's picture). `n` is looked up as
+/// given first, as a layer's name may begin or end with a space, then with its ends trimmed. One
+/// the map hasn't is an error.
 pub(in crate::cmd::layout) fn legend_layer<'m>(map: &'m Map, n: &str) -> Result<&'m String, String> {
-    map.layer_by_name(n.trim())
-        .map(|l| &l.name)
-        .or_else(|| map.tiles.iter().find(|t| t.name.eq_ignore_ascii_case(n.trim())).map(|t| &t.name))
-        .ok_or_else(|| format!("no layer '{n}' in map '{}'", map.name))
+    let named = |n: &str| {
+        map.layer_by_name(n).map(|l| &l.name).or_else(|| map.tiles.iter().find(|t| t.name.eq_ignore_ascii_case(n)).map(|t| &t.name))
+    };
+    named(n).or_else(|| named(n.trim())).ok_or_else(|| format!("no layer '{n}' in map '{}'", map.name))
 }
 
 /// The shape a legend's `labels` takes.
@@ -447,6 +488,120 @@ pub(in crate::cmd::layout) fn with_labels(
     }
     if out.len() > MAX_LEGEND_LABELS {
         return Err(format!("a legend can label at most {MAX_LEGEND_LABELS} layers"));
+    }
+    Ok(out)
+}
+
+/// The refusal for `classLabels` on an element other than a legend.
+pub(in crate::cmd::layout) const ONLY_LEGEND_CLASS_LABELS: &str = "only legends take classLabels";
+
+/// The shape a legend's `classLabels` takes.
+pub(in crate::cmd::layout) const CLASS_LABELS_SHAPE: &str =
+    r#"classLabels is an object of layer names and their classes' labels: {"<layer>": {"<class label>": "<text>" | null} | null}"#;
+
+/// The most class names a refusal lists.
+const CLASSES_SAID: usize = 10;
+
+/// A legend's `classLabels` as given: each layer, as the map spells it, with each class and the
+/// text to show for it (`None`: the layer's own label again), or `None` for the layer to show all
+/// of its own labels again.
+pub(in crate::cmd::layout) type GivenClassLabels = Vec<(String, Option<Vec<(String, Option<String>)>>)>;
+
+/// A legend's `classLabels` from `p` (#3187): `None` when not given; an empty list for `{}`, which
+/// shows every class's own label again. A text for a class the layer doesn't list or for a layer
+/// with no classes to rename, a layer the map hasn't or a layer named twice is an error; taking a
+/// text off isn't, whatever the layer lists now.
+pub(in crate::cmd::layout) fn legend_class_labels(
+    input: &impl crate::cmd::InputSource,
+    l: &Layout,
+    frame: u32,
+    p: &Value,
+) -> Result<Option<GivenClassLabels>, String> {
+    let Some(v) = p.get("classLabels").filter(|v| !v.is_null()) else { return Ok(None) };
+    let given = v.as_object().ok_or(CLASS_LABELS_SHAPE)?;
+    let too_many = || format!("a legend can label at most {MAX_LEGEND_LABELS} classes");
+    if given.len() > MAX_LEGEND_LABELS {
+        return Err(format!("classLabels names at most {MAX_LEGEND_LABELS} layers"));
+    }
+    let map = legend_map(input, l, frame)?;
+    let mut room = MAX_LEGEND_LABELS;
+    let mut out: GivenClassLabels = Vec::new();
+    for (n, classes) in given {
+        let classes = match classes {
+            Value::Null => None,
+            Value::Object(c) if c.is_empty() => None,
+            Value::Object(c) => Some(c),
+            _ => return Err(CLASS_LABELS_SHAPE.into()),
+        };
+        let name = legend_layer(map, n)?;
+        if out.iter().any(|(o, _)| o.eq_ignore_ascii_case(name)) {
+            return Err(format!("classLabels names layer '{name}' twice"));
+        }
+        let Some(classes) = classes else {
+            out.push((name.clone(), None));
+            continue;
+        };
+        room = room.checked_sub(classes.len()).ok_or_else(too_many)?;
+        // Read once a layer, and only if a text is given: layers may share a name.
+        let mut listed: Option<Vec<String>> = None;
+        let mut entries = Vec::new();
+        for (class, text) in classes {
+            let text = match text {
+                Value::Null => None,
+                Value::String(t) if t.trim().is_empty() => None,
+                Value::String(t) if t.chars().count() > MAX_LEGEND_LABEL_CHARS => {
+                    return Err(format!(
+                        "a legend's label is at most {MAX_LEGEND_LABEL_CHARS} characters ('{class}' of '{name}' has {})",
+                        t.chars().count()
+                    ));
+                }
+                Value::String(t) => Some(t.clone()),
+                _ => return Err(CLASS_LABELS_SHAPE.into()),
+            };
+            if text.is_some() {
+                let listed = listed.get_or_insert_with(|| {
+                    map.layers
+                        .iter()
+                        .filter(|l| l.name.eq_ignore_ascii_case(name))
+                        .flat_map(crate::render::layout::class_row_labels)
+                        .collect()
+                });
+                if listed.is_empty() {
+                    return Err(format!("'{name}' has no classes to rename; give its name in labels"));
+                }
+                if !listed.contains(class) {
+                    let more = if listed.len() > CLASSES_SAID { ", …" } else { "" };
+                    let some = listed.iter().take(CLASSES_SAID).cloned().collect::<Vec<_>>().join(", ");
+                    return Err(format!("'{name}' lists no class '{class}' (it lists: {some}{more})"));
+                }
+            }
+            entries.push((class.clone(), text));
+        }
+        out.push((name.clone(), Some(entries)));
+    }
+    Ok(Some(out))
+}
+
+/// A legend's class labels with those `given` ([`legend_class_labels`]) put in, class by class;
+/// none at all for an empty list. More than a legend keeps is an error.
+pub(in crate::cmd::layout) fn with_class_labels(kept: &ClassLabels, given: GivenClassLabels) -> Result<ClassLabels, String> {
+    let mut out = if given.is_empty() { ClassLabels::default() } else { kept.clone() };
+    for (name, classes) in given {
+        let spellings: Vec<String> = out.by_layer.keys().filter(|n| n.eq_ignore_ascii_case(&name)).cloned().collect();
+        let mut own: BTreeMap<String, String> = spellings.iter().filter_map(|n| out.by_layer.remove(n)).flatten().collect();
+        let Some(classes) = classes else { continue };
+        for (class, text) in classes {
+            match text {
+                Some(text) => own.insert(class, text),
+                None => own.remove(&class),
+            };
+        }
+        if !own.is_empty() {
+            out.by_layer.insert(name, own);
+        }
+    }
+    if out.by_layer.values().map(BTreeMap::len).sum::<usize>() > MAX_LEGEND_LABELS {
+        return Err(format!("a legend can label at most {MAX_LEGEND_LABELS} classes"));
     }
     Ok(out)
 }

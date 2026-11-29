@@ -30,9 +30,25 @@ pub fn layout_bytes_with(
     georeference: bool,
     options: rustgis_render::pdf::Options,
 ) -> Result<Vec<u8>, String> {
+    layout_bytes_for(s, li, pdf, dpi, all, georeference, options, None)
+}
+
+/// [`layout_bytes_with`] for a file that may be downloaded to the path given: a PDF's pages are
+/// then held to that room too, and stopped as they pass it.
+#[expect(clippy::too_many_arguments, reason = "the export's own settings")]
+fn layout_bytes_for(
+    s: &mut Session,
+    li: usize,
+    pdf: bool,
+    dpi: f64,
+    all: bool,
+    georeference: bool,
+    options: rustgis_render::pdf::Options,
+    download: Option<(crate::cmd::exports::Room, &str)>,
+) -> Result<Vec<u8>, String> {
     let layout = s.project.layouts.get(li).ok_or("no layout")?;
     let revisions = rustgis_render::layout::archive_revisions(layout, &s.project.maps);
-    let result = layout_bytes_inner(s, li, pdf, dpi, all, georeference, options);
+    let result = layout_bytes_inner(s, li, pdf, dpi, all, georeference, options, download);
     let layout = s.project.layouts.get(li).ok_or("no layout")?;
     revisions.finish_revision(
         rustgis_render::layout::archive_revisions(layout, &s.project.maps),
@@ -93,19 +109,32 @@ pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>
     img.encode_png().map_err(|e| e.to_string())
 }
 
-/// [`chart_notices`] of the charts of `layout` a drawing of it drew, one notice for each text,
-/// in the order first met, naming the charts it is true of by name and id, each once whatever the
-/// pages: the first ten, and how many more.
+/// [`chart_notices`] of the charts of `layout` a drawing of it drew, as [`chart_notice_lines_in`]
+/// words them.
 fn chart_notice_lines(layout: &Layout, drawn: &[rustgis_render::layout::DrawnChart]) -> Vec<String> {
-    let mut said: Vec<(String, Vec<(u32, String)>)> = Vec::new();
-    for (id, data) in drawn {
+    chart_notice_lines_in(drawn.iter().map(|chart| (None, layout, chart)))
+}
+
+/// [`chart_notices`] of each chart of `drawn` in its layout, one notice for each text, in the
+/// order first met, naming the charts it is true of by name and id, each once whatever the pages:
+/// the first ten, and how many more. A chart given its layout's index, as a report's pages give
+/// it, is named with that layout, and is another chart than one of the same id in another layout.
+pub(in crate::cmd) fn chart_notice_lines_in<'a>(
+    drawn: impl IntoIterator<Item = (Option<usize>, &'a Layout, &'a rustgis_render::layout::DrawnChart)>,
+) -> Vec<String> {
+    let mut said: Vec<(String, Vec<((Option<usize>, u32), String)>)> = Vec::new();
+    for (li, layout, (id, data)) in drawn {
         let Some(e) = layout.element(*id) else { continue };
-        let named = (*id, format!("\"{}\" ({id})", crate::project::short_name(&e.name)));
+        let mut named = format!("\"{}\" ({id})", crate::project::short_name(&e.name));
+        if li.is_some() {
+            named.push_str(&format!(" in \"{}\"", crate::project::short_name(&layout.name)));
+        }
+        let chart = (li, *id);
         for note in chart_notices(e, data, false) {
             match said.iter_mut().find(|(n, _)| *n == note) {
-                Some((_, charts)) if charts.iter().any(|(at, _)| at == id) => {}
-                Some((_, charts)) => charts.push(named.clone()),
-                None => said.push((note, vec![named.clone()])),
+                Some((_, charts)) if charts.iter().any(|(at, _)| *at == chart) => {}
+                Some((_, charts)) => charts.push((chart, named.clone())),
+                None => said.push((note, vec![(chart, named.clone())])),
             }
         }
     }
@@ -143,6 +172,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     all: bool,
     georeference: bool,
     options: rustgis_render::pdf::Options,
+    download: Option<(crate::cmd::exports::Room, &str)>,
 ) -> Result<Vec<u8>, String> {
     let saved = s.project.layouts.get(li).ok_or("no layout")?.clone();
     if let Some(note) = named_fonts_unread(&saved) {
@@ -229,6 +259,11 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
                     out.push(rustgis_render::pdf::Page::drawing(drawing, w, h).with_viewports(geo.viewports));
                 }
                 held += out.last().map_or(0, rustgis_render::pdf::Page::len);
+                if let Some((room, path)) = download
+                    && held > room.bytes
+                {
+                    return Err(room.refusal(path));
+                }
                 if held > PDF_BUDGET {
                     return Err(format!(
                         "the PDF passed {} MB at page {}; export at a lower dpi, or fewer pages",
@@ -461,21 +496,26 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<crate::cmd::exports:
     for m in &mut project.maps {
         m.detach_reads();
     }
+    let download = s.download_room()?;
     Ok(Box::new(move || {
         let mut copy = Session::new(project);
+        let mut held = None;
         let written = (|| {
             let bytes = if svg {
                 layout_svg(&mut copy, li, dpi)?.into_bytes()
             } else {
-                layout_bytes_with(&mut copy, li, pdf, dpi, all, georeference, options)?
+                let download = download.map(|room| (room, path.as_str()));
+                layout_bytes_for(&mut copy, li, pdf, dpi, all, georeference, options, download)?
             };
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-            Ok(json!({"path": path, "bytes": bytes.len()}))
+            let len = bytes.len();
+            held = crate::cmd::exports::place(download.is_some(), &path, bytes)?;
+            Ok(json!({"path": path, "bytes": len}))
         })();
         // What drawing it said (frames drawn as pictures, fonts it lacks), as the command says it
         // here.
-        crate::cmd::exports::drawn_on(&mut copy, written, path)
+        let wrote = crate::cmd::exports::drawn_on(&mut copy, written, path)?;
+        Ok(crate::cmd::exports::Wrote { download: held, ..wrote })
     }))
 }
 
