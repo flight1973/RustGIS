@@ -149,6 +149,13 @@ impl Extent {
     pub fn contains(&self, c: Coord) -> bool {
         c.x >= self.min_x && c.x <= self.max_x && c.y >= self.min_y && c.y <= self.max_y
     }
+    /// Whether a box that isn't empty reaches past longitude/latitude: beyond ±180.5° in x or
+    /// ±90.5° in y, the half degree allowing for rounding, as the readers check. A hint, not proof,
+    /// that the coordinates are projected or in no known system: longitudes unwrapped across the
+    /// antimeridian (181°) reach past it too.
+    pub fn beyond_lonlat(&self) -> bool {
+        !self.is_empty() && (self.min_x < -180.5 || self.max_x > 180.5 || self.min_y < -90.5 || self.max_y > 90.5)
+    }
     /// `n + 1` by `n + 1` places evenly over the box, its edges and corners included, column by
     /// column from the west: what a box taken into another system is found from, so a box the
     /// conversion curves is followed. `n` is taken between 1 (the four corners) and 1024; no
@@ -444,6 +451,38 @@ pub fn wgs84_direct(c: Coord, azimuth_deg: f64, dist_m: f64) -> (Coord, f64) {
     (Coord::new(lon, lat), azi2)
 }
 
+/// The distance (metres) between two nearby lon/lat points on the WGS 84 ellipsoid, for the many
+/// short steps of a long line (a route's): from the ellipsoid's radii of curvature along and across
+/// the meridian at the two points' mean latitude, within a millionth of [`wgs84_distance_m`] for a
+/// step of up to 0.05° in latitude and in longitude at or below 89°, and [`wgs84_distance_m`] itself for
+/// any other. It costs a few operations, where a geodesic solve costs about 20 times a haversine.
+/// NaN for a coordinate that isn't finite.
+pub fn wgs84_step_m(a: Coord, b: Coord) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return f64::NAN;
+    }
+    // Across ±180° the eastern point is moved a turn before subtracting, so a tiny step keeps its
+    // length (`wrap_lon` of the rounded difference would round it to 180°'s precision); only
+    // longitudes further out than one turn are wrapped.
+    let dx = b.x - a.x;
+    let dlon = if dx > 180.0 {
+        (b.x - 360.0) - a.x
+    } else if dx < -180.0 {
+        (b.x + 360.0) - a.x
+    } else {
+        dx
+    };
+    let (dlat, dlon) = (b.y - a.y, if dlon.abs() > 180.0 { wrap_lon(dlon) } else { dlon });
+    if dlat.abs() > 0.05 || dlon.abs() > 0.05 || a.y.abs().max(b.y.abs()) > 89.0 {
+        return wgs84_distance_m(a, b);
+    }
+    let (s, c) = ((a.y + b.y) / 2.0).to_radians().sin_cos();
+    let w2 = 1.0 - WGS84_E2 * s * s;
+    let across = WGS84_A / w2.sqrt();
+    let along = across * (1.0 - WGS84_E2) / w2;
+    (along * dlat.to_radians()).hypot(across * c * dlon.to_radians())
+}
+
 /// Length of a lon/lat polyline along the WGS 84 ellipsoid's geodesics (metres): each segment is
 /// an inverse geodesic solve, so it is exact, unlike [`geodesic_length_m`]'s great circles. Long
 /// lines of many vertices cost a solve per segment (a few microseconds each).
@@ -478,19 +517,19 @@ pub fn ring_area_is_ambiguous(ring: &[Coord]) -> bool {
 }
 
 /// How many times a lon/lat ring that never reaches a pole winds around one: each step of
-/// longitude taken the short way round (within ±180°; an edge of exactly a whole turn as [`ring_lon_steps`]
-/// reads it), summed, in whole turns. A ring cut at ±180° and closed along the pole, the form
+/// longitude taken the short way round (within ±180°; an edge of a whole turn, within [`NEAR_DEG`]
+/// (about 11 m), as [`ring_lon_steps`] reads it), summed, in whole turns. A ring cut at ±180° and closed along the pole, the form
 /// RustGIS takes for a polygon around a pole, reaches the pole and gives 0; so does any ring whose
 /// steps cancel. A loop such as a parallel written all the way round (`[0, 80]`, `[30, 80]`, …,
 /// `[330, 80]`) gives ±1, and the analysis plane, which reads longitude and latitude as x and y,
 /// sees it as a line with no area. 0 for a ring with fewer than three vertices, a coordinate that
-/// isn't finite or lies past ±90° of latitude, or a vertex at a pole.
+/// isn't finite or lies past ±90° of latitude, or a vertex at a pole (within [`NEAR_DEG`]).
 ///
 /// Only the coordinates are read, as longitude and latitude, as the analysis tools that read areas
 /// in the plane take a layer's (a layer with a coordinate system is read into them): a ring whose x
 /// and y were never degrees (a layer with no coordinate system, in small units, taken for degrees)
 /// can wind too, but only with an edge more than 180 long in x, and the steps decide it, taken the
-/// short way but for an edge of exactly 360, which may be a full turn as above (`[0, 0]`,
+/// short way but for an edge of 360 (within [`NEAR_DEG`]), which may be a full turn as above (`[0, 0]`,
 /// `[360, 0]`, `[360, 10]`, `[240, 10]`, `[120, 10]`, `[0, 10]` keeps its first edge as one, and
 /// gives 0).
 /// The triangle `[0, 0]`, `[300, 0]`, `[150, 80]` steps -60°, -150° and -150°, so it gives -1
@@ -591,6 +630,14 @@ fn wgs84_parallel_m(lat_deg: f64, dlon_deg: f64) -> f64 {
 /// parallel or meridian, for [`ring_lon_steps`]: a band written with coordinates rounded to four
 /// decimals or more keeps its full turns.
 const NEAR_DEG: f64 = 1e-4;
+
+/// Whether a step of longitude (degrees) is a full turn, within [`NEAR_DEG`]: an edge along a
+/// parallel or the pole written from -180° to 180°, which the area and winding measures here keep
+/// as written. Code that unwraps longitudes must agree with them, so it asks this.
+#[must_use]
+pub fn is_full_turn_step(step: f64) -> bool {
+    step.is_finite() && step.abs() >= 360.0 - NEAR_DEG
+}
 
 /// Whether a latitude is at a pole, within [`NEAR_DEG`].
 fn at_pole(lat: f64) -> bool {
@@ -720,6 +767,7 @@ fn ring_lon_steps(ring: &[Coord]) -> Vec<(f64, bool)> {
 /// [`ring_lon_steps`]), which is its whole parallel. The sphere's counterpart of
 /// [`wgs84_ring_perimeter_area_m2`]'s perimeter; [`geodesic_length_m`] of the closed ring counts
 /// a full turn as nothing, the distance between its two ends.
+#[expect(clippy::disallowed_methods, reason = "the sphere's own perimeter, for other bodies scaled by `Body`")]
 pub fn geodesic_ring_perimeter_m(ring: &[Coord]) -> f64 {
     if ring.len() < 2 {
         return 0.0;
@@ -806,11 +854,18 @@ pub struct Aeqd {
 
 impl Aeqd {
     pub fn new(centre: Coord) -> Self {
+        if !centre.is_finite() {
+            return Aeqd { lon0: f64::NAN, lat0: f64::NAN };
+        }
         Aeqd { lon0: centre.x, lat0: centre.y.clamp(-90.0, 90.0) }
     }
 
-    /// Lon/lat (degrees) → metres from the centre.
+    /// Lon/lat (degrees) → metres from the centre. Non-finite coordinates give no place (both
+    /// coordinates NaN).
     pub fn forward(&self, c: Coord) -> Coord {
+        if !(self.lon0.is_finite() && self.lat0.is_finite() && c.is_finite()) {
+            return Coord::new(f64::NAN, f64::NAN);
+        }
         let (s12, azi1, _, _): (f64, f64, f64, f64) = WGS84.inverse(self.lat0, self.lon0, c.y.clamp(-90.0, 90.0), c.x);
         let (sa, ca) = azi1.to_radians().sin_cos();
         Coord::new(s12 * sa, s12 * ca)
@@ -820,7 +875,7 @@ impl Aeqd {
     /// not folded into −180..180, so a shape across the antimeridian stays in one piece. Metres
     /// that aren't finite give no place (both coordinates NaN).
     pub fn inverse(&self, p: Coord) -> Coord {
-        if !(p.x.is_finite() && p.y.is_finite()) {
+        if !(self.lon0.is_finite() && self.lat0.is_finite() && p.is_finite()) {
             return Coord::new(f64::NAN, f64::NAN);
         }
         // At a pole the azimuth is taken from the meridian `lon0`, as `forward` gives it.
@@ -832,7 +887,7 @@ impl Aeqd {
     /// center arrives there with: a direction carried along it turns as much as that differs from
     /// the azimuth it left with, `p.x.atan2(p.y)`.
     pub fn inverse_heading(&self, p: Coord) -> (Coord, f64) {
-        if !(p.x.is_finite() && p.y.is_finite()) {
+        if !(self.lon0.is_finite() && self.lat0.is_finite() && p.is_finite()) {
             return (Coord::new(f64::NAN, f64::NAN), f64::NAN);
         }
         let (lat, lon, azi2): (f64, f64, f64) = WGS84.direct(self.lat0, self.lon0, p.x.atan2(p.y).to_degrees(), p.x.hypot(p.y));
@@ -1000,9 +1055,26 @@ pub fn format_dms(c: Coord) -> String {
     format!("{} {ew}  {} {ns}", dms(c.x), dms(c.y))
 }
 
+#[expect(clippy::disallowed_methods, reason = "tests check the sphere's formulas, against the ellipsoid's among others")]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A box past ±180.5° or ±90.5° isn't longitude/latitude; one within, or an empty one, is.
+    #[test]
+    fn a_box_beyond_lonlat_is_told() {
+        assert!(!Extent::EMPTY.beyond_lonlat());
+        assert!(!Extent::new(-180.5, -90.5, 180.5, 90.5).beyond_lonlat());
+        for e in [
+            Extent::new(-180.6, 0.0, 0.0, 1.0),
+            Extent::new(0.0, 0.0, 180.6, 1.0),
+            Extent::new(0.0, -90.6, 1.0, 1.0),
+            Extent::new(0.0, 0.0, 1.0, 90.6),
+        ] {
+            assert!(e.beyond_lonlat(), "{e:?}");
+        }
+        assert!(Extent::new(500_000.0, 4_000_000.0, 600_000.0, 4_100_000.0).beyond_lonlat());
+    }
 
     /// A box's samples cover it evenly, corners and edges included; an empty box has none.
     #[test]
@@ -1518,6 +1590,34 @@ mod tests {
         assert!(geodesic_destination(Coord::new(10.0, 50.0), 90.0, f64::NAN).x.is_nan());
     }
 
+    /// A short step measured from the ellipsoid's radii agrees with the geodesic solve to within a
+    /// millionth, at every latitude up to 89° and across the antimeridian (the last degree swept
+    /// more finely, both sides of the equator); a longer step, or one past 89°, is the solve itself.
+    #[test]
+    fn wgs84_steps_agree_with_the_geodesic() {
+        let mut worst: f64 = 0.0;
+        let near_the_poles = [88.5, 88.95, 89.0].into_iter().flat_map(|lat| [lat, -lat]);
+        for lat in (-89..=88).map(f64::from).chain(near_the_poles) {
+            for (dx, dy) in [(0.05, 0.0), (0.0, 0.05), (0.05, 0.05), (-0.03, 0.01), (1e-5, -2e-5), (1e-9, 0.0)] {
+                for lon in [-179.98, -12.0, 0.0, 179.99] {
+                    let (a, b) = (Coord::new(lon, lat), Coord::new(lon + dx, lat + dy));
+                    let exact = wgs84_distance_m(a, b);
+                    worst = worst.max((wgs84_step_m(a, b) - exact).abs() / exact);
+                }
+            }
+        }
+        assert!(worst < 1e-6, "{worst}");
+        // A step of a few hundredths of a nanodegree across ±180° keeps its length.
+        let (a, b) = (Coord::new(180.0, 89.0), Coord::new(-179.999_999_999_999_97, 89.0));
+        let exact = wgs84_distance_m(a, b);
+        assert!(exact > 0.0 && ((wgs84_step_m(a, b) - exact) / exact).abs() < 1e-9, "{} {exact}", wgs84_step_m(a, b));
+        let far = (Coord::new(10.0, 40.0), Coord::new(10.2, 40.0));
+        assert_eq!(wgs84_step_m(far.0, far.1), wgs84_distance_m(far.0, far.1));
+        let polar = (Coord::new(10.0, 89.5), Coord::new(10.01, 89.5));
+        assert_eq!(wgs84_step_m(polar.0, polar.1), wgs84_distance_m(polar.0, polar.1));
+        assert!(wgs84_step_m(Coord::new(f64::NAN, 0.0), Coord::new(0.0, 0.0)).is_nan());
+    }
+
     #[test]
     fn geodesic_length_matches_summed_haversine_across_the_antimeridian() {
         let poly = [Coord::new(0.0, 0.0), Coord::new(10.0, 20.0), Coord::new(179.0, -30.0), Coord::new(-179.0, -31.0)];
@@ -1564,6 +1664,26 @@ mod tests {
                 let back = p.inverse(p.forward(c));
                 assert!((wrap_lon(back.x - c.x)).abs() < 1e-9 && (back.y - c.y).abs() < 1e-9, "{c:?} → {back:?}");
             }
+        }
+    }
+
+    #[test]
+    fn aeqd_rejects_non_finite_coordinates() {
+        let proj = Aeqd::new(Coord::new(10.0, 45.0));
+        for bad in [
+            Coord::new(10.0, f64::INFINITY),
+            Coord::new(10.0, f64::NEG_INFINITY),
+            Coord::new(f64::INFINITY, 45.0),
+            Coord::new(f64::NEG_INFINITY, 45.0),
+            Coord::new(10.0, f64::NAN),
+        ] {
+            let m = proj.forward(bad);
+            assert!(m.x.is_nan() && m.y.is_nan(), "forward({bad:?}) = {m:?}");
+            let bad_centre = Aeqd::new(bad);
+            let fwd = bad_centre.forward(Coord::new(10.0, 45.0));
+            assert!(fwd.x.is_nan() && fwd.y.is_nan(), "Aeqd::new({bad:?}).forward = {fwd:?}");
+            let inv = bad_centre.inverse(Coord::new(1_000.0, 1_000.0));
+            assert!(inv.x.is_nan() && inv.y.is_nan(), "Aeqd::new({bad:?}).inverse = {inv:?}");
         }
     }
 

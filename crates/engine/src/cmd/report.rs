@@ -10,6 +10,7 @@ use rustgis_map::symbology::fmt_num;
 use serde_json::{Value, json};
 
 use super::{b, f, ps};
+use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// Report files and report templates: JSON with these extensions.
@@ -126,28 +127,41 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"report"?, "index": section number}"#),
         // Data.
         C::new("report.field", "Field", "Data › Data Design", |s, p| {
-            let (i, field) = field_of(s, p, "field")?;
-            let r = s.project.reports.get_mut(i).ok_or("no report")?;
             let remove = b(p, "remove").unwrap_or(false);
+            let (i, field) = if remove { stored(s, p)? } else { field_of(s, p, "field")? };
+            let r = s.project.reports.get_mut(i).ok_or("no report")?;
             if !remove && r.fields.len() >= MAX_ITEMS && !r.fields.iter().any(|f| f.eq_ignore_ascii_case(&field)) {
                 return Err(format!("a report lists at most {MAX_ITEMS} fields"));
             }
-            toggle(&mut r.fields, field, remove);
+            toggle(&mut r.fields, field, remove, "field")?;
             Ok(json!({"fields": r.fields}))
         }).inputs(layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_report)
         .params(r#"{"report"?, "field": name, "remove"?: bool}"#),
         C::new("report.autofill", "Autofill Fields", "Data › Data Design", |s, p| {
             let i = index(s, p)?;
-            let fields = &layer_of(s, i)?.dataset.fields;
-            let all = fields.len();
-            let names = fields.iter().take(MAX_ITEMS).map(|f| f.name.clone()).collect::<Vec<_>>();
+            let ds = &layer_of(s, i)?.dataset;
+            let FilledIn { names, twins } = filled_in(ds);
+            // The fields a report may take: all but the twins.
+            let all = ds.fields.len() - twins.len();
+            let full = all > MAX_ITEMS;
             let r = s.project.reports.get_mut(i).ok_or("no report")?;
             r.fields = names;
             let (answer, report) = (json!({"fields": r.fields}), r.name.clone());
-            // A layer with more fields than a report takes: the first are filled in, and that is said (#1896).
-            if all > MAX_ITEMS {
-                s.notify(format!("{report}: the first {MAX_ITEMS} of the layer's {all} fields are filled in"), false);
+            // A layer with more fields than a report takes: the first are filled in, and that is
+            // said (#1896), with the count of the layer's fields a report may take (those without
+            // a case twin, which are said apart).
+            if full {
+                let key = if twins.is_empty() {
+                    "{report}: the first {count} of the layer's {all} fields are filled in"
+                } else {
+                    "{report}: the first {count} of the layer's {all} fields without a case twin are filled in"
+                };
+                let args = [("report", report.clone().into()), ("count", MAX_ITEMS.to_string().into()), ("all", all.to_string().into())];
+                s.notify_text(NoticeText::format(key, args), false);
+            }
+            if let Some(note) = twins_left_out(&report, &twins) {
+                s.notify_text(note, false);
             }
             Ok(answer)
         }).inputs(layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -156,15 +170,22 @@ pub fn commands() -> Vec<C> {
         C::new("report.statistics", "Statistics", "Data › Data Design", |s, p| {
             let kind = ps(p, "kind").unwrap_or("sum");
             let kind = StatKind::from_code(kind).ok_or_else(|| format!("unknown statistic '{kind}'"))?;
-            let (i, field) = field_of(s, p, "field")?;
+            let remove = b(p, "remove").unwrap_or(false);
+            let (i, field) = if remove { stored(s, p)? } else { field_of(s, p, "field")? };
             let r = s.project.reports.get_mut(i).ok_or("no report")?;
-            let at = r.stats.iter().position(|x| x.field.eq_ignore_ascii_case(&field) && x.kind == kind);
-            match (at, b(p, "remove").unwrap_or(false)) {
+            // The one named exactly so first, as `toggle` finds a field.
+            let at = r
+                .stats
+                .iter()
+                .position(|x| x.kind == kind && x.field == field)
+                .or_else(|| r.stats.iter().position(|x| x.kind == kind && x.field.eq_ignore_ascii_case(&field)));
+            match (at, remove) {
                 (Some(k), true) => {
                     r.stats.remove(k);
                 }
                 (None, false) if r.stats.len() < MAX_ITEMS => r.stats.push(Stat { field, kind }),
                 (None, false) => return Err("the report has too many statistics".into()),
+                (None, true) => return Err(format!("the report has no {} statistic of '{field}'", kind.label().to_lowercase())),
                 _ => {}
             }
             Ok(json!({"stats": r.stats.len()}))
@@ -172,31 +193,31 @@ pub fn commands() -> Vec<C> {
         .when(need_report)
         .params(r#"{"report"?, "field": name, "kind"?: "count"|"sum"|"mean"|"min"|"max", "remove"?: bool}"#),
         C::new("report.group", "Group", "Data › Data Design", |s, p| {
-            let (i, field) = field_of(s, p, "field")?;
-            let r = s.project.reports.get_mut(i).ok_or("no report")?;
             let remove = b(p, "remove").unwrap_or(false);
+            let (i, field) = if remove { stored(s, p)? } else { field_of(s, p, "field")? };
+            let r = s.project.reports.get_mut(i).ok_or("no report")?;
             if !remove && r.groups.len() >= MAX_GROUPS && !r.groups.iter().any(|g| g.eq_ignore_ascii_case(&field)) {
                 return Err(format!("reports group by at most {MAX_GROUPS} fields"));
             }
-            toggle(&mut r.groups, field, remove);
+            toggle(&mut r.groups, field, remove, "group")?;
             Ok(json!({"groups": r.groups}))
         }).inputs(layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_report)
         .params(r#"{"report"?, "field": name, "remove"?: bool}"#),
         C::new("report.attachments", "Attachments", "Data › Data Design", |s, p| {
-            let (i, field) = optional_field(s, p)?;
+            let (i, field) = optional_field(s, p, own_attachments)?;
             let r = s.project.reports.get_mut(i).ok_or("no report")?;
             r.attachments_field = field;
             Ok(json!({"field": r.attachments_field}))
-        }).inputs(optional_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        }).inputs(attachments_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_report)
         .params(r#"{"report"?, "field": name of a field listing each record's attachments (paths separated by ';')|null}"#),
         C::new("report.dynamicPicture", "Dynamic Picture", "Data › Data Design", |s, p| {
-            let (i, field) = optional_field(s, p)?;
+            let (i, field) = optional_field(s, p, own_picture)?;
             let r = s.project.reports.get_mut(i).ok_or("no report")?;
             r.picture_field = field;
             Ok(json!({"field": r.picture_field}))
-        }).inputs(optional_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        }).inputs(picture_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_report)
         .params(r#"{"report"?, "field": name of a field holding a picture path or base64 PNG/JPEG|null}"#),
         C::new("report.chart", "Chart Frame", "Data › Data Design", |s, p| {
@@ -204,9 +225,9 @@ pub fn commands() -> Vec<C> {
             let chart = match p.get("category") {
                 None | Some(Value::Null) => None,
                 Some(_) => {
-                    let (_, category) = field_of(s, p, "category")?;
+                    let (_, category) = own_field_of(s, p, "category", own_category)?;
                     let value = match ps(p, "value") {
-                        Some(_) => Some(field_of(s, p, "value")?.1),
+                        Some(_) => Some(own_field_of(s, p, "value", own_value)?.1),
                         None => None,
                     };
                     Some(ReportChart { category, value })
@@ -277,28 +298,121 @@ fn field_of(input: &impl super::InputSource, p: &Value, key: &str) -> Result<(us
     let i = index_input(input, p)?;
     let name = ps(p, key).ok_or_else(|| format!("{key} is required"))?;
     let l = layer_of_input(input, i)?;
-    let fi = l.dataset.field_index(name).ok_or_else(|| format!("'{}' has no field '{name}'", l.name))?;
+    let fi = super::edit::kept_field(&l.dataset, name, "a report")?.ok_or_else(|| format!("'{}' has no field '{name}'", l.name))?;
     let field = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no such field")?;
     Ok((i, field))
 }
 
-/// `field` as a field of the report's layer, or `None` for null/absent.
-fn optional_field(input: &impl super::InputSource, p: &Value) -> Result<(usize, Option<String>), String> {
+/// What a report stores already for a command's field ([`own_field_of`]).
+type Own = fn(&Report) -> Option<&str>;
+
+fn own_attachments(r: &Report) -> Option<&str> {
+    r.attachments_field.as_deref()
+}
+
+fn own_picture(r: &Report) -> Option<&str> {
+    r.picture_field.as_deref()
+}
+
+fn own_category(r: &Report) -> Option<&str> {
+    r.chart.as_ref().map(|c| c.category.as_str())
+}
+
+fn own_value(r: &Report) -> Option<&str> {
+    r.chart.as_ref().and_then(|c| c.value.as_deref())
+}
+
+/// [`field_of`], except that the name the report stores already for it (`own`), given again as
+/// stored, is kept as it is: a case twin's name an older project stored can be set again, as
+/// report.update's sort can; a twin's name given anew is refused (#1955).
+fn own_field_of(input: &impl super::InputSource, p: &Value, key: &str, own: Own) -> Result<(usize, String), String> {
+    let i = index_input(input, p)?;
+    let name = ps(p, key).ok_or_else(|| format!("{key} is required"))?;
+    let context = input.input_context();
+    if context.project.reports.get(i).and_then(own) == Some(name) {
+        // Still a field of the layer: only the twin refusal is skipped.
+        let l = layer_of_input(input, i)?;
+        if l.dataset.field_index(name).is_none() {
+            return Err(format!("'{}' has no field '{name}'", l.name));
+        }
+        return Ok((i, name.to_string()));
+    }
+    field_of(input, p, key)
+}
+
+/// `field` as a field of the report's layer ([`own_field_of`]), or `None` for null/absent.
+fn optional_field(input: &impl super::InputSource, p: &Value, own: Own) -> Result<(usize, Option<String>), String> {
     match p.get("field") {
         None | Some(Value::Null) => Ok((index_input(input, p)?, None)),
-        Some(_) => field_of(input, p, "field").map(|(i, f)| (i, Some(f))),
+        Some(_) => own_field_of(input, p, "field", own).map(|(i, f)| (i, Some(f))),
     }
 }
 
-fn toggle(list: &mut Vec<String>, field: String, remove: bool) {
-    let at = list.iter().position(|x| x.eq_ignore_ascii_case(&field));
+/// A layer's fields to fill a report with ([`filled_in`]).
+struct FilledIn {
+    /// The first [`MAX_ITEMS`] fields without a case twin.
+    names: Vec<String>,
+    /// The fields with a case twin, all of them, left out as report.field refuses them (#1955).
+    twins: Vec<String>,
+}
+
+/// The most twins a notice names; the rest are counted.
+const TWINS_NAMED: usize = 20;
+
+/// The first [`MAX_ITEMS`] of a layer's fields without a case twin, and every field with one: in
+/// one pass over the fields to find twins (their names in lower case), and one to pick.
+fn filled_in(ds: &rustgis_data::Dataset) -> FilledIn {
+    let mut named: HashMap<String, usize> = HashMap::with_capacity(ds.fields.len());
+    for f in &ds.fields {
+        *named.entry(f.name.to_ascii_lowercase()).or_default() += 1;
+    }
+    let twin = |n: &str| named.get(&n.to_ascii_lowercase()).is_some_and(|c| *c > 1);
+    let (mut names, mut twins) = (Vec::new(), Vec::new());
+    for f in &ds.fields {
+        if twin(&f.name) {
+            twins.push(f.name.clone());
+        } else if names.len() < MAX_ITEMS {
+            names.push(f.name.clone());
+        }
+    }
+    FilledIn { names, twins }
+}
+
+/// The notice for the fields [`filled_in`] left out of report `report`, if any: the first
+/// [`TWINS_NAMED`] named, the rest counted.
+fn twins_left_out(report: &str, twins: &[String]) -> Option<NoticeText> {
+    (!twins.is_empty()).then(|| {
+        let shown: NoticeText = twins.iter().take(TWINS_NAMED).map(String::as_str).collect::<Vec<_>>().join(", ").into();
+        let more = twins.len().saturating_sub(TWINS_NAMED);
+        let shown =
+            if more > 0 { NoticeText::format("{names}, and {count} more", [("names", shown), ("count", more.to_string().into())]) } else { shown };
+        NoticeText::format(
+            "{report}: fields named the same but for case are left out ({names}): a report reads its field by name ignoring case, so it would use the first",
+            [("report", report.to_string().into()), ("names", shown)],
+        )
+    })
+}
+
+/// The report and the field name given, to remove an entry it stored: matched against what is
+/// stored, not refused for a case twin, so an entry naming one can still be removed (#1955).
+fn stored(input: &impl super::InputSource, p: &Value) -> Result<(usize, String), String> {
+    Ok((index_input(input, p)?, ps(p, "field").ok_or("field is required")?.to_string()))
+}
+
+/// Adds `field` to `list`, or removes it: the entry named exactly so, else the first named so
+/// ignoring case.
+/// Removing one the list doesn't hold is an error naming it, `what` saying which list.
+fn toggle(list: &mut Vec<String>, field: String, remove: bool, what: &str) -> Result<(), String> {
+    let at = list.iter().position(|x| *x == field).or_else(|| list.iter().position(|x| x.eq_ignore_ascii_case(&field)));
     match (at, remove) {
         (Some(k), true) => {
             list.remove(k);
         }
+        (None, true) => return Err(format!("the report has no {what} '{field}'")),
         (None, false) if list.len() < MAX_ITEMS => list.push(field),
         _ => {}
     }
+    Ok(())
 }
 
 fn add_section(s: &mut Session, p: &Value, sec: Section) -> CmdResult {
@@ -329,7 +443,6 @@ struct Fitted {
 impl Fitted {
     /// Publishes only completed changes, with literal report names and translated operation text.
     fn notify(self, s: &mut Session, name: &str, when: &'static str) {
-        use crate::notice_text::NoticeText;
         for (n, key) in [
             (self.fields, "{name}: {n} report column(s) missing from the layer removed {when}"),
             (self.groups, "{name}: {n} report grouping field(s) missing from the layer removed {when}"),
@@ -465,18 +578,24 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
         let mut out = Vec::new();
         for v in given {
             let n = v.as_str().ok_or_else(|| format!("{key} are field names"))?;
-            let fi = ds.field_index(n).ok_or_else(|| format!("'{}' has no field '{n}'", layer.name))?;
+            // As report.field takes one: a twin's name is refused (#1955).
+            let fi = super::edit::kept_field(ds, n, "a report")?.ok_or_else(|| format!("'{}' has no field '{n}'", layer.name))?;
             out.extend(ds.fields.get(fi).map(|f| f.name.clone()));
         }
         Ok(out)
     };
     r.fields = fields_of("fields", "a report lists", MAX_ITEMS)?;
     // The layer's fields when none are given: the first of a wide layer, and that is said.
-    let all = ds.fields.len();
-    let first_of = r.fields.is_empty() && all > MAX_ITEMS;
-    if r.fields.is_empty() {
-        r.fields = ds.fields.iter().take(MAX_ITEMS).map(|f| f.name.clone()).collect();
-    }
+    let mut twins = Vec::new();
+    let mut all = ds.fields.len();
+    let first_of = r.fields.is_empty() && {
+        let filled = filled_in(ds);
+        twins = filled.twins;
+        r.fields = filled.names;
+        // The fields a report may take: all but the twins.
+        all -= twins.len();
+        all > MAX_ITEMS
+    };
     r.groups = fields_of("groups", "a report groups by", MAX_GROUPS)?;
     if let Some(w) = ps(p, "where").map(str::trim).filter(|w| !w.is_empty()) {
         rustgis_data::query::parse(w, ds)?;
@@ -484,7 +603,7 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
     }
     r.selected_only = b(p, "selectedOnly").unwrap_or(false);
     if let Some(sort) = ps(p, "sort") {
-        let fi = ds.field_index(sort).ok_or_else(|| format!("'{}' has no field '{sort}'", layer.name))?;
+        let fi = super::edit::kept_field(ds, sort, "a report")?.ok_or_else(|| format!("'{}' has no field '{sort}'", layer.name))?;
         r.sort = ds.fields.get(fi).map(|f| f.name.clone());
     }
     r.descending = b(p, "descending").unwrap_or(false);
@@ -500,7 +619,17 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
     let i = s.project.reports.len() - 1;
     s.active_report = Some(i);
     if first_of {
-        s.notify(format!("{name}: the report lists the first {MAX_ITEMS} of the layer's {all} fields"), false);
+        // Counting the fields a report may take: those without a case twin, said apart.
+        let key = if twins.is_empty() {
+            "{report}: the report lists the first {count} of the layer's {all} fields"
+        } else {
+            "{report}: the report lists the first {count} of the layer's {all} fields without a case twin"
+        };
+        let args = [("report", name.clone().into()), ("count", MAX_ITEMS.to_string().into()), ("all", all.to_string().into())];
+        s.notify_text(NoticeText::format(key, args), false);
+    }
+    if let Some(note) = twins_left_out(&name, &twins) {
+        s.notify_text(note, false);
     }
     if let Some(cut) = cut {
         s.notify(cut, false);
@@ -550,9 +679,13 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Everything is checked against the (possibly new) layer before the report changes.
     let l = find_layer(s, &r.layer);
+    // A field named anew: a case twin's name is refused, as a report reads the first twin (#1955).
     let field = |n: &str| -> Result<String, String> {
         let ds = &l.ok_or("the report's layer isn't in the project")?.dataset;
-        ds.field_index(n).and_then(|fi| ds.fields.get(fi)).map(|f| f.name.clone()).ok_or_else(|| format!("no field '{n}'"))
+        super::edit::kept_field(ds, n, "a report")?
+            .and_then(|fi| ds.fields.get(fi))
+            .map(|f| f.name.clone())
+            .ok_or_else(|| format!("no field '{n}'"))
     };
     let mut cut = None;
     if let Some(n) = new_name {
@@ -574,6 +707,16 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     match p.get("sort") {
         Some(Value::Null) => r.sort = None,
+        // Its own sort set again, as stored, stays, a field of the layer still: only the twin
+        // refusal is skipped.
+        // (Without its layer, as before, it is left as it is.)
+        Some(Value::String(n)) if r.sort.as_deref() == Some(n.as_str()) => {
+            if let Some(layer) = l
+                && layer.dataset.field_index(n).is_none()
+            {
+                return Err(format!("no field '{n}'"));
+            }
+        }
         Some(Value::String(n)) => r.sort = Some(field(n)?),
         _ => {}
     }
@@ -623,7 +766,7 @@ fn subreport(s: &mut Session, p: &Value) -> CmdResult {
     let mut fields = Vec::new();
     for v in given {
         let n = v.as_str().ok_or("fields are field names")?;
-        let fi = ds.field_index(n).ok_or_else(|| format!("'{other}' has no field '{n}'"))?;
+        let fi = super::edit::kept_field(ds, n, "a subreport")?.ok_or_else(|| format!("'{other}' has no field '{n}'"))?;
         fields.extend(ds.fields.get(fi).map(|f| f.name.clone()));
     }
     add_section(s, &json!({"report": i}), Section::Subreport { relationship: name, fields })
@@ -636,23 +779,30 @@ fn relationships(input: &impl super::InputSource) -> impl Iterator<Item = &rustg
     s.project.maps.iter().flat_map(|m| m.editing.relationships.iter())
 }
 
+/// `report.save`, or with `template` `report.saveTemplate`: the report's file at its path.
 fn save(s: &mut Session, p: &Value, template: bool) -> CmdResult {
-    let path = ps(p, "path").ok_or("path is required")?;
-    let i = index(s, p)?;
-    let bytes = report_file(s, i, template)?;
-    rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-    Ok(json!({"path": path}))
+    let command = if template { "report.saveTemplate" } else { "report.save" };
+    super::exports::file_command(s, command, p, |s, out| {
+        let i = index(s, p)?;
+        Ok(super::exports::Made::new(report_within(s, i, template, out)?, json!({"path": out.path})))
+    })
 }
 
 /// A report file (the report as it is) or template (its design without the data source).
 pub fn report_file(s: &Session, i: usize, template: bool) -> Result<Vec<u8>, String> {
+    report_within(s, i, template, super::exports::Output::UNLIMITED)
+}
+
+/// [`report_file`] for the file `out` describes.
+pub(super) fn report_within(s: &Session, i: usize, template: bool, out: super::exports::Output<'_>) -> Result<Vec<u8>, String> {
     let r = s.project.reports.get(i).ok_or("no report")?;
     let r = if template { r.template() } else { r.clone() };
-    serde_json::to_vec_pretty(&r).map_err(|e| e.to_string())
+    out.json_pretty(&r)
 }
 
 fn open(s: &mut Session, p: &Value) -> CmdResult {
     let text = super::items::read_text(p)?;
+    crate::project::check_format(&text, "report")?;
     let mut r: Report = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS report: {e}"))?;
     let repairs = r.clamp();
     import_layer(s, p, &mut r)?;
@@ -1021,8 +1171,8 @@ pub fn pages(s: &Session, i: usize) -> Result<(Doc, Vec<rustgis_render::report::
 /// app's runs on a thread of its own ([`export_work`]).
 pub fn report_bytes(s: &mut Session, i: usize, dpi: f64, pdf: bool) -> Result<(Vec<u8>, usize), String> {
     let name = s.project.reports.get(i).map(|r| r.name.clone()).unwrap_or_default();
-    let (bytes, mut copy) = whole_bytes(detached(&s.project), s.path.clone(), i, dpi, pdf);
-    super::exports::say(s, super::exports::copy_notices(&mut copy, &name));
+    let (bytes, mut copy) = whole_bytes(detached(&s.project), s.path.clone(), i, dpi, pdf, None);
+    super::exports::say_coded(s, super::exports::copy_notices_coded(&mut copy, &name));
     bytes
 }
 
@@ -1038,17 +1188,21 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
         return Err("export to a .pdf or .png file".into());
     }
     let (project, folder) = (detached(&s.project), s.path.clone());
+    let download = s.download_room()?;
     Ok(Box::new(move || {
-        let (bytes, mut copy) = whole_bytes(project, folder, i, dpi, pdf);
+        let (bytes, mut copy) = whole_bytes(project, folder, i, dpi, pdf, download.map(|room| (room, path.as_str())));
+        let mut held = None;
         let written = bytes.and_then(|(bytes, pages)| {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-            Ok(json!({"path": path, "pages": pages, "bytes": bytes.len()}))
+            let len = bytes.len();
+            held = super::exports::place(download.is_some(), &path, bytes)?;
+            Ok(json!({"path": path, "pages": pages, "bytes": len}))
         });
         // The layers it lists are read whole; a layout drawn in it draws the others' views, and
         // one whose source fails there is said, as Export Layout says it.
-        let said = super::exports::copy_notices(&mut copy, &path);
-        super::exports::drawn(&copy.project.maps, said, written, path)
+        // What reading the layers lost keeps its code: said with the export's notes.
+        let wrote = super::exports::drawn_on(&mut copy, written, path)?;
+        Ok(super::exports::Wrote { download: held, ..wrote })
     }))
 }
 
@@ -1070,10 +1224,11 @@ fn whole_bytes(
     i: usize,
     dpi: f64,
     pdf: bool,
+    download: Option<(super::exports::Room, &str)>,
 ) -> (Result<(Vec<u8>, usize), String>, Session) {
     let mut copy = Session::new(project);
     copy.path = path;
-    let bytes = whole_copy(&mut copy, i).and_then(|()| drawn_bytes(&mut copy, i, dpi, pdf));
+    let bytes = whole_copy(&mut copy, i).and_then(|()| drawn_bytes(&mut copy, i, dpi, pdf, download));
     (bytes, copy)
 }
 
@@ -1138,7 +1293,13 @@ pub(crate) fn reported_layers(input: &impl super::InputSource, i: usize) -> Vec<
 
 /// The report as a PDF (every page) or a PNG (the first page), and its page count, drawn from
 /// the features `s`'s layers hold.
-fn drawn_bytes(s: &mut Session, i: usize, dpi: f64, pdf: bool) -> Result<(Vec<u8>, usize), String> {
+fn drawn_bytes(
+    s: &mut Session,
+    i: usize,
+    dpi: f64,
+    pdf: bool,
+    download: Option<(super::exports::Room, &str)>,
+) -> Result<(Vec<u8>, usize), String> {
     let (doc, pages) = pages(s, i)?;
     let revision = |s: &Session| {
         pages
@@ -1152,7 +1313,7 @@ fn drawn_bytes(s: &mut Session, i: usize, dpi: f64, pdf: bool) -> Result<(Vec<u8
             .unwrap_or_default()
     };
     let before = revision(s);
-    let result = super::share::saying_shadows(s, "The report", |s| report_pages_bytes(s, &doc, &pages, dpi, pdf));
+    let result = super::share::saying_shadows(s, "The report", |s| report_pages_bytes(s, &doc, &pages, dpi, pdf, download));
     before.finish_revision(revision(s), Some(result), "could not draw the report")?
 }
 
@@ -1162,36 +1323,236 @@ fn report_pages_bytes(
     pages: &[rustgis_render::report::Page],
     dpi: f64,
     pdf: bool,
+    download: Option<(super::exports::Room, &str)>,
 ) -> Result<(Vec<u8>, usize), String> {
     let n = if pdf { pages.len() } else { 1 };
     let mut out = Vec::new();
     let mut held = 0usize;
     let (mut frames_pictured, mut pages_pictured) = (Vec::new(), Vec::new());
+    // The legends its layouts' pages drew under a fit still cut, and the charts they drew, by
+    // layout ([`keep_drawn`]).
+    let (mut unfitted, mut charts) = (Vec::new(), Vec::new());
+    // The texts cut off on its layouts' pages, by layout and element.
+    let mut clipped = ClippedTexts::new();
+    // The tables its layouts' pages cut, by layout.
+    let mut tables = Vec::new();
     // Counted, and stopped on Cancel, a page at a time.
     rustgis_data::progress::begin(n);
     for k in 0..n {
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
-        if !pdf {
-            let (img, ..) = rustgis_render::report::draw_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps)?;
-            return Ok((img.encode_png().map_err(|e| e.to_string())?, pages.len()));
+        let page_layout = match pages.get(k) {
+            Some(rustgis_render::report::Page::Layout(li)) => Some(*li),
+            _ => None,
+        };
+        if let Some(li) = page_layout
+            && let Some(layout) = s.project.layouts.get(li)
+        {
+            // The page's own number, as the page draws it: a text that shows it may only be cut
+            // off on some pages.
+            let info = rustgis_render::layout::PageInfo { page: k + 1, pages: pages.len(), page_name: String::new() };
+            let cut = rustgis_render::layout::clipped_text(layout, &s.project.maps, dpi, &info);
+            if !cut.is_empty() {
+                clipped.entry(li).or_default().extend(cut);
+            }
         }
-        let (page, pictured) = rustgis_render::report::pdf_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps)?;
+        if !pdf {
+            let (drawn, listed, shown) =
+                listing(|| rustgis_render::report::draw_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
+            let (img, ..) = drawn?;
+            keep_tables(s, &mut tables, page_layout, dpi);
+            keep_drawn(&mut unfitted, page_layout, listed);
+            keep_drawn(&mut charts, page_layout, shown);
+            say_report_unfitted(s, &unfitted);
+            say_report_charts(s, &charts);
+            say_report_clipped(s, &clipped);
+            say_report_tables(s, tables);
+            say_sections_not_drawn(s, pages, 1);
+            say_report_pictures(s, pages, 1);
+            let png = super::exports::held_to(download, |limit| rustgis_render::png::within(&img, limit))?;
+            return Ok((png, pages.len()));
+        }
+        let (drawn, listed, shown) =
+            listing(|| rustgis_render::report::pdf_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
+        let (page, pictured) = drawn?;
+        keep_tables(s, &mut tables, page_layout, dpi);
+        keep_drawn(&mut unfitted, page_layout, listed);
+        keep_drawn(&mut charts, page_layout, shown);
         if page.overflowed() {
             // Too large for vectors all the same: the page as one picture.
             pages_pictured.push(k + 1);
-            let (img, w, h) = rustgis_render::report::draw_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps)?;
+            let (drawn, listed, shown) =
+                listing(|| rustgis_render::report::draw_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
+            let (img, w, h) = drawn?;
+            keep_drawn(&mut unfitted, page_layout, listed);
+            keep_drawn(&mut charts, page_layout, shown);
             out.push(rustgis_render::pdf::Page::new(&img, w, h));
         } else {
             frames_pictured.extend(pictured);
             out.push(page);
         }
         held += out.last().map_or(0, rustgis_render::pdf::Page::len);
+        // Where the file is downloaded, its pages are held to the room it has too.
+        if let Some((room, path)) = download
+            && held > room.bytes
+        {
+            return Err(room.refusal(path));
+        }
         if held > PDF_BUDGET {
             return Err(format!("the PDF passed {} MB at page {}; export at a lower dpi", PDF_BUDGET >> 20, k + 1));
         }
     }
+    say_report_unfitted(s, &unfitted);
+    say_report_charts(s, &charts);
+    say_report_clipped(s, &clipped);
     super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
-    Ok((rustgis_render::pdf::write(&out, &doc.title), pages.len()))
+    say_report_tables(s, tables);
+    say_sections_not_drawn(s, pages, n);
+    say_report_pictures(s, pages, n);
+    let pdf = super::exports::held_to(download, |limit| rustgis_render::pdf::write_within(&out, &doc.title, limit))?;
+    Ok((pdf, pages.len()))
+}
+
+/// Keeps the tables the layout just drawn, `layout` by its index, cuts at `dpi` (#3416), each
+/// with its layout's name: counted after the page is drawn, as a layer read in place then holds
+/// that page's rows. A table a layout cut on an earlier page is kept as it was.
+fn keep_tables(s: &Session, kept: &mut Vec<(usize, rustgis_render::layout::TableCut)>, layout: Option<usize>, dpi: f64) {
+    let Some((li, layout)) = layout.and_then(|li| Some((li, s.project.layouts.get(li)?))) else { return };
+    for mut table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
+        if !kept.iter().any(|(at, t)| *at == li && t.id == table.id) {
+            table.layout = Some(layout.name.clone());
+            kept.push((li, table));
+        }
+    }
+}
+
+/// Says the tables [`keep_tables`] kept in one notice however many layouts cut one.
+fn say_report_tables(s: &mut Session, kept: Vec<(usize, rustgis_render::layout::TableCut)>) {
+    let cut: Vec<_> = kept.into_iter().map(|(_, table)| table).collect();
+    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
+        s.warn(format!("The report: {note}"));
+    }
+}
+
+/// Says the section lines (#2863) the layouts of the first `n` of `pages` don't draw, as the
+/// layout's own export says them: in one notice however many layouts leave one out, each line named
+/// with its layout, and a layout on several pages counted once.
+fn say_sections_not_drawn(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize) {
+    let mut seen = Vec::new();
+    let mut gaps = std::collections::BTreeMap::new();
+    for page in pages.iter().take(n) {
+        let rustgis_render::report::Page::Layout(li) = page else { continue };
+        if seen.contains(li) {
+            continue;
+        }
+        seen.push(*li);
+        let Some(layout) = s.project.layouts.get(*li) else { continue };
+        for mut gap in rustgis_render::layout::sections_not_drawn(layout, &s.project.maps) {
+            gap.frame_name = format!("{} in layout '{}'", gap.frame_name, layout.name);
+            gaps.insert(gap, 1);
+        }
+    }
+    if let Some(note) = rustgis_render::layout::sections_notice(&gaps, 1) {
+        s.warn(format!("The report: {note}"));
+    }
+    say_profiles_not_drawn(s, pages, n);
+}
+
+/// Says what the profiles (#2863 part 2) of the layouts of the first `n` of `pages` say, as
+/// [`say_sections_not_drawn`] says their section lines: one notice of a kind, each profile named
+/// with its layout.
+fn say_profiles_not_drawn(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize) {
+    let mut seen = Vec::new();
+    let mut notes = std::collections::BTreeMap::new();
+    for page in pages.iter().take(n) {
+        let rustgis_render::report::Page::Layout(li) = page else { continue };
+        if seen.contains(li) {
+            continue;
+        }
+        seen.push(*li);
+        let Some(layout) = s.project.layouts.get(*li) else { continue };
+        for mut note in rustgis_render::layout::profiles_not_drawn(layout, &s.project.maps) {
+            note.layout.clone_from(&layout.name);
+            notes.insert(note, 1);
+        }
+    }
+    for note in rustgis_render::layout::profiles_notice(&notes, 1) {
+        s.warn(format!("The report: {note}"));
+    }
+}
+
+/// Says the pictures the layouts of the first `n` of `pages` draw as a grey box, as the layout's
+/// own export says them: once a kind however many layouts hold one, each picture named with its
+/// layout, and a layout on several pages counted once.
+fn say_report_pictures(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize) {
+    let mut seen = Vec::new();
+    let mut gaps = Vec::new();
+    for page in pages.iter().take(n) {
+        let rustgis_render::report::Page::Layout(li) = page else { continue };
+        if seen.contains(li) {
+            continue;
+        }
+        seen.push(*li);
+        let Some(layout) = s.project.layouts.get(*li) else { continue };
+        for mut gap in rustgis_render::layout::pictures_not_drawn(layout) {
+            gap.layout = Some(layout.name.clone());
+            gaps.push(gap);
+        }
+    }
+    super::layout::say_pictures_not_drawn(s, &gaps, "The report: ");
+}
+
+/// Runs `f`, and returns its result with the legends it drew under a fit still cut and the charts
+/// it drew.
+fn listing<T>(f: impl FnOnce() -> T) -> (T, Vec<rustgis_render::layout::UnfittedLegend>, Vec<rustgis_render::layout::DrawnChart>) {
+    let ((drawn, legends), charts) = rustgis_render::layout::drawn_charts(|| rustgis_render::layout::unfitted_legends(f));
+    (drawn, legends, charts)
+}
+
+/// Keeps what a page that draws the layout `layout` (by its index) `listed`, a legend cut under
+/// its fit or a chart drawn, each with that layout: the ids are a layout's own, so two layouts'
+/// elements sharing one are two. Only an exact repeat (the same element of the same layout, cut
+/// the same way or drawn with the same data) is dropped: the page drawn again as a picture, or
+/// the layout on another page of the report. A page that draws no layout lists nothing.
+fn keep_drawn<T: PartialEq>(kept: &mut Vec<(usize, T)>, layout: Option<usize>, listed: Vec<T>) {
+    let Some(li) = layout else { return };
+    for l in listed {
+        let item = (li, l);
+        if !kept.contains(&item) {
+            kept.push(item);
+        }
+    }
+}
+
+/// Says the legends [`keep_drawn`] kept, each named with its layout, as a layout's export
+/// says its own ([`super::layout::say_unfitted_legends_in`]).
+fn say_report_unfitted(s: &mut Session, kept: &[(usize, rustgis_render::layout::UnfittedLegend)]) {
+    let named: Vec<_> =
+        kept.iter().map(|(li, l)| (s.project.layouts.get(*li).map(|layout| (*li, layout.name.clone())), l.clone())).collect();
+    super::layout::say_unfitted_legends_in(s, &named);
+}
+
+/// Says what the charts [`keep_drawn`] kept leave out, each named with its layout, as a layout's
+/// export says its own ([`super::layout::chart_notice_lines_in`]).
+fn say_report_charts(s: &mut Session, kept: &[(usize, rustgis_render::layout::DrawnChart)]) {
+    let drawn = kept.iter().filter_map(|(li, chart)| Some((Some(*li), s.project.layouts.get(*li)?, chart)));
+    for note in super::layout::chart_notice_lines_in(drawn) {
+        s.warn(note);
+    }
+}
+
+/// The texts cut off on a report's layout pages: each layout's (by its index) elements, by id.
+type ClippedTexts = std::collections::BTreeMap<usize, std::collections::BTreeMap<u32, String>>;
+
+/// Says the texts cut off on the report's layout pages as each layout's export says them, one
+/// notice a layout, which it names: the advice depends on that layout's elements.
+fn say_report_clipped(s: &mut Session, clipped: &ClippedTexts) {
+    for (li, texts) in clipped {
+        let Some(layout) = s.project.layouts.get(*li) else { continue };
+        let texts: Vec<_> = texts.clone().into_iter().collect();
+        let Some(note) = rustgis_render::layout::clipped_text_notice(layout, &texts) else { continue };
+        let name = crate::project::short_name(&layout.name);
+        s.warn(format!("The report, layout \"{name}\": {note}"));
+    }
 }
 
 /// Resolves the report creator's string-name or active/default layer convention.
@@ -1221,6 +1582,18 @@ fn import_layer(input: &impl super::InputSource, p: &Value, r: &mut Report) -> R
     Ok(())
 }
 
+/// Whether a report naming layer `name` reads layer `id` of the active map, resolved as
+/// [`find_layer_map`] resolves it: a same-named layer of another map is another layer.
+pub(super) fn names_layer(s: &Session, name: &str, id: u32) -> bool {
+    find_layer_map(s, name).is_some_and(|(map, layer)| std::ptr::eq(map, s.map()) && layer.id == id)
+}
+
+/// Whether a map other than the active one has a layer named `name`, which a report naming it
+/// reads while that map is active.
+pub(super) fn named_elsewhere(s: &Session, name: &str) -> bool {
+    s.project.maps.iter().filter(|m| !std::ptr::eq(*m, s.map())).any(|m| m.layer_by_name(name).is_some())
+}
+
 /// Finds a literal feature layer active-map first, then in project order.
 fn find_layer_map<'a>(input: &'a impl super::InputSource, name: &str) -> Option<(&'a rustgis_map::Map, &'a Layer)> {
     let context = input.input_context();
@@ -1246,9 +1619,19 @@ fn layer_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     inputs.extend(object_inputs(input, p)?);
     Ok(inputs)
 }
+/// [`optional_inputs`] of report.attachments.
+fn attachments_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    optional_inputs(input, p, own_attachments)
+}
+
+/// [`optional_inputs`] of report.dynamicPicture.
+fn picture_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    optional_inputs(input, p, own_picture)
+}
+
 /// Binds a field-dependent layer only when an optional field is actually supplied.
-fn optional_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    let (i, field) = optional_field(input, p)?;
+fn optional_inputs(input: &super::InputContext<'_>, p: &Value, own: Own) -> Result<super::Inputs, String> {
+    let (i, field) = optional_field(input, p, own)?;
     let mut inputs =
         if field.is_some() { owning_inputs(input, layer_of_input(input, i)?) } else { super::Inputs::layers(std::iter::empty()) };
     inputs.extend(object_inputs(input, p)?);
@@ -1259,7 +1642,7 @@ fn chart_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     if p.get("category").is_none_or(Value::is_null) {
         return object_inputs(input, p);
     }
-    let (i, _) = field_of(input, p, "category")?;
+    let (i, _) = own_field_of(input, p, "category", own_category)?;
     {
         let mut inputs = owning_inputs(input, layer_of_input(input, i)?);
         inputs.extend(object_inputs(input, p)?);
@@ -1426,4 +1809,33 @@ pub fn index(s: &Session, p: &Value) -> Result<usize, String> {
 /// The live report layer, using the same active-first resolver as approval.
 pub fn layer_of(s: &Session, i: usize) -> Result<&Layer, String> {
     layer_of_input(s, i)
+}
+
+#[cfg(test)]
+mod tests {
+    use rustgis_map::layout::LegendFit;
+    use rustgis_render::layout::UnfittedLegend;
+
+    /// A page drawn again as a picture, or a layout shown on two pages, lists its legends again:
+    /// kept once. Two layouts' legends sharing an id, or one legend cut otherwise, are kept apart;
+    /// a page that draws no layout keeps nothing.
+    #[test]
+    fn a_reports_cut_legends_are_kept_once_by_layout() {
+        let cut = |columns: usize| UnfittedLegend {
+            id: 3,
+            name: "Key".into(),
+            fit: LegendFit::AdjustColumns,
+            columns,
+            too_wide: false,
+            too_tall: true,
+        };
+        let mut kept = Vec::new();
+        super::keep_drawn(&mut kept, Some(0), vec![cut(1)]);
+        // The vector page, then the same page drawn as a picture.
+        super::keep_drawn(&mut kept, Some(0), vec![cut(1)]);
+        super::keep_drawn(&mut kept, Some(1), vec![cut(1)]);
+        super::keep_drawn(&mut kept, Some(0), vec![cut(2)]);
+        super::keep_drawn(&mut kept, None, vec![cut(3)]);
+        assert_eq!(kept, [(0, cut(1)), (1, cut(1)), (0, cut(2))]);
+    }
 }

@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod address;
+pub mod capped;
 pub mod citygml;
 pub mod cityjson;
 mod citymodel;
@@ -14,6 +15,7 @@ pub mod date_format;
 mod dbf;
 pub mod diagnostics;
 pub mod dirs;
+pub mod display_marks;
 pub mod dxf;
 pub mod esripbf;
 pub mod export;
@@ -25,6 +27,7 @@ pub mod gml;
 pub mod gpx;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
+pub mod incident;
 pub mod interop;
 pub mod io;
 pub mod kml;
@@ -38,12 +41,16 @@ pub mod memory;
 pub mod ogc;
 pub mod osm;
 pub mod photo;
+pub mod png;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod process;
 pub mod progress;
 pub mod provenance;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod publish;
 pub mod query;
 pub mod raster;
+mod row_access;
 pub mod rows;
 pub mod s3_address;
 pub mod secrets;
@@ -62,6 +69,7 @@ pub mod zip;
 
 pub use date::{Date, DateTime};
 pub use geometry::{Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
+pub use row_access::RowRef;
 pub use rustgis_geom::{Coord, Extent};
 pub use value::{Field, FieldType, Value};
 
@@ -88,7 +96,9 @@ pub fn no_programs_here() -> &'static str {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DataError {
-    #[error("i/o: {0}")]
+    /// A failure of the computer rather than the data (a full disk, a read-only folder, no
+    /// permission, no memory) says so, and what to do, before the system's own words.
+    #[error("{}", io_text(.0))]
     Io(#[source] std::io::Error),
     #[error("{0}")]
     Format(String),
@@ -107,6 +117,32 @@ pub enum DataError {
 }
 
 pub type Result<T> = std::result::Result<T, DataError>;
+
+impl DataError {
+    /// A coordinate conversion's error ([`Dataset::in_lonlat`], [`Dataset::hold_in`], …, which
+    /// say it in words): [`DataError::Cancelled`] when it stopped for Cancel, else a format error.
+    pub fn of_conversion(e: String) -> Self {
+        if e == DataError::Cancelled.to_string() { DataError::Cancelled } else { DataError::Format(e) }
+    }
+}
+
+/// An I/O error in words: what the computer ran into and what to do, for a failure of the computer
+/// rather than the data, then the system's own words; `i/o: …` for any other.
+pub fn io_text(e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    let plain = match e.kind() {
+        K::StorageFull => "the disk is full: free some space, or save somewhere else",
+        K::QuotaExceeded => "the storage quota on this disk is used up: free some space, or save somewhere else",
+        K::FileTooLarge => "the file is larger than this disk or system allows: save it in pieces, or to a disk that holds larger files",
+        K::ReadOnlyFilesystem => "the disk or folder is read-only: save somewhere else",
+        K::PermissionDenied => "RustGIS isn't allowed to use this file or folder: check its permissions, or choose another",
+        K::OutOfMemory => {
+            "the computer ran out of memory: close other programs, or work on a smaller part of the data, such as by filtering or clipping it first"
+        }
+        _ => return format!("i/o: {e}"),
+    };
+    format!("{plain} ({e})")
+}
 
 /// An I/O error, or [`DataError::Cancelled`] when it carries one: a write that only returns I/O
 /// errors stops with it for a cancelled run ([`progress`]).
@@ -152,6 +188,28 @@ impl DataError {
             DataError::Io(e) => DataError::Io(e),
             DataError::Cancelled => DataError::Cancelled,
         }
+    }
+}
+
+#[cfg(test)]
+mod unplaced_out_tests;
+
+#[cfg(test)]
+mod io_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_of_the_computer_says_what_to_do_and_keeps_the_systems_words() {
+        use std::io::{Error, ErrorKind as K};
+        let full = DataError::Io(Error::from(K::StorageFull)).to_string();
+        assert!(full.starts_with("the disk is full: free some space, or save somewhere else ("), "{full}");
+        assert!(full.ends_with(&format!("{})", Error::from(K::StorageFull))), "{full}");
+        for kind in [K::QuotaExceeded, K::FileTooLarge, K::ReadOnlyFilesystem, K::PermissionDenied, K::OutOfMemory] {
+            let said = DataError::Io(Error::from(kind)).to_string();
+            assert!(!said.starts_with("i/o:") && said.contains(':'), "{kind:?}: {said}");
+        }
+        // Any other failure is said as before.
+        assert_eq!(DataError::Io(Error::other("unchanged")).to_string(), "i/o: unchanged");
     }
 }
 
@@ -202,8 +260,11 @@ mod secret_redaction_tests {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Feature {
+    #[cfg_attr(feature = "count-row-uses", deprecated(note = "read rows through `Features::row`/`rows` (`RowRef`); see cargo xtask rows"))]
     pub id: u64,
+    #[cfg_attr(feature = "count-row-uses", deprecated(note = "read rows through `Features::row`/`rows` (`RowRef`); see cargo xtask rows"))]
     pub geometry: Option<Geometry>,
+    #[cfg_attr(feature = "count-row-uses", deprecated(note = "read rows through `Features::row`/`rows` (`RowRef`); see cargo xtask rows"))]
     pub attrs: Vec<Value>,
 }
 
@@ -260,6 +321,10 @@ pub struct Features {
     /// The largest id, kept by [`Dataset::push`] and [`Dataset::push_next`] so that building `n`
     /// rows doesn't search them `n` times; `None` (search once) after any other change to the rows.
     max_id: Option<u64>,
+    /// An id new rows are always given one above, whatever rows are removed: the highest of the
+    /// rows a field package gave, so a feature added on the phone never takes one of theirs
+    /// ([`Features::keep_ids_above`]). Not saved with the rows; 0 for none.
+    id_floor: u64,
 }
 
 impl Features {
@@ -276,6 +341,7 @@ impl Features {
     }
 
     /// The rows, taking them out of the share (copying them only when another copy holds them).
+    #[cfg_attr(feature = "count-row-uses", deprecated(note = "use `Features::to_rows` or the row accessors; see cargo xtask rows"))]
     pub fn into_vec(self) -> Vec<Feature> {
         self.before_copy();
         std::sync::Arc::unwrap_or_clone(self.rows)
@@ -289,10 +355,11 @@ impl Features {
         }
     }
 
-    /// Appends a row with the id one past the largest. `max_id` stays right only because every
-    /// other change to `rows` goes through `DerefMut`, which clears it.
+    /// Appends a row with the id one past the largest. `max_id` stays right because every change
+    /// that removes or reorders rows clears it (`DerefMut`, `remove_row`, `retain_rows`,
+    /// `truncate_rows`), and the pushes keep it.
     fn push_with_new_id(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
-        let max = self.max_id.unwrap_or_else(|| self.rows.iter().map(|f| f.id).max().unwrap_or(0));
+        let max = self.max_id.unwrap_or_else(|| self.rows.iter().map(|f| f.id).max().unwrap_or(0)).max(self.id_floor);
         let id = max.saturating_add(1);
         self.before_copy();
         std::sync::Arc::make_mut(&mut self.rows).push(Feature { id, geometry, attrs });
@@ -338,7 +405,7 @@ impl std::fmt::Debug for Features {
 
 impl From<Vec<Feature>> for Features {
     fn from(v: Vec<Feature>) -> Features {
-        Features { rows: std::sync::Arc::new(v), max_id: None }
+        Features { rows: std::sync::Arc::new(v), max_id: None, id_floor: 0 }
     }
 }
 
@@ -396,8 +463,10 @@ impl<'de> Deserialize<'de> for Features {
 }
 
 /// A feature class: a named table of features sharing a schema and geometry type.
-/// Geometry coordinates are always WGS 84 longitude/latitude, including datasets created by
-/// tools and plugins. Projected source coordinates must be normalized before insertion.
+/// Its geometry is in the system it holds its coordinates in ([`Dataset::held_in`]): a file's
+/// own system for a file read in one (and a saved project keeps it), WGS 84 longitude/latitude
+/// for one without, for features drawn or made by tools and plugins, and for a project saved by
+/// an older release.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Dataset {
     pub name: String,
@@ -407,8 +476,10 @@ pub struct Dataset {
     /// Where it was read from, if anywhere.
     #[serde(default)]
     pub source: Option<String>,
-    /// The coordinate system it was read in, when that isn't longitude/latitude. Its geometry is
-    /// always longitude/latitude; this is what an export writes by default.
+    /// The coordinate system it was read in, when that isn't longitude/latitude: what an export
+    /// writes by default. Its geometry is in [`Dataset::held_in`], which is this system for a file
+    /// read now or a project saved by this release, and longitude/latitude for one a project saved
+    /// by an older release holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<raster::Crs>,
     /// Import lost geometry while interpreting source coordinates. Defining a projection cannot
@@ -423,64 +494,220 @@ pub struct Dataset {
     /// so they aren't saved: the source is read again instead.
     #[serde(skip)]
     pub windowed: bool,
+    /// The system its geometry is in ([`Dataset::coord_crs`]): longitude/latitude unless it was
+    /// put in another with [`Dataset::hold_in`]. A project saves its features in it, exactly,
+    /// with the system beside them (`held_in`, absent for longitude/latitude, as every release
+    /// saved them before), so a saved dataset reads back held as it was; a project with one
+    /// requires `native-coordinates`.
+    #[serde(default = "held_in_lonlat")]
+    pub held_in: raster::Crs,
+    /// The system of the map it is shown on, when that map draws it straight into its own system
+    /// (the map's `direct_system`, set by the map): its places are then given in
+    /// longitude/latitude for edits and drawing as that map shows them ([`Dataset::shown_conversion`]),
+    /// so a vertex handle or a new vertex lands on the line the map draws. `None` when it is shown
+    /// on no such map.
+    #[serde(skip)]
+    pub shown_in: Option<raster::Crs>,
+}
+
+/// What a dataset saved without a system of its own holds its coordinates in
+/// ([`Dataset::held_in`]): longitude/latitude, as every release saved them before.
+fn held_in_lonlat() -> raster::Crs {
+    raster::Crs::LonLat
 }
 
 impl Dataset {
-    /// The coordinate system its geometry is in: longitude/latitude (WGS 84), as every dataset's
-    /// is today, whatever system it was read in ([`Dataset::crs`]). Drawing converts geometry from
-    /// it ([`raster::Crs::to`]), so a dataset that keeps the coordinates it was read in can say so
-    /// here without the map changing. Longitude/latitude never fails to convert. The map draws none of
-    /// a layer whose conversion fails (`Layer::projected_in`) and doesn't say so yet: before this
-    /// returns another system, that needs a notice, as AGENTS.md's "Never silent" asks.
+    /// Whether saving this dataset serializes a [`raster::Crs`] requiring `crs-wkt`
+    /// (`raster::Crs::needs_wkt`); windowed datasets omit `held_in` when serialized.
+    /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
+    pub fn needs_wkt(&self) -> bool {
+        let Self {
+            name: _,
+            geometry_type: _,
+            fields: _,
+            features: _,
+            source: _,
+            crs,
+            crs_incomplete: _,
+            zm_dropped: _,
+            windowed,
+            held_in,
+            shown_in: _,
+        } = self;
+        crs.is_some_and(raster::Crs::needs_wkt) || (!*windowed && held_in.needs_wkt())
+    }
+
+    /// The coordinate system its geometry is in ([`Dataset::held_in`]): the system a file was read
+    /// in, else longitude/latitude (WGS 84). Drawing converts geometry from it
+    /// ([`raster::Crs::to`]). Longitude/latitude never fails to convert, and [`Dataset::hold_in`]
+    /// only holds a dataset where every place converts. A place that can't be converted isn't
+    /// drawn, and the session says so (the map counts them as it draws, `Layer::unplaced`).
     pub fn coord_crs(&self) -> raster::Crs {
-        raster::Crs::LonLat
+        self.held_in
+    }
+
+    /// Holds a dataset made in longitude/latitude from another (a command's output: a route,
+    /// simulated points, annotation) as that one is: in `held`, the system it holds its
+    /// coordinates in ([`Dataset::coord_crs`]), with `crs`, the one it was read in, which exports
+    /// use by default. Refused as [`Dataset::hold_in`] is, leaving it as it was: in
+    /// longitude/latitude with no system of its own, so Define Projection never takes its numbers
+    /// for another system's.
+    pub fn hold_as(&mut self, held: raster::Crs, crs: Option<raster::Crs>) -> std::result::Result<(), String> {
+        self.hold_in(held)?;
+        self.crs = crs;
+        Ok(())
+    }
+
+    /// Converts its geometry into `crs` and holds it there ([`Dataset::held_in`]); a missing
+    /// coordinate (NaN, infinite) stays as it is. Refused, naming the first feature, when its
+    /// system can't be converted to `crs` or one of its places can't be held there (in Web
+    /// Mercator, one past 85.05°, which it would hold at 85.05°); and for a window onto a source
+    /// read in place, whose rows are read again in longitude/latitude. Nothing changes then.
+    pub fn hold_in(&mut self, crs: raster::Crs) -> std::result::Result<(), String> {
+        if self.windowed && crs != self.held_in {
+            return Err(format!("{}: a layer read in place is held as its source is read", self.name));
+        }
+        let to = self.held_in.to(crs)?;
+        if !to.is_identity() {
+            let lonlat = self.lonlat_conversion()?;
+            let past = |g: &Geometry| {
+                let mut past = false;
+                if crs == raster::Crs::WebMercator {
+                    g.for_each_coord(|c| past |= c.is_finite() && lonlat.point(c).is_some_and(|l| l.y.abs() > rustgis_geom::MAX_LAT));
+                }
+                past
+            };
+            let held = |g: &Geometry| (!past(g)).then(|| convert_keeping_missing(&to, g, &HeldPlaces::default())).flatten();
+            // Each place is converted once, and what goes in is what was checked (a second pass
+            // could convert otherwise, as grids arriving meanwhile change the operations): the
+            // converted geometries are kept beside the rows, then put in their place, so a refusal
+            // or a Cancel changes nothing. Only geometry is kept twice meanwhile, never the
+            // attributes, and rows no one else holds aren't copied.
+            let mut converted = Vec::with_capacity(self.features.len());
+            for (i, f) in self.features.iter().enumerate() {
+                stop_when_asked(i)?;
+                converted.push(match &f.geometry {
+                    Some(g) => Some(
+                        held(g)
+                            .ok_or_else(|| format!("{}: feature {} has a place that can't be held in {}", self.name, f.id, crs.label()))?,
+                    ),
+                    None => None,
+                });
+            }
+            for (f, g) in self.features.iter_mut().zip(converted) {
+                f.geometry = g;
+            }
+        }
+        self.held_in = crs;
+        Ok(())
     }
 
     /// One of its geometries in longitude/latitude, the space edits work in (a vertex dragged to a
     /// place, a move on the ground): borrowed as it is while its coordinates are
-    /// longitude/latitude ([`Dataset::coord_crs`]), as every dataset's are today. A missing
-    /// coordinate (NaN, infinite) stays as it is, for the edit to judge as it does today; refused,
+    /// longitude/latitude ([`Dataset::coord_crs`]). A missing coordinate (NaN, infinite) stays as
+    /// it is, for the edit to judge; refused,
     /// naming its system, when its system can't be converted or one of its places can't be.
+    /// On a map that draws it straight into its own system ([`Dataset::shown_in`]), as that map
+    /// shows it ([`Dataset::shown_conversion`]).
     pub fn geometry_to_lonlat<'a>(&self, g: &'a Geometry) -> std::result::Result<Cow<'a, Geometry>, String> {
-        let to = self.coord_crs().to(raster::Crs::LonLat)?;
+        Self::geometry_to_lonlat_by(&self.shown_conversion()?, g)
+    }
+
+    /// What a whole read of a source says of the features it kept as the source holds them
+    /// ([`source::Reproject::place`]): how many have a place that can't be given in
+    /// longitude/latitude, and whether those that convert come out beyond it, as a file read
+    /// whole says them (#2032 C2f-4b). One pass, each place converted to be checked and none kept,
+    /// looking at Cancel every 256 features; nothing while its coordinates are longitude/latitude
+    /// or its system can't be converted (the map says that).
+    pub fn kept_unplaced_notes(&self) -> std::result::Result<Vec<String>, String> {
+        let Ok(to) = self.lonlat_conversion() else { return Ok(Vec::new()) };
         if to.is_identity() {
-            return Ok(Cow::Borrowed(g));
+            return Ok(Vec::new());
         }
-        convert_keeping_missing(&to, g, &HeldPlaces::default())
-            .map(Cow::Owned)
+        let (mut unplaced, mut placed, mut beyond) = (0usize, 0usize, 0usize);
+        for (i, g) in self.features.rows().filter_map(RowRef::geometry).enumerate() {
+            stop_when_asked(i)?;
+            let (mut ok, mut e) = (true, Extent::EMPTY);
+            g.for_each_coord(|c| match to.point(c) {
+                Some(l) => e.expand(l),
+                None if !c.is_finite() => {}
+                None => ok = false,
+            });
+            if ok {
+                placed += 1;
+                beyond += usize::from(e.beyond_lonlat());
+            } else {
+                unplaced += 1;
+            }
+        }
+        let crs = self.coord_crs();
+        Ok(io::kept_unplaced_note("features", unplaced, placed == 0, crs)
+            .into_iter()
+            .chain(io::beyond_lonlat_note("features", beyond, crs))
+            .collect())
+    }
+
+    /// [`Dataset::geometry_to_lonlat`] of `g`, feature `id`'s geometry, for an edit of that one
+    /// feature: refused naming the layer and the feature when one of its places can't be given in
+    /// longitude/latitude, so it can't be edited there.
+    pub fn feature_to_lonlat<'a>(&self, id: u64, g: &'a Geometry) -> std::result::Result<Cow<'a, Geometry>, String> {
+        let to = self.shown_conversion()?;
+        Self::converted_to_lonlat(&to, g).ok_or_else(|| {
+            format!(
+                "{}: feature {id} has a place in {} that can't be given in longitude/latitude, so it can't be edited there",
+                self.name,
+                to.source().label()
+            )
+        })
+    }
+
+    /// [`Dataset::geometry_to_lonlat`] by `to`, its [`Dataset::lonlat_conversion`] made once for
+    /// many geometries: refused, naming its system, when one of the geometry's places can't be
+    /// converted.
+    pub fn geometry_to_lonlat_by<'a>(to: &raster::Reprojection, g: &'a Geometry) -> std::result::Result<Cow<'a, Geometry>, String> {
+        Self::converted_to_lonlat(to, g)
             .ok_or_else(|| format!("a place of this feature in {} can't be given in longitude/latitude", to.source().label()))
     }
 
-    /// An edited geometry in longitude/latitude, written back in its own coordinates
-    /// ([`Dataset::coord_crs`]): as it is while they are longitude/latitude, as every dataset's are
-    /// today. A missing coordinate stays as it is; refused, naming its system, when one of its
-    /// places can't be held there.
-    pub fn geometry_from_lonlat(&self, g: Geometry) -> std::result::Result<Geometry, String> {
-        let to = raster::Crs::LonLat.to(self.coord_crs())?;
+    /// One of its geometries in longitude/latitude by `to`, its [`Dataset::lonlat_conversion`]
+    /// made once for many geometries (as a frame draws them), as [`Dataset::geometry_to_lonlat`]
+    /// converts it: borrowed when `to` is the identity, a missing coordinate kept, `None` when one
+    /// of its places can't be converted.
+    pub fn converted_to_lonlat<'a>(to: &raster::Reprojection, g: &'a Geometry) -> Option<Cow<'a, Geometry>> {
         if to.is_identity() {
-            return Ok(g);
+            return Some(Cow::Borrowed(g));
         }
-        edit_into_own(&to, &g, &HeldPlaces::default()).ok_or_else(|| format!("the edit reaches a place {} can't hold", to.target().label()))
+        convert_keeping_missing(to, g, &HeldPlaces::default()).map(Cow::Owned)
     }
 
-    /// An edit of its own places, as [`Dataset::geometry_from_lonlat`] writes it, except that a
-    /// place reading exactly as a held one in longitude/latitude ([`Dataset::hold_places`]) is
-    /// written as it is held, not converted back. An edit then moves only what it moved: the places
+    /// An edited geometry in longitude/latitude, written back in its own coordinates
+    /// ([`Dataset::coord_crs`]): as it is while they are longitude/latitude. A missing coordinate
+    /// stays as it is; refused, naming its system, when one of its places can't be held there. On
+    /// a map that draws it straight into its own system ([`Dataset::shown_in`]), from
+    /// longitude/latitude as that map shows them ([`Dataset::shown_conversion`]). A place reading
+    /// exactly as a held one in longitude/latitude ([`Dataset::hold_places`]) is written as it is
+    /// held, not converted back. An edit then moves only what it moved: the places
     /// it left, or snapped to, stay exactly as stored, whatever a round trip through
     /// longitude/latitude would do to them (about a nanometre in UTM, but up to metres where a
-    /// projection's inverse is approximate, as Robinson's is). As it is while its coordinates are
-    /// longitude/latitude, as every dataset's are today.
+    /// projection's inverse is approximate, as Robinson's is).
     pub fn edit_from_lonlat(&self, g: Geometry, held: &HeldPlaces) -> std::result::Result<Geometry, String> {
-        let to = raster::Crs::LonLat.to(self.coord_crs())?;
+        Self::edit_from_lonlat_by(&self.shown_from_lonlat()?, g, held)
+    }
+
+    /// [`Dataset::edit_from_lonlat`] by `to`, a conversion into its own coordinates: exact through
+    /// WGS 84 (`Crs::LonLat.to(coord_crs)`) for places that come from data rather than a map, such
+    /// as a tool's results ([`Dataset::results_from_lonlat`]) or a photo's position, or from
+    /// another system for pasted features. A place past 85.05° is refused when `to` is from
+    /// longitude/latitude into Web Mercator.
+    pub fn edit_from_lonlat_by(to: &raster::Reprojection, g: Geometry, held: &HeldPlaces) -> std::result::Result<Geometry, String> {
         if to.is_identity() {
             return Ok(g);
         }
-        edit_into_own(&to, &g, held).ok_or_else(|| format!("the edit reaches a place {} can't hold", to.target().label()))
+        edit_into_own(to, &g, held).ok_or_else(|| format!("the edit reaches a place {} can't hold", to.target().label()))
     }
 
     /// Whether an edit's places, given in longitude/latitude, are written as they are, with
-    /// nothing to hold ([`Dataset::hold_places`]): its coordinates are longitude/latitude, as every
-    /// dataset's are today.
+    /// nothing to hold ([`Dataset::hold_places`]): its coordinates are longitude/latitude.
     pub fn edits_in_lonlat(&self) -> bool {
         self.lonlat_conversion().is_ok_and(|to| to.is_identity())
     }
@@ -490,10 +717,45 @@ impl Dataset {
     /// ([`Dataset::edit_from_lonlat`]): those `within` a box in its coordinates, or all. Nothing
     /// while its coordinates are longitude/latitude; a place that can't be converted adds nothing.
     pub fn hold_places(&self, g: &Geometry, within: Option<&Extent>, held: &mut HeldPlaces) {
-        if let Ok(to) = self.lonlat_conversion()
-            && !to.is_identity()
-        {
-            held.add(&to, g, within);
+        if let Ok(to) = self.shown_conversion() {
+            Self::hold_places_by(&to, g, within, held);
+        }
+    }
+
+    /// [`Dataset::hold_places`], each place read in longitude/latitude by `to`.
+    fn hold_places_by(to: &raster::Reprojection, g: &Geometry, within: Option<&Extent>, held: &mut HeldPlaces) {
+        if !to.is_identity() {
+            held.add(to, g, within);
+        }
+    }
+
+    /// The map system its places are shown through ([`Dataset::shown_in`]), when the map draws it
+    /// there by a direct operation: `None` when it is shown on no such map, is in that system
+    /// itself or in longitude/latitude, or there is no direct operation between the two (the way
+    /// through WGS 84 then gives what the map draws).
+    pub fn shown_through(&self) -> Option<raster::Crs> {
+        let (own, map) = (self.coord_crs(), self.shown_in?);
+        let plain = |c: raster::Crs| matches!(c, raster::Crs::LonLat | raster::Crs::WebMercator);
+        (own != map && !plain(own) && !plain(map) && own.to(map).is_ok_and(|t| t.is_direct())).then_some(map)
+    }
+
+    /// The conversion of its own coordinates to longitude/latitude for edits and drawing: as the
+    /// map it is shown on gives them ([`Dataset::shown_in`]: into the map's system by the direct
+    /// operation the map draws it with, then by the map's own inverse), else
+    /// [`Dataset::lonlat_conversion`]. Analysis and exports take [`Dataset::lonlat_conversion`],
+    /// which doesn't depend on a map.
+    pub fn shown_conversion(&self) -> std::result::Result<raster::Reprojection, String> {
+        match self.shown_through() {
+            Some(map) => self.coord_crs().to_via(map, raster::Crs::LonLat),
+            None => self.lonlat_conversion(),
+        }
+    }
+
+    /// [`Dataset::shown_conversion`] the other way: longitude/latitude into its own coordinates.
+    pub fn shown_from_lonlat(&self) -> std::result::Result<raster::Reprojection, String> {
+        match self.shown_through() {
+            Some(map) => raster::Crs::LonLat.to_via(map, self.coord_crs()),
+            None => raster::Crs::LonLat.to(self.coord_crs()),
         }
     }
 
@@ -504,7 +766,7 @@ impl Dataset {
         if self.windowed {
             return 0;
         }
-        self.features.iter().flat_map(|f| &f.attrs).filter(|v| v.is_non_finite()).count()
+        self.features.rows().flat_map(RowRef::values).filter(|v| v.is_non_finite()).count()
     }
 
     /// How many of its features have a coordinate that isn't a number (NaN, infinity), which a
@@ -514,7 +776,7 @@ impl Dataset {
         if self.windowed {
             return 0;
         }
-        self.features.iter().filter(|f| f.geometry.as_ref().is_some_and(|g| !g.is_finite())).count()
+        self.features.rows().filter(|r| r.geometry().is_some_and(|g| !g.is_finite())).count()
     }
 }
 
@@ -527,6 +789,7 @@ impl Serialize for Dataset {
         st.serialize_field("geometry_type", &self.geometry_type)?;
         st.serialize_field("fields", &self.fields)?;
         let none: &[Feature] = &[];
+        // In the system it holds them in, exactly, as it reads them back (`held_in`, below).
         st.serialize_field("features", if self.windowed { none } else { self.features.as_slice() })?;
         st.serialize_field("source", &self.source)?;
         if let Some(crs) = &self.crs {
@@ -544,6 +807,12 @@ impl Serialize for Dataset {
         } else {
             st.skip_field("zm_dropped")?;
         }
+        // Absent for longitude/latitude, as every release saved a dataset before.
+        if self.held_in != raster::Crs::LonLat && !self.windowed {
+            st.serialize_field("held_in", &self.held_in)?;
+        } else {
+            st.skip_field("held_in")?;
+        }
         st.end()
     }
 }
@@ -551,30 +820,28 @@ impl Serialize for Dataset {
 /// What a reader skipped.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadReport {
+    /// Features left out, or kept without the geometry that couldn't be read (as GML keeps
+    /// them); the messages say which.
     pub skipped: usize,
-    pub messages: Vec<String>,
-    /// Classified losses to publish alongside the ordinary messages.
-    pub losses: Vec<loss::LossMessage>,
+    /// What the read says, each loss with its code ([`loss::Note`]).
+    pub messages: loss::Notes,
     /// The files read and the rows read from them, when the read recorded them
     /// ([`sync::FileSync::around`]): what a layer kept in the project compares with its source
     /// before writing edits back.
     pub synced: Option<sync::Synced>,
     /// What a read of a source says of values in date fields that weren't dates
     /// ([`source::unread_dates_note`]), also in `messages`: for a caller that says only this.
-    pub unread_dates: Option<String>,
+    pub unread_dates: Option<loss::Note>,
     /// What it says of date-times it rounded to the microsecond ([`source::rounded_dates_note`]),
     /// also in `messages`.
-    pub rounded_dates: Option<String>,
+    pub rounded_dates: Option<loss::Note>,
     /// The extrusion the reader suggests for the layer (a city model's volumes): applied when the
     /// layer is added, and only then; a reload keeps the layer's own.
     pub extrusion: Option<SuggestedExtrusion>,
-}
-
-impl ReadReport {
-    /// All report messages in their text form for consumers that do not carry loss codes.
-    pub fn into_messages(self) -> impl Iterator<Item = String> {
-        self.messages.into_iter().chain(self.losses.into_iter().map(|loss| loss.text))
-    }
+    /// A zip's table read with `CsvOptions::columns_optional` that lacked a column named (`x`, `y` or
+    /// `WKT`, and its name): read without the columns given. Not in `messages`: the zip reader takes it
+    /// and says it once for all its tables.
+    pub columns_lacking: Option<Box<(&'static str, String)>>,
 }
 
 /// An extrusion a reader suggests for a layer of polygons: heights from one field, on a base from
@@ -599,15 +866,14 @@ pub fn zm_note(features: Option<u64>) -> String {
 /// What an export of `layers` says when any lost Z or M values on import, or `None`: one notice,
 /// naming them (the first few) and counting them. `target` names what was written (a file, or the
 /// text returned).
-pub fn zm_export_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str) -> Option<String> {
+pub fn zm_export_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str) -> Option<loss::Note> {
     let names: Vec<&str> = layers.into_iter().filter(|ds| ds.zm_dropped).map(|ds| ds.name.as_str()).collect();
-    match names.as_slice() {
-        [] => None,
-        [one] => Some(format!("{target}: its geometry has no Z or M values, which were dropped when {one} was read")),
-        _ => {
-            Some(format!("{target}: its geometry has no Z or M values for {}, which were dropped when they were read", layer_list(&names)))
-        }
-    }
+    let text = match names.as_slice() {
+        [] => return None,
+        [one] => format!("{target}: its geometry has no Z or M values, which were dropped when {one} was read"),
+        _ => format!("{target}: its geometry has no Z or M values for {}, which were dropped when they were read", layer_list(&names)),
+    };
+    Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
 }
 
 /// `3 layers (a, b, c)`: the count, and the first five names.
@@ -615,6 +881,18 @@ fn layer_list(names: &[&str]) -> String {
     let shown = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
     let more = if names.len() > 5 { format!(" and {} more", names.len() - 5) } else { String::new() };
     format!("{} layers ({shown}{more})", names.len())
+}
+
+/// What `what` (an export to a file, a copy, a package: "{target}") says of the `n` features of
+/// `layer` it took without their geometry, as a place of each can't be given in
+/// longitude/latitude ([`Dataset::in_lonlat_leaving_out`]). `None` for none.
+pub fn unplaced_note(target: &str, layer: &str, n: usize) -> Option<loss::Note> {
+    (n > 0).then(|| {
+        loss::Note::loss(
+            loss::LossCode::DroppedGeometry,
+            format!("{target}: {n} feature(s) of {layer} have a place that can't be given in longitude/latitude, so their geometry is left out (and the feature, where only features with geometry are kept)"),
+        )
+    })
 }
 
 /// What an export of `layers` written in `crs` says its geometry lacks, one notice per kind. Each
@@ -633,22 +911,23 @@ pub fn export_notes<'a>(
     layers: impl IntoIterator<Item = (&'a Dataset, rustgis_geom::Extent)>,
     target: &str,
     crs: raster::Crs,
-) -> Vec<String> {
+) -> loss::Notes {
+    use loss::{LossCode, Note};
     let layers: Vec<_> = layers.into_iter().collect();
-    let mut notes: Vec<String> = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
+    let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
     let approximate: Vec<&Dataset> =
         layers.iter().map(|(ds, _)| *ds).filter(|ds| ds.crs.is_some_and(|c| c != crs && c.lacks_datum_shift())).collect();
     match approximate.as_slice() {
         [] => {}
-        [one] => notes.push(format!(
+        [one] => notes.push(Note::loss(LossCode::ApproximatedDatum, format!(
             "{target}: the positions of {} are approximate, possibly a few hundred metres off: its coordinate system ({}) has no shift to WGS 84",
             one.name,
             one.crs.map(raster::Crs::label).unwrap_or_default()
-        )),
-        many => notes.push(format!(
+        ))),
+        many => notes.push(Note::loss(LossCode::ApproximatedDatum, format!(
             "{target}: the positions of {} are approximate, possibly a few hundred metres off: their coordinate systems have no shift to WGS 84",
             layer_list(&many.iter().map(|ds| ds.name.as_str()).collect::<Vec<_>>())
-        )),
+        ))),
     }
     // Another body's layers. Written in an Earth system, their longitude/latitude become the
     // Earth's. Written in another body's system, its WKT gives the datum only by the ellipsoid's
@@ -679,39 +958,46 @@ pub fn export_notes<'a>(
     let written = if crs == raster::Crs::LonLat { "WGS 84 (EPSG:4326)".to_string() } else { crs.label() };
     match as_earth.as_slice() {
         [] => {}
-        [one] => notes.push(format!(
-            "{target}: {} is on another body than the Earth ({}), but its longitude/latitude are written as {written}",
-            one.name,
-            one.crs.map(raster::Crs::label).unwrap_or_default()
+        [one] => notes.push(Note::loss(
+            LossCode::ChangedBody,
+            format!(
+                "{target}: {} is on another body than the Earth ({}), but its longitude/latitude are written as {written}",
+                one.name,
+                one.crs.map(raster::Crs::label).unwrap_or_default()
+            ),
         )),
-        many => notes.push(format!(
-            "{target}: {} are on other bodies than the Earth, but their longitude/latitude are written as {written}",
-            layer_list(&many.iter().map(|ds| ds.name.as_str()).collect::<Vec<_>>())
+        many => notes.push(Note::loss(
+            LossCode::ChangedBody,
+            format!(
+                "{target}: {} are on other bodies than the Earth, but their longitude/latitude are written as {written}",
+                layer_list(&many.iter().map(|ds| ds.name.as_str()).collect::<Vec<_>>())
+            ),
         )),
     }
     match in_planetary_system.as_slice() {
         [] => {}
-        [one] => notes.push(format!(
+        [one] => notes.push(Note::loss(LossCode::DroppedCrsName, format!(
             "{target}: the coordinate system of {} ({}) is another body's, and the file gives its datum only by the ellipsoid's axes, without the body's or the datum's name",
             one.name,
             one.crs.map(raster::Crs::label).unwrap_or_default()
-        )),
-        many => notes.push(format!(
+        ))),
+        many => notes.push(Note::loss(LossCode::DroppedCrsName, format!(
             "{target}: the coordinate systems of {} are other bodies', and the file gives their datums only by the ellipsoids' axes, without the bodies' or the datums' names",
             layer_list(&many.iter().map(|ds| ds.name.as_str()).collect::<Vec<_>>())
-        )),
+        ))),
     }
-    let outside = |e: &rustgis_geom::Extent| !e.is_empty() && (e.min_x < -180.5 || e.max_x > 180.5 || e.min_y < -90.5 || e.max_y > 90.5);
-    let names: Vec<&str> = layers.iter().filter(|(_, e)| outside(e)).map(|(ds, _)| ds.name.as_str()).collect();
+    let names: Vec<&str> = layers.iter().filter(|(_, e)| e.beyond_lonlat()).map(|(ds, _)| ds.name.as_str()).collect();
     match names.as_slice() {
         [] => {}
-        [one] => notes.push(format!(
+        // Told by the extent alone, which also takes in longitudes past ±180° on purpose (a layer
+        // crossing the antimeridian): said, without a code, as it may have lost nothing.
+        [one] => notes.push(Note::plain(format!(
             "{target}: the coordinates of {one} aren't longitude/latitude, so they're out of place: define its projection and export again"
-        )),
-        _ => notes.push(format!(
+        ))),
+        _ => notes.push(Note::plain(format!(
             "{target}: the coordinates of {} aren't longitude/latitude, so they're out of place: define their projection and export again",
             layer_list(&names)
-        )),
+        ))),
     }
     if crs == raster::Crs::WebMercator {
         notes.extend(web_mercator_note(&layers, target));
@@ -731,7 +1017,7 @@ pub fn export_notes<'a>(
 /// time comes with no features, and its export counts them as it writes them
 /// ([`export::Exported::beyond_web_mercator`], said by [`web_mercator_moved_note`]). The count is
 /// one pass over the coordinates, without a Cancel point, as the other notices' passes are.
-fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) -> Option<String> {
+fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) -> Option<loss::Note> {
     use rustgis_geom::MAX_LAT;
     let shapefile = std::path::Path::new(target)
         .extension()
@@ -742,7 +1028,19 @@ fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) 
         .filter_map(|(ds, e)| {
             let mut moved = 0usize;
             if !ds.windowed {
-                let mut count = |c: Coord| moved += usize::from(c.x.is_finite() && c.y.abs() > MAX_LAT);
+                // By latitude, from the system the layer holds its coordinates in: none counted
+                // when that can't be converted (its export can't be written either).
+                let to = match ds.lonlat_conversion() {
+                    Ok(t) => (!t.is_identity()).then_some(t),
+                    Err(_) => return None,
+                };
+                let mut count = |c: Coord| {
+                    let c = match &to {
+                        Some(t) => t.point(c).unwrap_or(Coord::new(f64::NAN, f64::NAN)),
+                        None => c,
+                    };
+                    moved += usize::from(c.x.is_finite() && c.y.abs() > MAX_LAT)
+                };
                 for g in ds.features.iter().filter_map(|f| f.geometry.as_ref()) {
                     if shapefile {
                         crate::io::shapefile_vertices(g, ds.geometry_type, &mut count);
@@ -762,7 +1060,7 @@ fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) 
 /// `layer` it wrote at 85.05° north or south, where Web Mercator ends, as it counted them
 /// ([`export::Exported::beyond_web_mercator`]): as [`export_notes`] says it of a layer it has
 /// whole. `None` for none.
-pub fn web_mercator_moved_note(target: &str, layer: &str, moved: usize) -> Option<String> {
+pub fn web_mercator_moved_note(target: &str, layer: &str, moved: usize) -> Option<loss::Note> {
     if moved == 0 {
         return None;
     }
@@ -772,7 +1070,7 @@ pub fn web_mercator_moved_note(target: &str, layer: &str, moved: usize) -> Optio
 /// The 85.05° notice for the layers `beyond` (each with its count of vertices moved, or `None`
 /// when only its extent tells), or `None` for none. Layers counted and layers told by their
 /// extent are said in one notice, each in its own clause, so neither hides the other.
-fn web_mercator_said(beyond: &[(&str, Option<usize>)], target: &str) -> Option<String> {
+fn web_mercator_said(beyond: &[(&str, Option<usize>)], target: &str) -> Option<loss::Note> {
     let counted: Vec<&str> = beyond.iter().filter(|(_, n)| n.is_some()).map(|(name, _)| *name).collect();
     let total: usize = beyond.iter().filter_map(|(_, n)| *n).sum();
     let extents: Vec<&str> = beyond.iter().filter(|(_, n)| n.is_none()).map(|(name, _)| *name).collect();
@@ -794,7 +1092,9 @@ fn web_mercator_said(beyond: &[(&str, Option<usize>)], target: &str) -> Option<S
     if said.is_empty() {
         return None;
     }
-    Some(format!("{target}: {}, where Web Mercator ends", said.join("; ")))
+    let text = format!("{target}: {}, where Web Mercator ends", said.join("; "));
+    // Vertices counted are moved; an extent alone may reach further than the features do.
+    Some(if counted.is_empty() { loss::Note::plain(text) } else { loss::Note::loss(loss::LossCode::ChangedPosition, text) })
 }
 
 /// Why exporting `ds` in `crs` would write other data than the layer's: a layer on another body
@@ -804,13 +1104,37 @@ pub fn export_error(ds: &Dataset, crs: raster::Crs) -> Option<String> {
     ds.crs.and_then(|from| raster::planetary::export_error(from, crs)).map(|e| format!("{}: {e}", ds.name))
 }
 
+/// The index of the field `name` names in `fields`, for a command that changes a field (its
+/// values, or the field itself) or a tool: the field named exactly so, else the only field named
+/// so ignoring case; `None` when none is. A name matching several fields ignoring case but none
+/// exactly is an error naming them, rather than an arbitrary pick (#1955).
+pub fn find_field(fields: &[Field], name: &str) -> std::result::Result<Option<usize>, String> {
+    let mut alike = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        if f.name == name {
+            return Ok(Some(i));
+        }
+        if f.name.eq_ignore_ascii_case(name) {
+            alike.push(i);
+        }
+    }
+    match alike.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(*only)),
+        _ => Err(format!(
+            "field name '{name}' is ambiguous: case-insensitive collision between {}; use an exact field name",
+            alike.iter().filter_map(|i| fields.get(*i)).map(|f| format!("'{}'", f.name)).collect::<Vec<_>>().join(" and ")
+        )),
+    }
+}
+
 impl Dataset {
     /// Marks the dataset as having lost the Z or M values of `features` features (none: nothing)
     /// and says so in `report`.
     pub(crate) fn drop_zm(&mut self, report: &mut ReadReport, features: usize) {
         if features > 0 {
             self.zm_dropped = true;
-            report.messages.push(zm_note(Some(features as u64)));
+            report.messages.push(loss::Note::loss(loss::LossCode::DroppedZm, zm_note(Some(features as u64))));
         }
     }
 
@@ -826,37 +1150,76 @@ impl Dataset {
             crs_incomplete: false,
             zm_dropped: false,
             windowed: false,
+            held_in: raster::Crs::LonLat,
+            shown_in: None,
         }
     }
 
-    /// Index of a field by case-insensitive name.
+    /// Index of a field by case-insensitive name: the first so named. Expressions, queries and
+    /// what a layer keeps by a field's name (its renderer's, labels', design's…) read fields so.
     pub fn field_index(&self, name: &str) -> Option<usize> {
         self.fields.iter().position(|f| f.name.eq_ignore_ascii_case(name))
     }
 
+    /// The field a command that changes a field names ([`find_field`]).
+    pub fn find_field(&self, name: &str) -> std::result::Result<Option<usize>, String> {
+        find_field(&self.fields, name)
+    }
+
+    /// Whether `name`, read as [`Dataset::field_index`] reads it, reads field `fi`.
+    pub fn reads_field(&self, fi: usize, name: &str) -> bool {
+        self.field_index(name) == Some(fi)
+    }
+
+    /// Whether more than one field is named `name` ignoring case: then what is kept by that name
+    /// reads the first of them ([`Dataset::field_index`]), whichever was meant.
+    pub fn has_case_twin(&self, name: &str) -> bool {
+        self.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(name)).nth(1).is_some()
+    }
+
     /// Value of `field` for feature `row` (Null when out of range).
     pub fn value(&self, row: usize, field: usize) -> &Value {
-        self.features.get(row).and_then(|f| f.attrs.get(field)).unwrap_or(&Value::Null)
+        self.features.value(row, field)
     }
 
     /// The box around its features' geometry, in its own coordinates ([`Dataset::coord_crs`]), as
     /// a file in that system would hold it. [`Dataset::lonlat_extent`] gives it in
     /// longitude/latitude, for zooming and for what the map and the notices take.
     pub fn extent(&self) -> Extent {
-        self.features.iter().filter_map(|f| f.geometry.as_ref()).fold(Extent::EMPTY, |e, g| e.union(&g.extent()))
+        self.features.rows().filter_map(RowRef::geometry).fold(Extent::EMPTY, |e, g| e.union(&g.extent()))
     }
 
     /// The box around its features' geometry in longitude/latitude: [`Dataset::extent`] through
     /// [`Dataset::extent_to_lonlat`].
     pub fn lonlat_extent(&self) -> Extent {
-        self.extent_to_lonlat(&self.extent())
+        self.lonlat_extent_of(self.features.rows().filter_map(RowRef::geometry))
+    }
+
+    /// The box in longitude/latitude around `geometries` (its own): exactly that of their places
+    /// there, each converted, as the readers of every release before #2032 C2 converted them,
+    /// not the converted box of their box (which a projection's grid, turned and curved against
+    /// longitude/latitude, makes larger). Their box itself while they are longitude/latitude;
+    /// a place that can't be converted is left out; empty when its system can't be converted.
+    pub fn lonlat_extent_of<'a>(&self, geometries: impl Iterator<Item = &'a Geometry>) -> Extent {
+        let Ok(to) = self.lonlat_conversion() else { return Extent::EMPTY };
+        if to.is_identity() {
+            return geometries.fold(Extent::EMPTY, |e, g| e.union(&g.extent()));
+        }
+        let mut out = Extent::EMPTY;
+        for g in geometries {
+            g.for_each_coord(|c| {
+                if let Some(l) = to.point(c) {
+                    out.expand(l);
+                }
+            });
+        }
+        out
     }
 
     /// A box in its own coordinates ([`Dataset::coord_crs`]) in longitude/latitude, as
-    /// [`raster::Reprojection::extent`] converts it. The box itself while they are longitude/latitude,
-    /// as every dataset's are today. Empty when its system can't be converted. Longitude/latitude
-    /// never fails to; before [`Dataset::coord_crs`] returns another system, that case needs a
-    /// notice, as it says.
+    /// [`raster::Reprojection::extent`] converts it. The box itself while they are
+    /// longitude/latitude. Empty when its system can't be converted (the map then draws none of
+    /// it, and the session says so).
     pub fn extent_to_lonlat(&self, e: &Extent) -> Extent {
         match self.coord_crs().to(raster::Crs::LonLat) {
             Ok(to) => to.extent(e),
@@ -865,8 +1228,9 @@ impl Dataset {
     }
 
     /// The conversion of its own coordinates ([`Dataset::coord_crs`]) to longitude/latitude, for
-    /// places taken from its geometry one by one: the identity today. Fails as
-    /// [`raster::Crs::to`] does, which longitude/latitude never does.
+    /// places taken from its geometry one by one, exact through WGS 84 whatever map it is shown
+    /// on: the identity while they are longitude/latitude. Fails as [`raster::Crs::to`] does,
+    /// which longitude/latitude never does.
     pub fn lonlat_conversion(&self) -> std::result::Result<raster::Reprojection, String> {
         self.coord_crs().to(raster::Crs::LonLat)
     }
@@ -875,7 +1239,7 @@ impl Dataset {
     /// ([`Geometry::wgs84_measure`]) from its own coordinates; refused as
     /// [`Dataset::geometry_to_lonlat`] refuses.
     pub fn wgs84_measure(&self, g: &Geometry, m: Measure) -> std::result::Result<Option<f64>, String> {
-        Ok(self.geometry_to_lonlat(g)?.wgs84_measure(m))
+        Ok(Self::geometry_to_lonlat_by(&self.lonlat_conversion()?, g)?.wgs84_measure(m))
     }
 
     /// [`ambiguous_area_message`] for these of its geometries, read in longitude/latitude, where a
@@ -883,11 +1247,14 @@ impl Dataset {
     /// can't be measured either.
     pub fn ambiguous_area_message<'a>(&self, geometries: impl Iterator<Item = &'a Geometry>) -> Option<String> {
         let unplaced = std::cell::Cell::new(0usize);
-        let ambiguous = ambiguous_area_message(geometries.filter_map(|g| match self.geometry_to_lonlat(g) {
-            Ok(g) => Some(g),
-            Err(_) => {
-                unplaced.set(unplaced.get() + 1);
-                None
+        let to = self.lonlat_conversion();
+        let ambiguous = ambiguous_area_message(geometries.filter_map(|g| {
+            match to.as_ref().map_err(String::clone).and_then(|to| Self::geometry_to_lonlat_by(to, g)) {
+                Ok(g) => Some(g),
+                Err(_) => {
+                    unplaced.set(unplaced.get() + 1);
+                    None
+                }
             }
         }));
         let unplaced = (unplaced.get() > 0).then(|| {
@@ -899,19 +1266,21 @@ impl Dataset {
         }
     }
 
-    /// The dataset in longitude/latitude, the space analysis tools work in: borrowed while its
-    /// coordinates are longitude/latitude ([`Dataset::coord_crs`]), as every dataset's are today;
-    /// otherwise a copy with every geometry converted, missing coordinates kept. Refused, naming
-    /// the first feature that can't be, when one of its places can't be converted. Once a dataset
-    /// records its own system (C2 of #2032), the copy is to be recorded as longitude/latitude, so
-    /// that it isn't converted again.
+    /// The dataset in longitude/latitude, the space most analysis tools work in: borrowed while its
+    /// coordinates are longitude/latitude ([`Dataset::coord_crs`]); otherwise a copy with every
+    /// geometry converted, missing coordinates kept. Refused, naming the first feature that can't
+    /// be, when one of its places can't be converted. The copy is held in longitude/latitude
+    /// ([`Dataset::held_in`]), so it isn't converted again.
     pub fn in_lonlat(&self) -> std::result::Result<Cow<'_, Dataset>, String> {
         let to = self.lonlat_conversion()?;
         if to.is_identity() {
             return Ok(Cow::Borrowed(self));
         }
+        stop_when_asked(0)?;
         let mut out = self.clone();
-        for f in &mut out.features {
+        out.held_in = raster::Crs::LonLat;
+        for (i, f) in out.features.iter_mut().enumerate() {
+            stop_when_asked(i)?;
             if let Some(g) = &mut f.geometry {
                 *g = convert_keeping_missing(&to, g, &HeldPlaces::default()).ok_or_else(|| {
                     format!(
@@ -926,10 +1295,53 @@ impl Dataset {
         Ok(Cow::Owned(out))
     }
 
+    /// [`Dataset::in_lonlat`] for what leaves the session (an export, a copy, a package, a
+    /// published map): a feature with a place that can't be given in longitude/latitude keeps its
+    /// attributes and loses its geometry in the copy, rather than failing; returns how many did
+    /// ([`unplaced_note`]). Refused only when its system can't be converted at all.
+    pub fn in_lonlat_leaving_out(&self) -> std::result::Result<(Cow<'_, Dataset>, usize), String> {
+        let to = self.lonlat_conversion()?;
+        if to.is_identity() {
+            return Ok((Cow::Borrowed(self), 0));
+        }
+        stop_when_asked(0)?;
+        let mut out = self.clone();
+        out.held_in = raster::Crs::LonLat;
+        let mut unplaced = 0usize;
+        for (i, f) in out.features.iter_mut().enumerate() {
+            stop_when_asked(i)?;
+            if let Some(g) = f.geometry.take() {
+                f.geometry = lonlat_or_left_out(&g, &to);
+                unplaced += usize::from(f.geometry.is_none());
+            }
+        }
+        Ok((Cow::Owned(out), unplaced))
+    }
+
+    /// The dataset in `crs`, the system a tool works in when it works in its first input's own
+    /// ([`Dataset::in_lonlat`] for longitude/latitude): borrowed while its coordinates are already
+    /// there; otherwise a copy held there ([`Dataset::hold_in`]), missing coordinates kept.
+    /// Refused as [`Dataset::hold_in`] refuses, naming the first feature with a place `crs` can't
+    /// hold.
+    pub fn in_crs(&self, crs: raster::Crs) -> std::result::Result<Cow<'_, Dataset>, String> {
+        if crs == raster::Crs::LonLat {
+            return self.in_lonlat();
+        }
+        if self.coord_crs().to(crs)?.is_identity() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut out = self.clone();
+        // A copy for one run, not the layer: a window's rows are converted as they are.
+        let windowed = std::mem::take(&mut out.windowed);
+        out.hold_in(crs)?;
+        out.windowed = windowed;
+        Ok(Cow::Owned(out))
+    }
+
     /// A longitude/latitude box in its own coordinates ([`Dataset::coord_crs`]), as
     /// [`raster::Reprojection::extent`] converts it: for asking which features a box reaches, once
-    /// for the box rather than once a feature. The box itself while they are longitude/latitude,
-    /// as every dataset's are today. A box partly outside what its system holds gives the box of
+    /// for the box rather than once a feature. The box itself while they are
+    /// longitude/latitude. A box partly outside what its system holds gives the box of
     /// the part that converts, as [`raster::Reprojection::extent`] does; unlike a streamed source's
     /// `extent_from_lonlat`, it isn't refused. Empty when its system can't be converted, which
     /// longitude/latitude never fails to be (see [`Dataset::extent_to_lonlat`]).
@@ -941,24 +1353,123 @@ impl Dataset {
     }
 
     /// `results`, a dataset in longitude/latitude made from this one (a tool's update of it), in
-    /// its own coordinates: as it is while they are longitude/latitude, as every dataset's are
-    /// today; otherwise each geometry written back as an edit is ([`Dataset::edit_from_lonlat`]),
-    /// its stored places kept as stored. Refused, naming the first feature, when one of its places
-    /// can't be held in its system.
+    /// its own coordinates: as it is while they are longitude/latitude; otherwise each geometry
+    /// written back as an edit is ([`Dataset::edit_from_lonlat`]), its stored places kept as
+    /// stored. Every stored place of `self` is read (for a streamed layer, its window: a place
+    /// outside it is converted back, exact to the conversion's round trip, not kept as stored),
+    /// but only those the results read as are held, so what is held is as large as the results,
+    /// not the layer. Refused, naming the first feature, when one
+    /// of its places can't be held in its system. A feature of the results without geometry whose
+    /// stored one has a place that can't be given in longitude/latitude, so it was read without it
+    /// ([`Dataset::in_lonlat_leaving_out`]), is left as stored, a field the results add empty:
+    /// every result field of it is taken from the stored feature (or empty), which assumes the
+    /// update's fields are worked out from geometry, as Calculate Geometry Attributes' are, the
+    /// only in-place update today. A tool updating attributes alone would need its own values kept.
     pub fn results_from_lonlat(&self, mut results: Dataset) -> std::result::Result<Dataset, String> {
-        if self.edits_in_lonlat() {
+        // Exact through WGS 84 both ways, as the results were read (`in_lonlat`), whatever map
+        // the layer is shown on.
+        let (read, write) = (self.lonlat_conversion()?, raster::Crs::LonLat.to(self.coord_crs())?);
+        if read.is_identity() {
             return Ok(results);
         }
         let mut held = HeldPlaces::default();
-        for g in self.features.iter().filter_map(|f| f.geometry.as_ref()) {
-            self.hold_places(g, None, &mut held);
-        }
-        for f in &mut results.features {
-            if let Some(g) = f.geometry.take() {
-                f.geometry = Some(self.edit_from_lonlat(g, &held).map_err(|e| format!("{}: feature {}: {e}", self.name, f.id))?);
+        let edits: Vec<&Geometry> = results.features.rows().filter_map(|r| r.geometry()).collect();
+        if !edits.is_empty() {
+            held.want_only_checking(&edits, stop_when_asked)?;
+            for (i, g) in self.features.rows().filter_map(|r| r.geometry()).enumerate() {
+                stop_when_asked(i)?;
+                Self::hold_places_by(&read, g, None, &mut held);
             }
         }
+        // The stored features of the results without geometry whose stored geometry has a place
+        // that can't be given in longitude/latitude, by id: only those are converted again. The
+        // ids of the results without geometry, sorted (8 bytes each, at most the results' count;
+        // nothing when every result has geometry), and of the unplaced among them.
+        let mut bare: Vec<u64> = results.features.rows().filter(|r| r.geometry().is_none()).map(|r| r.id()).collect();
+        bare.sort_unstable();
+        let mut unplaced = std::collections::HashMap::new();
+        if !bare.is_empty() {
+            for (i, f) in self.features.iter().enumerate() {
+                stop_when_asked(i)?;
+                if bare.binary_search(&f.id).is_ok()
+                    && let Some(g) = &f.geometry
+                    && convert_keeping_missing(&read, g, &HeldPlaces::default()).is_none()
+                {
+                    unplaced.insert(f.id, f);
+                }
+            }
+        }
+        // Before the rows are copied out of what shares them.
+        stop_when_asked(0)?;
+        for (i, f) in results.features.iter_mut().enumerate() {
+            stop_when_asked(i)?;
+            match f.geometry.take() {
+                Some(g) => {
+                    f.geometry =
+                        Some(Self::edit_from_lonlat_by(&write, g, &held).map_err(|e| format!("{}: feature {}: {e}", self.name, f.id))?);
+                }
+                // Read without its geometry: left as it was, what the results add to it empty, as
+                // nothing was worked out from a geometry it wasn't given.
+                None => {
+                    if let Some(stored) = unplaced.get(&f.id) {
+                        f.geometry.clone_from(&stored.geometry);
+                        for (k, field) in results.fields.iter().enumerate() {
+                            if let Some(a) = f.attrs.get_mut(k) {
+                                *a = self.field_index(&field.name).and_then(|j| stored.attrs.get(j)).cloned().unwrap_or(Value::Null);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        results.held_in = self.held_in;
         Ok(results)
+    }
+
+    /// `merged`, its features in longitude/latitude as [`Dataset::in_lonlat`] gives them with some
+    /// updated, added or left out (an offline area's sync), in its own coordinates: a feature whose
+    /// id isn't in `changed` is taken as it holds it, not converted back; a changed one is written
+    /// back as [`Dataset::results_from_lonlat`] writes it, holding only the stored places the
+    /// changes read as. As it is while its coordinates are longitude/latitude.
+    pub fn merged_from_lonlat(
+        &self,
+        mut merged: Dataset,
+        changed: &std::collections::HashSet<u64>,
+    ) -> std::result::Result<Dataset, String> {
+        let (read, write) = (self.lonlat_conversion()?, raster::Crs::LonLat.to(self.coord_crs())?);
+        if read.is_identity() {
+            return Ok(merged);
+        }
+        let own: std::collections::HashMap<u64, &Feature> = self.features.iter().map(|f| (f.id, f)).collect();
+        let is_changed = |id: u64| changed.contains(&id) || !own.contains_key(&id);
+        let edits: Vec<&Geometry> = merged.features.iter().filter(|f| is_changed(f.id)).filter_map(|f| f.geometry.as_ref()).collect();
+        // Every stored place is read, but only those an edit reads as are kept: what is held is
+        // as large as the changes, and a place is found however far its system's inverse is from
+        // exact (about a metre and a half in places for Robinson), which no box around the
+        // edits would bound.
+        let mut held = HeldPlaces::default();
+        if !edits.is_empty() {
+            held.want_only_checking(&edits, stop_when_asked)?;
+            for (i, g) in self.features.iter().filter_map(|f| f.geometry.as_ref()).enumerate() {
+                stop_when_asked(i)?;
+                Self::hold_places_by(&read, g, None, &mut held);
+            }
+        }
+        // Before the rows are copied out of what shares them.
+        stop_when_asked(0)?;
+        for (i, f) in merged.features.iter_mut().enumerate() {
+            stop_when_asked(i)?;
+            if is_changed(f.id) {
+                if let Some(g) = f.geometry.take() {
+                    f.geometry =
+                        Some(Self::edit_from_lonlat_by(&write, g, &held).map_err(|e| format!("{}: feature {}: {e}", self.name, f.id))?);
+                }
+            } else if let Some(o) = own.get(&f.id) {
+                f.geometry = o.geometry.clone();
+            }
+        }
+        merged.held_in = self.held_in;
+        Ok(merged)
     }
 
     /// Pushes a feature with the next id, padding/truncating attributes to the schema.
@@ -981,10 +1492,22 @@ impl Dataset {
             return i;
         }
         self.fields.push(Field::new(name, ty));
-        for f in &mut self.features {
-            f.attrs.push(Value::Null);
-        }
+        self.features.add_column(Value::Null);
         self.fields.len() - 1
+    }
+
+    /// [`Dataset::ensure_field`] for several fields, returning their indices in order. The missing
+    /// ones are added together, so each row changes once however many there are.
+    pub fn ensure_fields<const N: usize>(&mut self, fields: [(&str, FieldType); N]) -> [usize; N] {
+        let before = self.fields.len();
+        let at = fields.map(|(name, ty)| {
+            self.field_index(name).unwrap_or_else(|| {
+                self.fields.push(Field::new(name, ty));
+                self.fields.len() - 1
+            })
+        });
+        self.features.add_columns(self.fields.len() - before, Value::Null);
+        at
     }
 
     /// The features `rows` keeps, by position; a row past its end counts, so `&[]` keeps them all.
@@ -1070,8 +1593,19 @@ impl HeldPlaces {
     /// From now on, holds only places that one of `edited`'s (in longitude/latitude) reads as and
     /// that isn't held yet: a search of many stored places keeps only those an edit asks for.
     pub fn want_only(&mut self, edited: &[&Geometry]) {
+        self.want_only_checking(edited, |_| Ok(())).unwrap_or_default();
+    }
+
+    /// [`HeldPlaces::want_only`], stopping when `check` (given each edit's index) says so, the
+    /// places wanted left as they were.
+    fn want_only_checking(
+        &mut self,
+        edited: &[&Geometry],
+        mut check: impl FnMut(usize) -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
         let mut wanted = std::collections::HashSet::new();
-        for g in edited {
+        for (i, g) in edited.iter().enumerate() {
+            check(i)?;
             g.for_each_coord(|c| {
                 if c.is_finite() && self.get(c).is_none() {
                     wanted.insert(Self::key(c));
@@ -1079,6 +1613,7 @@ impl HeldPlaces {
             });
         }
         self.wanted = Some(wanted);
+        Ok(())
     }
 
     /// The held place that reads exactly as `c` in longitude/latitude.
@@ -1095,6 +1630,17 @@ impl HeldPlaces {
     }
 }
 
+/// Stops a conversion of a whole layer once the command running it was asked to (looked at every
+/// 256 features): a layer's conversion takes as long as the layer is large. A single feature
+/// converts whole between looks, however many vertices it has (a long coastline is not stopped
+/// partway).
+fn stop_when_asked(i: usize) -> std::result::Result<(), String> {
+    if i.is_multiple_of(256) {
+        progress::check().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// An edit `g` in longitude/latitude in the target system, as [`convert_keeping_missing`], a held
 /// place written as held; `None` also when it reaches past 85.05° for Web Mercator, which would
 /// hold the place at 85.05°, where it ends, rather than refuse it.
@@ -1104,6 +1650,12 @@ fn edit_into_own(to: &raster::Reprojection, g: &Geometry, held: &HeldPlaces) -> 
         g.for_each_coord(|c| clamped |= c.is_finite() && c.y.abs() > rustgis_geom::MAX_LAT && held.get(c).is_none());
     }
     if clamped { None } else { convert_keeping_missing(to, g, held) }
+}
+
+/// `g` in longitude/latitude by `to`, or `None` when a place of it can't be given there: what
+/// [`Dataset::in_lonlat_leaving_out`] makes of each feature's geometry.
+fn lonlat_or_left_out(g: &Geometry, to: &raster::Reprojection) -> Option<Geometry> {
+    convert_keeping_missing(to, g, &HeldPlaces::default())
 }
 
 /// `g` converted, its missing coordinates (NaN, infinite) kept as they are and a held place
@@ -1128,6 +1680,251 @@ fn convert_keeping_missing(to: &raster::Reprojection, g: &Geometry, held: &HeldP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dataset held in another system saves its features there, exactly, with the system
+    /// beside them, and reads back held as it was, bit for bit, with no conversion (#2032 C2d):
+    /// in UTM, in Robinson and in a system given by its PROJ definition. A window onto a source
+    /// saves no rows, and one in longitude/latitude no system, as every release saved them.
+    #[test]
+    fn a_held_dataset_reads_back_bit_for_bit() {
+        let defined =
+            raster::Crs::parse("+proj=tmerc +lat_0=0 +lon_0=9 +k=0.9996 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs").unwrap();
+        let bits = |ds: &Dataset| -> Vec<Vec<(u64, u64)>> {
+            ds.features
+                .rows()
+                .map(|r| {
+                    let mut out = Vec::new();
+                    if let Some(g) = r.geometry() {
+                        g.for_each_coord(|c| out.push((c.x.to_bits(), c.y.to_bits())));
+                    }
+                    out
+                })
+                .collect()
+        };
+        for crs in [raster::Crs::Epsg(32632), raster::Crs::parse("ESRI:54030").unwrap(), defined] {
+            let mut ds = Dataset::new("held", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
+            let line = |x: f64| vec![Coord::new(x, 48.7), Coord::new(x + 0.013, 48.71), Coord::new(x + 0.031, 48.69)];
+            ds.push(Some(Geometry::Line(vec![line(11.5), line(11.6)])), vec![Value::Int(1)]);
+            ds.push(None, vec![Value::Int(2)]);
+            ds.push(Some(Geometry::Line(vec![line(8.1)])), vec![Value::Int(3)]);
+            ds.hold_in(crs).unwrap();
+            // Through JSON text, as a project saves it.
+            let saved = serde_json::to_string(&ds).unwrap();
+            let held_in = serde_json::from_str::<serde_json::Value>(&saved).unwrap()["held_in"].clone();
+            assert_eq!(held_in, serde_json::to_value(crs).unwrap(), "{}", crs.label());
+            let back: Dataset = serde_json::from_str(&saved).unwrap();
+            assert_eq!(back.coord_crs(), crs, "{}", crs.label());
+            assert_eq!(bits(&back), bits(&ds), "{}", crs.label());
+            assert_eq!(back.features.len(), 3);
+        }
+        let mut window = Dataset::new("window", GeometryType::Point, vec![]);
+        window.push(Some(Geometry::Point(Coord::new(11.5, 48.7))), vec![]);
+        window.hold_in(raster::Crs::Epsg(32632)).unwrap();
+        window.windowed = true;
+        let v = serde_json::to_value(&window).unwrap();
+        assert!(v.get("held_in").is_none() && v["features"] == serde_json::json!([]), "{v}");
+        let mut plain = Dataset::new("plain", GeometryType::Point, vec![]);
+        plain.push(Some(Geometry::Point(Coord::new(11.5, 48.7))), vec![]);
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(v.get("held_in").is_none(), "{v}");
+        assert_eq!(serde_json::from_value::<Dataset>(v).unwrap().coord_crs(), raster::Crs::LonLat);
+    }
+
+    /// A layer made from another is held as that one is, with its system for exports; one with a
+    /// place the system can't hold stays in longitude/latitude with no system of its own.
+    #[test]
+    fn a_layer_made_from_another_is_held_as_it_is() {
+        let utm = raster::Crs::Epsg(32632);
+        let mut ds = Dataset::new("made", GeometryType::Point, vec![]);
+        ds.push(Some(Geometry::Point(Coord::new(11.5, 48.7))), vec![]);
+        ds.hold_as(utm, Some(utm)).unwrap();
+        assert_eq!((ds.coord_crs(), ds.crs), (utm, Some(utm)));
+        let mut polar = Dataset::new("polar", GeometryType::Point, vec![]);
+        polar.push(Some(Geometry::Point(Coord::new(11.5, 89.0))), vec![]);
+        assert!(polar.hold_as(raster::Crs::WebMercator, Some(raster::Crs::WebMercator)).is_err());
+        assert_eq!((polar.coord_crs(), polar.crs), (raster::Crs::LonLat, None));
+    }
+
+    /// Holding converts the rows where they are, with no copy of rows no one else holds; a Cancel,
+    /// or a place the system can't hold, found among the last rows changes none of them.
+    #[test]
+    fn holding_converts_in_place_and_a_cancel_or_refusal_changes_nothing() {
+        use crate::progress::tests::Counted;
+        let utm = raster::Crs::Epsg(32632);
+        let made = |last_lat: f64| {
+            let mut ds = Dataset::new("made", GeometryType::Point, vec![]);
+            for i in 0..600 {
+                let lat = if i == 599 { last_lat } else { 48.0 };
+                ds.push(Some(Geometry::Point(Coord::new(11.5, lat))), vec![]);
+            }
+            ds
+        };
+        let mut ds = made(48.0);
+        let (held, copied) = rows_copy::with(Box::new(|| {}), || ds.hold_in(utm));
+        held.unwrap();
+        assert!(!copied && ds.coord_crs() == utm, "converted where the rows are");
+        let Some(Geometry::Point(c)) = ds.features[0].geometry else { panic!("no point") };
+        let expected = raster::Crs::LonLat.to(utm).unwrap().point(Coord::new(11.5, 48.0)).unwrap();
+        assert_eq!((c.x.to_bits(), c.y.to_bits()), (expected.x.to_bits(), expected.y.to_bits()));
+        // Cancelled at the third check (row 512), after the first rows were looked at.
+        let mut ds = made(48.0);
+        let before = ds.features.clone();
+        let probe = std::sync::Arc::new(Counted { after_checks: Some(2), ..Default::default() });
+        {
+            let _g = crate::progress::install(Some(probe));
+            assert_eq!(ds.hold_in(utm), Err(DataError::Cancelled.to_string()));
+        }
+        assert!(ds.features.shares(&before) && ds.coord_crs() == raster::Crs::LonLat);
+        let mut polar = made(89.0);
+        let before = polar.features.clone();
+        assert!(polar.hold_in(raster::Crs::WebMercator).unwrap_err().contains("feature 600"));
+        assert!(polar.features.shares(&before) && polar.coord_crs() == raster::Crs::LonLat);
+    }
+
+    /// A dataset held in another system converts into it, and back, at the same places; one
+    /// reaching past where Web Mercator ends, or a window onto a source read in place, is refused
+    /// and left as it was.
+    #[test]
+    fn a_dataset_is_held_where_its_places_convert() {
+        let utm = raster::Crs::Epsg(32632);
+        let mut ds = Dataset::new("held", GeometryType::Point, vec![]);
+        ds.push(Some(Geometry::Point(Coord::new(11.5, 48.7))), vec![]);
+        ds.push(Some(Geometry::Point(Coord::new(f64::NAN, 48.7))), vec![]);
+        let plain = ds.clone();
+        ds.hold_in(utm).unwrap();
+        assert_eq!(ds.coord_crs(), utm);
+        let Some(Geometry::Point(p)) = ds.features[0].geometry else { panic!("a point") };
+        assert_eq!(Some(p), utm.transformer().unwrap().from_lonlat(Coord::new(11.5, 48.7)));
+        assert!(matches!(ds.features[1].geometry, Some(Geometry::Point(c)) if c.x.is_nan()));
+        ds.hold_in(raster::Crs::LonLat).unwrap();
+        let Some(Geometry::Point(back)) = ds.features[0].geometry else { panic!("a point") };
+        assert!((back.x - 11.5).abs() < 1e-9 && (back.y - 48.7).abs() < 1e-9, "{back:?}");
+        // Past 85.05°: refused, nothing changed.
+        let mut polar = plain.clone();
+        polar.push(Some(Geometry::Point(Coord::new(0.0, 89.0))), vec![]);
+        let before = polar.clone();
+        let err = polar.hold_in(raster::Crs::WebMercator).unwrap_err();
+        assert!(err.contains("feature 3"), "{err}");
+        assert_eq!(polar, before);
+        // A window onto a source is read again in longitude/latitude.
+        let mut window = plain;
+        window.windowed = true;
+        assert!(window.hold_in(utm).is_err());
+        assert_eq!(window.coord_crs(), raster::Crs::LonLat);
+    }
+
+    /// A whole layer's conversion stops once its command is cancelled, part-way through as well as
+    /// before it starts, leaving the dataset as it was; without a cancel it runs to the end.
+    #[test]
+    fn a_whole_layer_conversion_stops_when_cancelled() {
+        use std::sync::atomic::Ordering;
+        let utm = raster::Crs::Epsg(32632);
+        let mut ds = Dataset::new("held", GeometryType::Point, vec![]);
+        for i in 0..600 {
+            ds.push(Some(Geometry::Point(Coord::new(11.0 + f64::from(i) * 1e-4, 48.7))), vec![]);
+        }
+        let plain = ds.clone();
+        // Cancelled before it starts, or once asked `n` times.
+        let before = || {
+            let probe = std::sync::Arc::new(progress::tests::Counted::default());
+            probe.cancel.store(true, Ordering::Relaxed);
+            progress::install(Some(probe))
+        };
+        let at =
+            |n: u64| progress::install(Some(std::sync::Arc::new(progress::tests::Counted { after_checks: Some(n), ..Default::default() })));
+        // A conversion checks before its loop, then at features 0, 256 and 512: the third check
+        // stops it at feature 256, part-way.
+        let midway = || at(2);
+        // A write-back first looks over its edits (checks at edits 0, 256 and 512 of 600; at the
+        // one edit of a merge changing one feature), reads the held places (checks at features
+        // 0, 256 and 512), then checks before its copy and at features 0 and 256 of it: the copy
+        // stops at feature 256, part-way.
+        let results_midway = || at(8);
+        let merge_midway = || at(6);
+        for cancel in [&before as &dyn Fn() -> progress::Installed, &midway] {
+            let _cancelled = cancel();
+            assert!(ds.hold_in(utm).is_err());
+            assert_eq!(ds, plain, "a cancelled hold leaves the dataset as it was");
+        }
+        ds.hold_in(utm).unwrap();
+        let held = ds.clone();
+        let merged = ds.in_lonlat().unwrap().into_owned();
+        type Cancel<'a> = &'a dyn Fn() -> progress::Installed;
+        for (cancel, results, merge) in
+            [(&before as Cancel, &before as Cancel, &before as Cancel), (&midway, &results_midway, &merge_midway)]
+        {
+            {
+                let _cancelled = cancel();
+                assert!(ds.in_lonlat().is_err());
+            }
+            {
+                let _cancelled = results();
+                assert!(ds.results_from_lonlat(merged.clone()).is_err());
+            }
+            {
+                let _cancelled = merge();
+                assert!(ds.merged_from_lonlat(merged.clone(), &std::collections::HashSet::from([1])).is_err());
+            }
+            assert_eq!(ds, held);
+        }
+        let _cancelled = before();
+        // Said in words, read back as a cancel by those that wrap it.
+        assert!(matches!(ds.in_lonlat().map_err(DataError::of_conversion), Err(DataError::Cancelled)));
+        assert!(matches!(DataError::of_conversion("no such system".into()), DataError::Format(_)));
+    }
+
+    /// A merge in longitude/latitude written back to a held dataset: what it left as it was stays
+    /// as stored, a changed feature keeps the places it didn't move, and only a moved or new place
+    /// is converted.
+    #[test]
+    fn a_merge_converts_back_only_what_it_changed() {
+        // UTM, and Robinson, whose inverse is a metre or so from exact in places.
+        for crs in [raster::Crs::Epsg(32632), raster::Crs::parse("ESRI:54030").unwrap()] {
+            let mut ds = Dataset::new("held", GeometryType::Point, vec![Field::new("NAME", FieldType::Text)]);
+            for (i, x) in [11.1, 11.3, 11.5].into_iter().enumerate() {
+                ds.push(Some(Geometry::Point(Coord::new(x, 48.7 + 0.01 * i as f64))), vec![Value::Text(format!("p{i}"))]);
+            }
+            ds.hold_in(crs).unwrap();
+            let mut merged = ds.in_lonlat().unwrap().into_owned();
+            let mut rows: Vec<Feature> = merged.features.iter().cloned().collect();
+            let ids: Vec<u64> = rows.iter().map(|f| f.id).collect();
+            rows[1].attrs[0] = Value::Text("renamed".into());
+            let Some(Geometry::Point(moved)) = &mut rows[2].geometry else { panic!("a point") };
+            moved.y += 0.001;
+            let moved = *moved;
+            let new = Coord::new(11.4, 48.75);
+            rows.push(Feature { id: 99, geometry: Some(Geometry::Point(new)), ..rows[0].clone() });
+            merged.features = rows.into();
+            let changed = std::collections::HashSet::from([ids[1], ids[2], 99]);
+            let back = ds.merged_from_lonlat(merged, &changed).unwrap();
+            assert_eq!(back.coord_crs(), crs);
+            let to = crs.transformer().unwrap();
+            let stored: Vec<_> = ds.features.iter().map(|f| f.geometry.clone()).collect();
+            let got: Vec<_> = back.features.iter().map(|f| f.geometry.clone()).collect();
+            assert_eq!(got.len(), 4);
+            assert_eq!(got[0], stored[0]);
+            assert_eq!(got[1], stored[1]);
+            assert_eq!(back.features.get(1).unwrap().attrs[0], Value::Text("renamed".into()));
+            assert_eq!(got[2], Some(Geometry::Point(to.from_lonlat(moved).unwrap())));
+            assert_eq!(got[3], Some(Geometry::Point(to.from_lonlat(new).unwrap())));
+        }
+    }
+
+    /// An export in Web Mercator counts the places past where it ends by their latitude, from the
+    /// system the layer holds its coordinates in (UTM 32N here): one at 86° N, not every northing.
+    #[test]
+    fn web_mercators_end_is_counted_by_latitude() {
+        let utm = raster::Crs::Epsg(32632);
+        let mut ds = Dataset::new("held", GeometryType::Point, vec![]);
+        for lat in [48.7, 86.0] {
+            ds.push(Some(Geometry::Point(Coord::new(9.0, lat))), vec![]);
+        }
+        ds.hold_in(utm).unwrap();
+        assert_eq!(ds.coord_crs(), utm);
+        let note = web_mercator_note(&[(&ds, ds.extent())], "out.gpkg");
+        assert_eq!(note, web_mercator_said(&[("held", Some(1))], "out.gpkg"));
+        assert_eq!(note.and_then(|n| n.loss), Some(loss::LossCode::ChangedPosition));
+    }
 
     /// Analysis and measurement read a longitude/latitude dataset as it is: no copy, and the
     /// measure and the area check of the geometry itself.
