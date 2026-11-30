@@ -1463,10 +1463,17 @@ impl ShapefileSaved {
                 if names.len() == 1 { "it said" } else { "they said" }
             ));
         }
-        for p in &self.kept_prj {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !self.kept_prj.is_empty() {
+            let names: Vec<String> =
+                self.kept_prj.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+            let (what, says) = match names.len() {
+                1 => ("1 old .prj".to_string(), "still says"),
+                n => (format!("{n} old .prj files"), "still say"),
+            };
             notes.push(format!(
-                "{path}: {name} could not be removed and still says the old file's system, though the one written has no .prj form; remove it by hand"
+                "{path}: {what} could not be removed and {says} the old file's system, though the one written has no .prj form ({}); remove {} by hand",
+                names.join(", "),
+                if names.len() == 1 { "it" } else { "them" }
             ));
         }
         notes

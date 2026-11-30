@@ -1493,7 +1493,23 @@ mod tests {
         crate::io::KEEP_STALE.set(false);
         let (_, _, notes) = saved.unwrap();
         assert!(dir.path().join("ROADS.PRJ").is_file());
-        assert!(notes.len() == 1 && notes[0].contains("ROADS.PRJ could not be removed and still says the old file's system"), "{notes:?}");
+        assert!(
+            notes.len() == 1
+                && notes[0].contains("1 old .prj could not be removed and still says the old file's system")
+                && notes[0].contains("(ROADS.PRJ)"),
+            "{notes:?}"
+        );
+        // Two spellings kept, where case is told apart: one note counts them.
+        if !crate::sidecar::tests::ignores_case(dir.path()) {
+            std::fs::write(dir.path().join("ROADS.prj"), crate::io::WGS84_PRJ).unwrap();
+            crate::io::KEEP_STALE.set(true);
+            let saved = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default());
+            crate::io::KEEP_STALE.set(false);
+            let (_, _, notes) = saved.unwrap();
+            let kept: Vec<_> = notes.iter().filter(|n| n.contains("could not be removed")).collect();
+            assert!(kept.len() == 1 && kept[0].contains("2 old .prj files could not be removed and still say"), "{notes:?}");
+            std::fs::remove_file(dir.path().join("ROADS.prj")).unwrap();
+        }
         // A folder at the name says no system: nothing to refuse or remove, and nothing said.
         std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
         std::fs::create_dir(dir.path().join("ROADS.PRJ")).unwrap();
@@ -1611,6 +1627,42 @@ mod tests {
         assert_eq!(back.features.len(), 2);
         let source = crate::source::shp::ShpSource::open_path(&composed, "q").unwrap();
         assert_eq!(crate::source::FeatureSource::info(&source).crs, "EPSG:32616");
+    }
+
+    /// A `.shp` the folder lists under the name it is opened by, beside parts the disk stores in
+    /// other bytes (`Qu\u{e9}bec.shp` beside `Que\u{301}bec.prj` and `.cpg` on macOS), is read with
+    /// them: a part with no listed entry is looked for by its spellings before it is taken as
+    /// missing. Without them nothing is found, and the reader says nothing of a `.prj`. Skipped
+    /// where the disk tells the two names apart.
+    #[test]
+    fn parts_the_disk_stores_otherwise_beside_a_listed_shp_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = tempfile::tempdir().unwrap();
+        let mut ds = parcels();
+        ds.crs = Some(Crs::parse("EPSG:32616").unwrap());
+        crate::io::write_path_in(&ds, &made.path().join("x.shp"), ds.crs.unwrap()).unwrap();
+        std::fs::write(made.path().join("x.cpg"), "UTF-8").unwrap();
+        for (ext, stem) in
+            [("shp", "Qu\u{e9}bec"), ("shx", "Qu\u{e9}bec"), ("dbf", "Qu\u{e9}bec"), ("prj", "Que\u{301}bec"), ("cpg", "Que\u{301}bec")]
+        {
+            std::fs::copy(made.path().join(format!("x.{ext}")), dir.path().join(format!("{stem}.{ext}"))).unwrap();
+        }
+        let composed = dir.path().join("Qu\u{e9}bec.shp");
+        if !dir.path().join("Qu\u{e9}bec.prj").exists() {
+            return;
+        }
+        let files = Sidecars::shapefile(&composed);
+        assert!(files.existing("prj").is_some() && files.existing("cpg").is_some());
+        assert!(files.duplicates_note().is_none());
+        let (back, report) = crate::io::read_path(&composed).unwrap();
+        assert_eq!(back.crs, ds.crs, "{report:?}");
+        let source = crate::source::shp::ShpSource::open_path(&composed, "q").unwrap();
+        assert_eq!(crate::source::FeatureSource::info(&source).crs, "EPSG:32616");
+        // With them gone, there are none.
+        std::fs::remove_file(dir.path().join("Que\u{301}bec.prj")).unwrap();
+        std::fs::remove_file(dir.path().join("Que\u{301}bec.cpg")).unwrap();
+        let files = Sidecars::shapefile(&composed);
+        assert!(files.existing("prj").is_none() && files.existing("cpg").is_none());
     }
 
     /// A record this version made looked for every spelling of each part: a `.PRJ` added after

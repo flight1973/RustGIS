@@ -13,11 +13,13 @@ pub struct FileSync {
     /// Each file by its name beside the source (`parcels.dbf`), with its stamp, or `None` for
     /// one that wasn't there, so a `.prj` added since counts as a change too.
     pub files: Vec<(String, Option<FileStamp>)>,
-    /// Whether the record was made looking for each part in every spelling (#1958). A record
+    /// Whether the record of a Shapefile was made looking for each part in every spelling
+    /// (#1958); set on a Shapefile's record only, so another's is saved as before. A record
     /// without it, from an older RustGIS, looked for a `.shx` and `.prj` in lower case alone, so
     /// one it recorded missing may have been there in another case: that alone isn't a change.
-    /// An older RustGIS reading a project leaves it out, and a record saved again without it is
-    /// compared as one of its own, which is what it is then.
+    /// An older RustGIS reading a project says the key is unknown and leaves it out, and a record
+    /// it saves again without it is compared as one of its own, excusing those parts, which is
+    /// what it is then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub every_spelling: bool,
 }
@@ -305,6 +307,11 @@ mod native {
         Ok(hash)
     }
 
+    /// Whether a record is of a Shapefile: its first file, the source, is a `.shp`.
+    fn shapefile_record(files: &[(String, Option<FileStamp>)]) -> bool {
+        files.first().is_some_and(|(n, _)| n.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("shp")))
+    }
+
     /// Bytes as a progress count.
     fn count(bytes: u64) -> usize {
         usize::try_from(bytes).unwrap_or(usize::MAX)
@@ -324,7 +331,7 @@ mod native {
                 };
                 files.push((name, stamp));
             }
-            Ok(FileSync { files, every_spelling: true })
+            Ok(FileSync { every_spelling: shapefile_record(&files), files })
         }
 
         /// The files of the source at `path` as just written: each of `written` (a path and
@@ -360,7 +367,7 @@ mod native {
                 };
                 files.push((name, stamp));
             }
-            Ok(FileSync { files, every_spelling: true })
+            Ok(FileSync { every_spelling: shapefile_record(&files), files })
         }
 
         /// Runs `read`, which reads the source at `path`, and returns with its result the files
@@ -735,16 +742,24 @@ mod tests {
     #[test]
     fn a_record_round_trips() {
         let sync = FileSync {
-            files: vec![("a.geojson".into(), Some(FileStamp { len: 2, sha256: "ab".into() })), ("a.prj".into(), None)],
+            files: vec![("a.shp".into(), Some(FileStamp { len: 2, sha256: "ab".into() })), ("a.prj".into(), None)],
             every_spelling: true,
         };
         let text = serde_json::to_string(&sync).unwrap();
-        assert_eq!(text, r#"{"files":[["a.geojson",{"len":2,"sha256":"ab"}],["a.prj",null]],"every_spelling":true}"#);
+        assert_eq!(text, r#"{"files":[["a.shp",{"len":2,"sha256":"ab"}],["a.prj",null]],"every_spelling":true}"#);
         assert_eq!(serde_json::from_str::<FileSync>(&text).unwrap(), sync);
         // A record from an older RustGIS has no mark: it reads, and is saved again, without one.
-        let old = r#"{"files":[["a.geojson",{"len":2,"sha256":"ab"}],["a.prj",null]]}"#;
+        let old = r#"{"files":[["a.shp",{"len":2,"sha256":"ab"}],["a.prj",null]]}"#;
         let read = serde_json::from_str::<FileSync>(old).unwrap();
         assert!(!read.every_spelling);
         assert_eq!(serde_json::to_string(&read).unwrap(), old);
+        // Only a Shapefile's record is marked: a GeoJSON file's is saved as before.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.geojson"), "{}").unwrap();
+        std::fs::write(dir.path().join("b.shp"), "x").unwrap();
+        let geojson = FileSync::read(&dir.path().join("a.geojson")).unwrap();
+        assert!(!geojson.every_spelling);
+        assert!(!serde_json::to_string(&geojson).unwrap().contains("every_spelling"));
+        assert!(FileSync::read(&dir.path().join("b.shp")).unwrap().every_spelling);
     }
 }

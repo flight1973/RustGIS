@@ -159,6 +159,14 @@ impl Sidecars {
                         part.push(path.with_file_name(n));
                     }
                 }
+                // A part the listing has no entry for may still be there under bytes the disk
+                // matches otherwise (`Que\u{301}bec.prj` beside `Québec.shp` on macOS, `école.dbf`
+                // beside `ÉCOLE.SHP` on Windows): its spellings are tried before it is taken as
+                // missing.
+                let upper = upper_of(&file);
+                for (ext, part) in found.iter_mut().filter(|(e, part)| *e != "shp" && part.is_empty()) {
+                    probe(&file, ext, upper, &mut Vec::new(), part);
+                }
                 file
             }
             _ => {
@@ -172,22 +180,7 @@ impl Sidecars {
                         seen.push(identity(path, &meta));
                         part.push(path.to_path_buf());
                     }
-                    // Where case is ignored every spelling reaches one file: it is named as the
-                    // `.shp`'s case suggests, the guess nearest the name it has.
-                    let mut spellings = case_spellings(ext);
-                    if upper {
-                        spellings.sort_by_key(|s| !upper_extension(s.as_bytes()));
-                    }
-                    for spelling in spellings {
-                        let p = path.with_extension(&spelling);
-                        let Ok(meta) = p.symlink_metadata() else { continue };
-                        let id = identity(&p, &meta);
-                        if seen.contains(&id) {
-                            continue;
-                        }
-                        seen.push(id);
-                        part.push(p);
-                    }
+                    probe(path, ext, upper, &mut seen, part);
                 }
                 path.to_path_buf()
             }
@@ -310,6 +303,27 @@ impl Sidecars {
             if twice.len() == 1 { "part is" } else { "parts are" },
             twice.join(", ")
         ))
+    }
+}
+
+/// Adds to `part` each spelling of `ext` beside `path` that is there in any form, one per file
+/// (by [`Identity`], with those in `seen` already taken). Where case is ignored every spelling
+/// reaches one file: it is named as the `.shp`'s case suggests (`upper`), the guess nearest the
+/// name it has.
+fn probe(path: &Path, ext: &str, upper: bool, seen: &mut Vec<Identity>, part: &mut Vec<PathBuf>) {
+    let mut spellings = case_spellings(ext);
+    if upper {
+        spellings.sort_by_key(|s| !upper_extension(s.as_bytes()));
+    }
+    for spelling in spellings {
+        let p = path.with_extension(&spelling);
+        let Ok(meta) = p.symlink_metadata() else { continue };
+        let id = identity(&p, &meta);
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        part.push(p);
     }
 }
 
