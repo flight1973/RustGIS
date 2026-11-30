@@ -1632,8 +1632,10 @@ mod tests {
     /// A `.shp` the folder lists under the name it is opened by, beside parts the disk stores in
     /// other bytes (`Qu\u{e9}bec.shp` beside `Que\u{301}bec.prj` and `.cpg` on macOS), is read with
     /// them: a part with no listed entry is looked for by its spellings before it is taken as
-    /// missing. Without them nothing is found, and the reader says nothing of a `.prj`. Skipped
-    /// where the disk tells the two names apart.
+    /// missing. Without them nothing is found, and the reader says nothing of a `.prj`. It runs
+    /// only on a disk that doesn't tell the two forms apart (macOS) and skips elsewhere; the
+    /// Windows path, a part in another non-ASCII case (`école.dbf` beside `ÉCOLE.SHP`), has no
+    /// test.
     #[test]
     fn parts_the_disk_stores_otherwise_beside_a_listed_shp_are_read() {
         let dir = tempfile::tempdir().unwrap();

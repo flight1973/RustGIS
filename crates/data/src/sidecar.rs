@@ -1,8 +1,9 @@
 //! The files that go with a file, in whichever ASCII case the folder spells them. A whole
 //! Shapefile is found once per read, publish or save from one listing of its folder
-//! ([`Sidecars`]), so every reader and writer picks the same file and writes each part back
-//! under the name it has; one file of one extension is found by trying its spellings
-//! ([`find_one`]), without listing the folder.
+//! ([`Sidecars`]), with a part the listing has no entry for looked for by its spellings when the
+//! name isn't ASCII (the disk may store it in other bytes), so every reader and writer picks the
+//! same file and writes each part back under the name it has; one file of one extension is found
+//! by trying its spellings ([`find_one`]), without listing the folder.
 
 use std::path::{Path, PathBuf};
 
@@ -110,7 +111,10 @@ fn identity(path: &Path, meta: &std::fs::Metadata) -> Identity {
 
 impl Sidecars {
     /// The parts of the Shapefile whose `.shp` is at `path` ([`SHAPEFILE`]), named its stem and
-    /// an extension in any ASCII case, from one listing of its folder. Where the folder ignores
+    /// an extension in any ASCII case, from one listing of its folder; a part it has no entry for,
+    /// beside a `.shp` whose stem isn't ASCII, is looked for by its spellings, as the disk may
+    /// store its name in other bytes than the `.shp`'s (decomposed, or in another non-ASCII
+    /// case), and goes by the `.shp`'s spelling then. Where the folder ignores
     /// case, a stem in another case (`roads.shp` for `ROADS.SHP`) names the same files and they
     /// keep the names they have; where it tells cases apart, only the stem as the file has it
     /// counts. When the folder can't be listed or holds more than [`LISTING_LIMIT`] entries,
@@ -162,10 +166,12 @@ impl Sidecars {
                 // A part the listing has no entry for may still be there under bytes the disk
                 // matches otherwise (`Que\u{301}bec.prj` beside `Québec.shp` on macOS, `école.dbf`
                 // beside `ÉCOLE.SHP` on Windows): its spellings are tried before it is taken as
-                // missing.
+                // missing. An ASCII stem needs none: the listing already matched its case.
                 let upper = upper_of(&file);
-                for (ext, part) in found.iter_mut().filter(|(e, part)| *e != "shp" && part.is_empty()) {
-                    probe(&file, ext, upper, &mut Vec::new(), part);
+                if !stem.is_ascii() {
+                    for (ext, part) in found.iter_mut().filter(|(e, part)| *e != "shp" && part.is_empty()) {
+                        probe(&file, ext, upper, &mut Vec::new(), part);
+                    }
                 }
                 file
             }

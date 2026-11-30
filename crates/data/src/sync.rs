@@ -402,7 +402,7 @@ mod native {
         /// it does): for a Shapefile, also that no other spelling of a part's name is there but
         /// one that reaches the same file. `false` whenever something differs or might.
         fn sized_as_recorded(&self, path: &Path) -> bool {
-            let shapefile = self.files.first().is_some_and(|(n, _)| n.to_ascii_lowercase().ends_with(".shp"));
+            let shapefile = shapefile_record(&self.files);
             self.files.iter().all(|(name, was)| {
                 let p = path.with_file_name(name);
                 let sized = match was {
