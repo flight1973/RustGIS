@@ -3113,6 +3113,17 @@ mod tests {
                 assert!(said.iter().all(|n| !n.contains("left out of template")), "{said:?}");
             }
         }
+        // One twin key given (the other twin left out of the defaults): said in the singular.
+        let mut s = Session::new(crate::Project::default());
+        let ds = Dataset::new("t", GeometryType::Point, ["Pop", "pop", "n"].map(|f| Field::new(f, FieldType::Double)).to_vec());
+        let id = s.map_mut().add_dataset(ds);
+        let mark = s.notice_mark();
+        s.run("edit.template", &json!({"layer": id, "name": "T", "defaults": {"POP": 1, "n": 1}})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(
+            said.iter().any(|n| n.starts_with("t: 1 field named the same as another but for case is left out of template T (POP)")),
+            "{said:?}"
+        );
         // Many twins: the first named, the rest counted.
         let mut s = Session::new(crate::Project::default());
         let names: Vec<String> = (0..25).flat_map(|i| [format!("T{i}"), format!("t{i}")]).collect();

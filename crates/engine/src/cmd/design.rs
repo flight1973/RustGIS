@@ -2646,9 +2646,14 @@ fn template(s: &mut Session, p: &Json) -> CmdResult {
         } else {
             shown
         };
+        let key = if twins.len() == 1 {
+            "{layer}: {count} field named the same as another but for case is left out of template {template} ({names}): a template default reads its field by name ignoring case, so it would fill the first"
+        } else {
+            "{layer}: {count} fields named the same but for case are left out of template {template} ({names}): a template default reads its field by name ignoring case, so it would fill the first"
+        };
         s.notify_text(
             NoticeText::format(
-                "{layer}: {count} fields named the same but for case are left out of template {template} ({names}): a template default reads its field by name ignoring case, so it would fill the first",
+                key,
                 [("layer", layer.into()), ("count", twins.len().to_string().into()), ("template", name.into()), ("names", names)],
             ),
             false,
