@@ -70,13 +70,21 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
     let mut refused = REFUSED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     pending.remove(&id);
     refused.remove(&id);
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // Written, refused or failing here, it is no longer a retry that failed.
     if done != Ok(Updated::Busy) {
         FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+        seen.remove(&id);
     }
     match done {
-        // Left to save: tried again once the other copy lets go of the lock.
+        // Left to save: tried again once the other copy lets go of the lock, unless that copy
+        // stores the key meanwhile. What is stored for it now is read without the lock (a write
+        // replaces the file whole): the first time it is left, so a later change here doesn't
+        // take the other copy's value for this one's.
         Ok(Updated::Busy) => {
+            if let Some(stored) = stored_text(path, key) {
+                seen.entry(id.clone()).or_insert(stored);
+            }
             pending.insert(id, value.to_string());
         }
         // Saved: a refusal of the key said before is over, and is said again if one comes back.
@@ -102,6 +110,25 @@ static PENDING: Values = Mutex::new(std::collections::BTreeMap::new());
 /// Values refused because a newer RustGIS stored the key in a form this version can't read:
 /// kept for this session (a read of the setting gives them), never tried again.
 static REFUSED: Values = Mutex::new(std::collections::BTreeMap::new());
+
+/// What each key left to save held when it was first left (`None`: not there): a retry that
+/// finds something else stored, another copy's later write, keeps that and drops this one's.
+static SEEN: Mutex<std::collections::BTreeMap<(PathBuf, String), Option<String>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// What the preferences at `path` hold for `key` as text (`Some(None)`: not there), read without
+/// the lock; none when the file can't be read.
+fn stored_text(path: &Path, key: &str) -> Option<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => parse_preferences(&bytes).ok().map(|map| map.get(key).and_then(Value::as_str).map(str::to_string)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// Says that a setting left to save wasn't, as another copy of RustGIS stored it since.
+fn overtaken_notice(key: &str) -> String {
+    format!("the setting {key} changed here isn't saved: another copy of RustGIS saved it since, so that copy's value is kept")
+}
 
 /// Values left to save whose last retry failed, said once until one is saved.
 static FAILED: Mutex<std::collections::BTreeSet<(PathBuf, String)>> = Mutex::new(std::collections::BTreeSet::new());
@@ -177,12 +204,30 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Resu
             // written meanwhile is never put back with an older one.
             let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             for ((path, key), value) in todo() {
-                let done = update_file(&path, &key, |_| Some(value.clone()));
+                let id = (path.clone(), key.clone());
+                let seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
+                let mut overtaken = false;
+                let done = update_file(&path, &key, |stored| {
+                    // Another copy stored the key since this one left it: its later value stays.
+                    if seen.as_ref().is_some_and(|seen| seen.as_deref() != stored) && stored != Some(value.as_str()) {
+                        overtaken = true;
+                        return None;
+                    }
+                    Some(value.clone())
+                });
                 if done == Ok(Updated::Busy) {
                     busy = true;
                     break;
                 }
-                let id = (path.clone(), key.clone());
+                if done.is_ok() {
+                    SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+                }
+                if overtaken && done == Ok(Updated::Unchanged) {
+                    PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+                    FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+                    said.push(Err(overtaken_notice(&key)));
+                    continue;
+                }
                 // Saved or refused, it is no longer left to save; an error leaves it, to try again.
                 if done.is_ok() {
                     PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
@@ -674,6 +719,31 @@ mod tests {
     /// over a newer one saved since; and a setting a newer RustGIS stored as something other than
     /// text is never written over, the change kept to save and said.
     #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_value_another_copy_stored_since_is_kept_over_one_left_here() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-overtaken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        std::fs::write(&path, r#"{"theme":"light","size":"1"}"#).unwrap();
+        let held = lock(&path).unwrap();
+        // Left here while the other copy saves; changed again here, the first one seen stays.
+        assert_eq!(write_in(&path, "theme", "dark").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "theme", "darker").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "size", "2").unwrap(), Updated::Busy);
+        // The other copy stores the theme meanwhile (as it holds the lock), not the size.
+        std::fs::write(&path, r#"{"theme":"blue","size":"1"}"#).unwrap();
+        drop(held);
+        let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
+        assert!(!left, "{said:?}");
+        assert!(said.iter().any(|s| s.as_ref().is_err_and(|e| e.contains("theme") && e.contains("another copy"))), "{said:?}");
+        let map = read_at(&path).unwrap();
+        assert_eq!(map.get("theme").and_then(Value::as_str), Some("blue"), "the other copy's later value stays");
+        assert_eq!(map.get("size").and_then(Value::as_str), Some("2"), "a key it didn't store is written");
+        assert_eq!(pending_in(&path, "theme"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pending_values_stay_newest_and_newer_settings_are_kept() {
         let dir = std::env::temp_dir().join(format!("rustgis-preferences-pending-order-{}", std::process::id()));
