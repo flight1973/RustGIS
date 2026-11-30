@@ -323,6 +323,20 @@ fn save_sources_at_exit(app: &mut RustGisApp, deadline: web_time::Instant) {
     }
 }
 
+/// At the end of a frame's interface: what a save during it left to save while another copy
+/// saved its preferences (the data sources, from a command the interface ran, and the other
+/// settings) asks for the frame that tries it again, which an idle window wouldn't otherwise
+/// draw: `logic` looked before this frame's panes and commands saved. The same backoff as there,
+/// so a save that keeps failing doesn't wake the window more often.
+pub fn wake_after_ui(app: &mut RustGisApp, ctx: &egui::Context) {
+    if let Some(retry) = retry_in(app) {
+        ctx.request_repaint_after(retry);
+    }
+    if let Some(retry) = retry_prefs(app) {
+        ctx.request_repaint_after(retry);
+    }
+}
+
 /// How soon a data sources save left to do is tried again, if one is: the frame that tries it
 /// is asked for.
 pub fn retry_in(app: &RustGisApp) -> Option<std::time::Duration> {
@@ -799,6 +813,37 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a save left to save asks for the frame that tries it again: a data sources save that
+    /// found another copy saving, as a command run during `ui` leaves one; nothing left, nothing
+    /// asked for.
+    #[test]
+    fn a_data_sources_save_left_asks_for_its_retry() {
+        let services = crate::Services { update_pref: Some(Box::new(|_, _| crate::PrefUpdate::Busy)), ..Default::default() };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        let ctx = egui::Context::default();
+        let wakes = |app: &mut RustGisApp| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| wake_after_ui(app, ui.ctx()));
+            output.textures_delta.clear();
+            ctx.has_requested_repaint()
+        };
+        // A new context asks for its first frames itself.
+        for _ in 0..4 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
+        }
+        save(&mut app);
+        assert!(!wakes(&mut app), "nothing left");
+        app.session.note_source(rustgis_engine::sources::Source {
+            kind: "file".into(),
+            name: "a".into(),
+            address: "/a.csv".into(),
+            extra: serde_json::Value::Null,
+        });
+        save(&mut app);
+        assert!(retry_in(&app).is_some(), "left to save");
+        assert!(wakes(&mut app), "its retry asked for");
+    }
 
     /// A data sources save that finds another copy saving is tried again after a quarter second,
     /// doubling while it stays busy, up to five seconds; a save that happens starts again.
