@@ -175,7 +175,15 @@ fn grid_unguarded(mut wb: Sheets<Cursor<&[u8]>>, sheet: Option<&str>) -> Result<
     if h.saturating_mul(w) > MAX_CELLS {
         return Err(DataError::Format(format!("sheet '{pick}' is too large ({h} × {w} cells)")));
     }
-    let header_at = range.rows().position(|r| r.iter().any(|c| !cell(c).trim().is_empty())).unwrap_or(0);
+    // The first row with anything in it, looking at Cancel on each row passed.
+    let mut header_at = 0;
+    for (i, r) in range.rows().enumerate() {
+        crate::progress::check()?;
+        if r.iter().any(|c| !cell(c).trim().is_empty()) {
+            header_at = i;
+            break;
+        }
+    }
     let dates = (0..w)
         .map(|i| {
             let mut ty = Some(FieldType::Date);
@@ -660,14 +668,15 @@ fn duration(days: f64) -> String {
 fn excel_date(stored: f64, date1904: bool, with_time: bool) -> (String, bool) {
     let serial = stored + if date1904 { DAYS_1900_TO_1904 } else { 0.0 };
     if !serial.is_finite() || !(0.0..3_000_000.0).contains(&serial) {
-        return (serial.to_string(), false);
+        return (stored.to_string(), false);
     }
-    // A time without a day is a serial below 1 as stored, in either date system: 0.5 is noon in
-    // a 1904 workbook too, not 1904-01-01T12:00:00.
-    if (0.0..1.0).contains(&stored) && with_time {
+    // A time without a day is a serial below 1 in the 1900 system. In the 1904 system serial 0 is
+    // 1904-01-01, a real day (ECMA-376 Part 1, §18.17.4.1), and the cell's type here can't tell a
+    // time format from a date one, so it stays a date.
+    if serial < 1.0 && with_time {
         return crate::date::serial_datetime(stored, 0)
             .and_then(|(t, rounded)| t.to_string().split_once('T').map(|(_, clock)| (clock.to_string(), rounded)))
-            .unwrap_or_else(|| (serial.to_string(), false));
+            .unwrap_or_else(|| (stored.to_string(), false));
     }
     // Serial 60 is the 1900 system's fictitious 1900-02-29. Keep that invalid spelling so
     // a typed read reports it instead of silently changing it to a real day.
@@ -677,7 +686,7 @@ fn excel_date(stored: f64, date1904: bool, with_time: bool) -> (String, bool) {
     // The 1904 system's day 0 is 1462 days after the 1900 one's; the 1900 system counts a day that
     // never was, so its days before it are one day later than their count.
     let epoch = -25_569 + if date1904 { DAYS_1900_TO_1904 as i64 } else { i64::from(serial < 60.0) };
-    let Some((t, rounded)) = crate::date::serial_datetime(stored, epoch) else { return (serial.to_string(), false) };
+    let Some((t, rounded)) = crate::date::serial_datetime(stored, epoch) else { return (stored.to_string(), false) };
     (if !with_time || t.is_date() { t.date().to_string() } else { t.to_string() }, rounded)
 }
 
@@ -768,9 +777,9 @@ mod tests {
         assert_eq!(excel_date(0.5, false, true).0, "12:00:00", "a time of day alone");
         assert_eq!(excel_date(0.500_001, false, true).0, "12:00:00.086400", "clock fractions are kept");
         assert_eq!(excel_date(0.0, false, true).0, "00:00:00");
-        // A time alone is one in a 1904 workbook too; a serial from 1 is a day of that system.
-        assert_eq!(excel_date(0.5, true, true).0, "12:00:00", "a time of day alone, 1904 system");
-        assert_eq!(excel_date(0.500_001, true, true).0, "12:00:00.086400");
+        // Day 0 of the 1904 system is a real day, 1904-01-01, not a time alone.
+        assert_eq!(excel_date(0.0, true, false).0, "1904-01-01");
+        assert_eq!(excel_date(0.5, true, true).0, "1904-01-01T12:00:00");
         assert_eq!(excel_date(1.5, true, true).0, "1904-01-02T12:00:00");
         assert_eq!(excel_date(1.5, false, true).0, "1900-01-01T12:00:00");
         assert_eq!(duration(1.5), "36:00:00");
@@ -934,6 +943,30 @@ mod tests {
                 assert_eq!(micros(minute) - micros(0), minute as i64 * 60_000_000, "day {day}, minute {minute}");
             }
         }
+    }
+
+    /// In a 1904 workbook, cells on day 0 (1904-01-01) are dates like any other, so a date column
+    /// stays one; in a 1900 workbook a serial below 1 is a time alone and stays text.
+    #[test]
+    fn day_0_of_a_1904_workbook_is_a_date() {
+        let book = |serials: &[&str], fmt: u32, date1904: bool| {
+            let cells: Vec<String> = serials.iter().map(|s| format!(r#"<c s="0"><v>{s}</v></c>"#)).collect();
+            let mut rows: Vec<Vec<&str>> = vec![vec!["day"]];
+            rows.extend(cells.iter().map(|c| vec![c.as_str()]));
+            let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+            let book = styled_xlsx(&xlsx(&[("Dates", &rows)]), fmt, date1904);
+            read(&book, "dates", None, &CsvOptions::default()).unwrap()
+        };
+        let (ds, report) = book(&["0", "1"], 14, true);
+        assert_eq!(ds.fields[0].ty, FieldType::Date, "{report:?}");
+        assert_eq!(ds.value(0, 0).to_string(), "1904-01-01");
+        let (ds, report) = book(&["0.5", "1.25"], 22, true);
+        assert_eq!(ds.fields[0].ty, FieldType::DateTime, "{report:?}");
+        assert_eq!(ds.value(0, 0).to_string(), "1904-01-01T12:00:00");
+        assert!(report.messages.is_empty(), "{report:?}");
+        let (ds, _) = book(&["0.5"], 22, false);
+        assert_eq!(ds.fields[0].ty, FieldType::Text);
+        assert_eq!(ds.value(0, 0).to_string(), "12:00:00");
     }
 
     /// A workbook of the 1904 date system has no 1900-02-29: its serial 60 is a real day, and its

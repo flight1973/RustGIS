@@ -307,18 +307,27 @@ impl<'de> Deserialize<'de> for DateTime {
 /// so nothing was lost. For a workbook's serial, which a program may compute or write as text;
 /// [`binary_serial_datetime`] for one stored as a binary double.
 pub(crate) fn serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)> {
-    serial_datetime_as(days, epoch, true)
+    serial_datetime_as(days, epoch, Serial::Workbook)
 }
 
 /// As [`serial_datetime`], for a serial stored as a binary double (a File Geodatabase's): it held
-/// more than its microsecond unless it is the f64 nearest it.
+/// more than its microsecond unless it is the f64 nearest it or one a program computes for it
+/// ([`stores_microsecond`]), never decimal text.
 pub(crate) fn binary_serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)> {
-    serial_datetime_as(days, epoch, false)
+    serial_datetime_as(days, epoch, Serial::Binary)
 }
 
-/// [`serial_datetime`]; `workbook` says the serial may have been computed or written as text
-/// ([`stores_microsecond`]), else only the nearest f64 stores a microsecond.
-fn serial_datetime_as(days: f64, epoch: i64, workbook: bool) -> Option<(DateTime, bool)> {
+/// How a serial was stored, for what could have made it ([`stores_microsecond`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Serial {
+    /// A workbook's number: computed, or written as decimal text.
+    Workbook,
+    /// A binary double a program computed (a File Geodatabase's).
+    Binary,
+}
+
+/// [`serial_datetime`], for a serial stored as `kind` says.
+fn serial_datetime_as(days: f64, epoch: i64, kind: Serial) -> Option<(DateTime, bool)> {
     if !days.is_finite() || days.abs() > 4_000_000.0 {
         return None;
     }
@@ -338,7 +347,7 @@ fn serial_datetime_as(days: f64, epoch: i64, workbook: bool) -> Option<(DateTime
     let off = (scaled - rounded) + product_error(fraction, DAY_US as f64, scaled) + lost * DAY_US as f64;
     let part = rounded as i64;
     let micros = day.sort_key().checked_add(part)?;
-    DateTime::local(micros).map(|t| (t, !stores_microsecond(days, whole, part, off, epoch, workbook)))
+    DateTime::local(micros).map(|t| (t, !stores_microsecond(days, whole, part, off, epoch, kind)))
 }
 
 /// Whether `days` is the f64 some common way of storing the time `whole` days and `part`
@@ -351,18 +360,17 @@ fn serial_datetime_as(days: f64, epoch: i64, workbook: bool) -> Option<(DateTime
 ///   `45000 + s / 86400`);
 /// - for a whole millisecond, the milliseconds since 1970 over a day's, plus the epoch's days
 ///   (`unix_ms / 86400000 + 25569`), which rounds at the size of the days since 1970 first;
+/// - for the second nearest it, the seconds since 1970 over an hour's, then a day's hours, plus
+///   the epoch's days (`unix_s / 3600 / 24 + 25569`), which rounds twice on the way;
 /// - the time's decimal text to 15 significant digits, as some programs write a number.
 ///
-/// Only the first applies unless `workbook`: the others are ways a workbook's serial is computed
-/// or written, not how a binary double is stored.
-fn stores_microsecond(days: f64, whole: i64, part: i64, off: f64, epoch: i64, workbook: bool) -> bool {
+/// The last applies only to a [`Serial::Workbook`]: decimal text is how a workbook writes a
+/// number, not how a binary double is stored. The others are ways any program computes one.
+fn stores_microsecond(days: f64, whole: i64, part: i64, off: f64, epoch: i64, kind: Serial) -> bool {
     let size = days.abs();
     let unit = f64::from_bits(size.to_bits() + 1) - size;
     if off.abs() <= unit / 2.0 * DAY_US as f64 {
         return true;
-    }
-    if !workbook {
-        return false;
     }
     if whole as f64 + part as f64 / DAY_US as f64 == days {
         return true;
@@ -373,7 +381,17 @@ fn stores_microsecond(days: f64, whole: i64, part: i64, off: f64, epoch: i64, wo
     {
         return true;
     }
-    i128::from(whole).checked_mul(i128::from(DAY_US)).and_then(|n| n.checked_add(i128::from(part))).and_then(fifteen_digits) == Some(days)
+    // Two roundings can leave it a microsecond from its second, so the nearest second is tried.
+    if let Some(unix_s) =
+        whole.checked_add(epoch).and_then(|d| d.checked_mul(86_400)).and_then(|s| s.checked_add((part + 500_000).div_euclid(1_000_000)))
+        && unix_s as f64 / 3600.0 / 24.0 - epoch as f64 == days
+    {
+        return true;
+    }
+    // Decimal text is how a workbook writes a number; a binary double isn't stored that way.
+    kind == Serial::Workbook
+        && i128::from(whole).checked_mul(i128::from(DAY_US)).and_then(|n| n.checked_add(i128::from(part))).and_then(fifteen_digits)
+            == Some(days)
 }
 
 /// The f64 of `n` microseconds' days written to 15 significant digits (halves away from zero) and
@@ -652,9 +670,9 @@ mod tests {
         }
     }
 
-    /// A binary double (a File Geodatabase's) is judged by the nearest f64 alone: a time to the
-    /// second as the nearest f64 isn't rounded, but one a workbook would excuse (15 digits of
-    /// text, or days plus a fraction rounded on its own) is, when it isn't the nearest.
+    /// A binary double (a File Geodatabase's) isn't stored as decimal text, so 15 digits of text
+    /// aren't excused there; a time a program computes (days plus a fraction, Unix seconds over
+    /// an hour and a day's hours), which needn't be the f64 nearest its second, still is.
     #[test]
     fn a_binary_serial_is_rounded_unless_it_is_the_nearest() {
         for second in [0, 1, 59, 3_600, 86_399] {
@@ -662,6 +680,20 @@ mod tests {
         }
         let finer = 45_000.0 + 0.123_456_789 / 86_400.0;
         assert!(binary_serial_datetime(finer, -25_569).unwrap().1);
+        // Every second of the day as days plus a fraction, and as Unix seconds over an hour and a
+        // day's hours, which aren't all the f64 nearest their second, is no rounding.
+        let mut not_nearest = (0, 0);
+        for day in [1, 3, 45_000, 60_000] {
+            for second in 0..86_400 {
+                let computed = day as f64 + second as f64 / 86_400.0;
+                not_nearest.0 += usize::from(computed != nearest_serial(day, second));
+                assert!(!binary_serial_datetime(computed, -25_569).unwrap().1, "day {day}, second {second}");
+                let unix = ((day - 25_569) * 86_400 + second) as f64 / 3600.0 / 24.0 + 25_569.0;
+                not_nearest.1 += usize::from(unix != nearest_serial(day, second));
+                assert!(!binary_serial_datetime(unix, -25_569).unwrap().1, "day {day}, second {second}, Unix");
+            }
+        }
+        assert!(not_nearest.0 > 0 && not_nearest.1 > 0, "{not_nearest:?}");
         // 45000.123456789 is what 15 digits of text give for 02:57:46.666569: excused in a
         // workbook, rounded in a binary double.
         assert!(!serial_datetime(45_000.123_456_789, -25_569).unwrap().1);

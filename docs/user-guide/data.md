@@ -176,7 +176,11 @@ GPX timestamps or workbook date cells, or converted by Convert Field) are rounde
 microsecond, and a read says how many values it rounded and in which fields. Text typed in, kept in a
 project or compared in a where clause isn't rounded: with more digits than that it isn't a date.
 Floating-point serial dates in workbooks and FileGDB are rounded the same way, with a notice only
-when the serial holds more than a microsecond can say (a whole minute or second isn't reported). A workbook's 1900-02-29 (serial 60, a day
+when the serial holds more than a microsecond can say (a whole minute or second isn't reported).
+A FileGDB serial is a binary number: it counts as holding no more than its microsecond when it is
+the nearest such number to it, or what a program computes for it (days plus the day's fraction,
+or seconds or milliseconds since 1970 turned into days). A workbook's serial may also be the
+number's 15-digit text. A workbook's 1900-02-29 (serial 60, a day
 that never existed) is read as empty and counted, in a column of dates or any other.
 Times without a day stay text; Parquet clocks retain `Z` when declared UTC.
 
