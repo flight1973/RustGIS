@@ -301,18 +301,22 @@ impl<'de> Deserialize<'de> for DateTime {
 
 /// A binary floating-point day count from an epoch, rounded to microseconds. Split whole
 /// days before scaling: scaling an absolute date as f64 loses low time bits in distant years.
-/// The boolean says that the serial held more than its microsecond, for the reader's notice: no
-/// way a program stores that microsecond gives this f64 ([`stores_microsecond`]). A whole-minute
-/// serial such as 45000.1 (02:24:00) isn't exact in binary, but it is the f64 nearest its minute,
-/// so nothing was lost. For a workbook's serial, which a program may compute or write as text;
-/// [`binary_serial_datetime`] for one stored as a binary double.
+/// A serial a known program computes (days plus a fraction, Unix seconds or milliseconds over a
+/// day's) reads as the time it stores, a whole second or millisecond; any other as the nearest
+/// microsecond. The boolean says that the serial held more than its microsecond, for the
+/// reader's notice: no way a program stores that microsecond gives this f64
+/// ([`stores_microsecond`]). A whole-minute serial such as 45000.1 (02:24:00) isn't exact in
+/// binary, but it is the f64 nearest its minute, so nothing was lost. For a workbook's serial,
+/// which a program may compute or write as text; [`binary_serial_datetime`] for one stored as a
+/// binary double.
 pub(crate) fn serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)> {
     serial_datetime_as(days, epoch, Serial::Workbook)
 }
 
-/// As [`serial_datetime`], for a serial stored as a binary double (a File Geodatabase's): it held
-/// more than its microsecond unless it is the f64 nearest it or one a program computes for it
-/// ([`stores_microsecond`]), never decimal text.
+/// As [`serial_datetime`], for a serial stored as a binary double (a File Geodatabase's): one a
+/// known program computes reads as the time it stores (a whole second for Unix seconds), else as
+/// the nearest microsecond; it held more than its microsecond unless it is the f64 nearest it or
+/// one a program computes for it ([`stores_microsecond`]), never decimal text.
 pub(crate) fn binary_serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)> {
     serial_datetime_as(days, epoch, Serial::Binary)
 }
@@ -359,43 +363,51 @@ fn serial_datetime_as(days: f64, epoch: i64, kind: Serial) -> Option<(DateTime, 
 /// The microseconds into day `whole` that `days` stores, when it is the f64 some common way of
 /// storing a time gives (`part` is the microsecond nearest it, and `off` how far `days` is from
 /// that, in microseconds; `epoch` is the day 1970-01-01 is, counted from the serial's day 0,
-/// negated); `None` when it is none of them, so it held more than a microsecond:
-/// - the f64 nearest the time (within half its unit in the last place). From day 65536 (2079) on,
-///   an f64's step is more than a microsecond, so every serial is the nearest to its microsecond
-///   and a loss finer than that can't be seen;
+/// negated); `None` when it is none of them, so it held more than a microsecond. First the ways a
+/// program computes one from a whole second or millisecond, each tried at the one nearest `days`
+/// and giving it exactly (from day 65536, 2079, an f64's step passes a microsecond, so the
+/// nearest microsecond can be several from the second meant):
 /// - the whole days plus the day's fraction, rounded on its own (`DATE() + TIME()`,
 ///   `45000 + s / 86400`);
-/// - for a whole millisecond, the milliseconds since 1970 over a day's, plus the epoch's days
+/// - the milliseconds since 1970 over a day's, plus the epoch's days
 ///   (`unix_ms / 86400000 + 25569`), which rounds at the size of the days since 1970 first;
-/// - for the second nearest it, the seconds since 1970 over an hour's, then a day's hours, plus
-///   the epoch's days (`unix_s / 3600 / 24 + 25569`), which rounds twice on the way and can land
-///   a microsecond from that second: it stores the second;
+/// - the seconds since 1970 over an hour's, then a day's hours, plus the epoch's days
+///   (`unix_s / 3600 / 24 + 25569`), which rounds twice on the way;
+///
+/// then, at the microsecond nearest `days`:
+/// - the f64 nearest the time (within half its unit in the last place). From day 65536 on every
+///   serial is the nearest to its microsecond, and a loss finer than that can't be seen;
+/// - the whole days plus the day's fraction, as above;
 /// - the time's decimal text to 15 significant digits, as some programs write a number.
 ///
 /// The last applies only to a [`Serial::Workbook`]: decimal text is how a workbook writes a
 /// number, not how a binary double is stored. The others are ways any program computes one.
 fn stores_microsecond(days: f64, whole: i64, part: i64, off: f64, epoch: i64, kind: Serial) -> Option<i64> {
+    let days_plus = |p: i64| whole as f64 + p as f64 / DAY_US as f64 == days;
+    let since_1970 = whole.checked_add(epoch);
+    let unix_ms = |p: i64| {
+        p % 1000 == 0
+            && since_1970
+                .and_then(|d| d.checked_mul(86_400_000))
+                .and_then(|ms| ms.checked_add(p / 1000))
+                .is_some_and(|ms| ms as f64 / 86_400_000.0 - epoch as f64 == days)
+    };
+    let unix_s = |p: i64| {
+        p % 1_000_000 == 0
+            && since_1970
+                .and_then(|d| d.checked_mul(86_400))
+                .and_then(|s| s.checked_add(p / 1_000_000))
+                .is_some_and(|s| s as f64 / 3600.0 / 24.0 - epoch as f64 == days)
+    };
+    let second = (part + 500_000).div_euclid(1_000_000).checked_mul(1_000_000);
+    let milli = (part + 500).div_euclid(1000).checked_mul(1000);
+    if let Some(p) = [second, milli].into_iter().flatten().find(|&p| days_plus(p) || unix_ms(p) || unix_s(p)) {
+        return Some(p);
+    }
     let size = days.abs();
     let unit = f64::from_bits(size.to_bits() + 1) - size;
-    if off.abs() <= unit / 2.0 * DAY_US as f64 {
+    if off.abs() <= unit / 2.0 * DAY_US as f64 || days_plus(part) {
         return Some(part);
-    }
-    if whole as f64 + part as f64 / DAY_US as f64 == days {
-        return Some(part);
-    }
-    if part % 1000 == 0
-        && let Some(unix_ms) = whole.checked_add(epoch).and_then(|d| d.checked_mul(86_400_000)).and_then(|ms| ms.checked_add(part / 1000))
-        && unix_ms as f64 / 86_400_000.0 - epoch as f64 == days
-    {
-        return Some(part);
-    }
-    // Two roundings can leave it a microsecond from its second, so the nearest second is tried,
-    // and is the time it stores.
-    let second = (part + 500_000).div_euclid(1_000_000);
-    if let Some(unix_s) = whole.checked_add(epoch).and_then(|d| d.checked_mul(86_400)).and_then(|s| s.checked_add(second))
-        && unix_s as f64 / 3600.0 / 24.0 - epoch as f64 == days
-    {
-        return second.checked_mul(1_000_000);
     }
     // Decimal text is how a workbook writes a number; a binary double isn't stored that way.
     let text = i128::from(whole).checked_mul(i128::from(DAY_US)).and_then(|n| n.checked_add(i128::from(part))).and_then(fifteen_digits);
@@ -692,7 +704,7 @@ mod tests {
         // day's hours, which aren't all the f64 nearest their second, is no rounding.
         // Each reads as the second it was made from, to the microsecond.
         let mut not_nearest = (0, 0);
-        for day in [1, 3, 45_000, 60_000] {
+        for day in [1, 3, 45_000, 60_000, 65_536, 100_000, 2_958_465] {
             let start = binary_serial_datetime(day as f64, -25_569).unwrap().0.micros();
             for second in 0..86_400 {
                 let computed = day as f64 + second as f64 / 86_400.0;
