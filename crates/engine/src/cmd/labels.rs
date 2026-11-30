@@ -5,7 +5,7 @@ use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as A
 use rustgis_geom::Coord;
 use rustgis_map::symbology::{LabelFit, MAX_LABEL_CLASS_NAME, MAX_LABEL_CLASSES, label_class_name};
 use rustgis_map::{
-    LabelBackground, LabelClass, LabelMatcher, LabelPlacement, Labeling, Layer, Renderer, Rgba, SquareSide, SquareTo, Symbol,
+    LabelBackground, LabelClass, LabelGuide, LabelMatcher, LabelPlacement, Labeling, Layer, Renderer, Rgba, SquareSide, SquareTo, Symbol,
 };
 use serde_json::{Value, json};
 
@@ -15,7 +15,7 @@ use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// A number, or a number written as text (as `f` reads a parameter).
-fn number(v: &Value) -> Option<f64> {
+pub(crate) fn number(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).filter(|x: &f64| x.is_finite())
 }
 
@@ -143,14 +143,14 @@ pub fn commands() -> Vec<C> {
                 // A position that isn't a placement name is refused, not dropped for the others (null:
                 // none, as for the other keys).
                 None if p.get("position").is_some_and(|v| !v.is_null()) => return Err("position must be a placement name".into()),
-                None if ["offset", "repeat", "lineOffset", "otherPositions", "showAll", "callout", "to", "side", "fit", "abbreviations"]
+                None if ["offset", "repeat", "lineOffset", "otherPositions", "showAll", "weight", "clearance", "removeDuplicates", "callout", "to", "side", "fit", "abbreviations", "guide"]
                     .iter()
                     .any(|k| p.get(k).is_some()) =>
                 {
                     None
                 }
                 None => {
-                    return Err("position is required (or an offset, a repeat, a lineOffset, otherPositions, showAll, a callout, to, side, fit or abbreviations)".into());
+                    return Err("position is required (or an offset, a repeat, a lineOffset, otherPositions, showAll, a weight, a clearance, removeDuplicates, a callout, to, side, fit, abbreviations or a guide)".into());
                 }
             };
             // Along a line placed curved, the label fitted to the room the line gives (#2265).
@@ -204,6 +204,33 @@ pub fn commands() -> Vec<C> {
             // A distance outside the range is brought within it, and says so once the layer is known.
             let line_offset_asked = line_offset.filter(|d| !rustgis_map::symbology::LABEL_OFFSET.contains(d));
             let line_offset = line_offset.map(rustgis_map::symbology::label_line_offset);
+            // Where labels compete, the heavier class's wins (#2803): 0 to 10, null back to 5. A
+            // number out of range or a fraction is held to a whole one, and says so.
+            let weight = match p.get("weight") {
+                None => None,
+                Some(Value::Null) => Some(f64::from(rustgis_map::symbology::DEFAULT_LABEL_WEIGHT)),
+                Some(v) => Some(number(v).ok_or("weight must be a number from 0 to 10 (null: 5)")?),
+            };
+            let weight_asked = weight.filter(|w| w.fract() != 0.0 || !rustgis_map::symbology::LABEL_WEIGHT.contains(w));
+            let weight = weight.map(rustgis_map::symbology::label_weight);
+            // The room its labels keep free of other labels (#2828): 0 to 100 points, null back to
+            // 2. A number out of range is held to it, and says so.
+            let clearance = match p.get("clearance") {
+                None => None,
+                Some(Value::Null) => Some(f64::from(rustgis_map::symbology::DEFAULT_LABEL_CLEARANCE)),
+                Some(v) => Some(number(v).ok_or("clearance must be a number of points from 0 to 100 (null: 2)")?),
+            };
+            let clearance_asked = clearance.filter(|c| !rustgis_map::symbology::LABEL_CLEARANCE.contains(c));
+            let clearance = clearance.map(rustgis_map::symbology::label_clearance);
+            // Duplicates removed within so far (#2847): 1 to 2000 points, false or null off. A
+            // number out of range is held to it, and says so.
+            let remove_duplicates = match p.get("removeDuplicates") {
+                None => None,
+                Some(Value::Null | Value::Bool(false)) => Some(None),
+                Some(v) => Some(Some(number(v).ok_or("removeDuplicates must be a number of points from 1 to 2000 (false or null: off)")?)),
+            };
+            let duplicates_asked = remove_duplicates.flatten().filter(|d| !rustgis_map::symbology::LABEL_DUPLICATES.contains(d));
+            let remove_duplicates = remove_duplicates.map(|d| d.map(rustgis_map::symbology::label_duplicates));
             // Every label shown, over the others where they crowd.
             let show_all = match p.get("showAll") {
                 None => None,
@@ -248,7 +275,12 @@ pub fn commands() -> Vec<C> {
             // `to: null`: this call takes the line away.
             let clears = matches!(to, Some(None));
             let id = s.layer_id(p)?;
-            let (points, lines) = points_and_lines(s.map().layer(id).ok_or("no such layer")?);
+            let held = held_geometries(s.map().layer(id).ok_or("no such layer")?);
+            let (_, lines, _) = held;
+            let guide = label_guide(s, p, s.map().layer(id).ok_or("no such layer")?)?;
+            // A repeat or line offset given where it does nothing (not along a line), kept for
+            // when the class is placed along one, and said (#2639).
+            let mut unused: Vec<&str> = Vec::new();
             let done = with_labels(s, p, |labels| {
                 let c = class_in(labels, p)?;
                 if let Some(pos) = pos {
@@ -283,8 +315,24 @@ pub fn commands() -> Vec<C> {
                 if let Some(a) = show_all {
                     c.show_all = a;
                 }
+                if let Some(w) = weight {
+                    c.weight = w;
+                }
+                if let Some(r) = clearance {
+                    c.clearance = r;
+                }
+                if let Some(d) = remove_duplicates {
+                    c.remove_duplicates = d;
+                }
                 if let Some(f) = fit {
                     c.fit = f;
+                }
+                if let Some(g) = guide.clone() {
+                    c.guide = g;
+                }
+                // Square to its line or along a guide, not both: the guide would do nothing.
+                if c.guide.is_some() && c.placement == LabelPlacement::Perpendicular && (pos.is_some() || guide.is_some()) {
+                    return Err("a perpendicular label is square to its line, so it takes no guide: guide null, or another position".into());
                 }
                 if let Some(a) = abbreviations.clone() {
                     c.abbreviations = a;
@@ -297,11 +345,29 @@ pub fn commands() -> Vec<C> {
                 }
                 // Asked of the class as this call leaves it, so a position or a repeat given with
                 // it counts. On where it would do nothing is refused; off is taken anywhere.
-                if others == Some(true) && !tries_other_places(points, lines, c) {
-                    return Err("otherPositions is for points, and for lines placed parallel or curved without a repeat".into());
+                if others == Some(true) && !tries_other_places(held, c) {
+                    return Err("otherPositions is for points, for polygons whose labels aren't curved or along a guide, and for lines placed parallel or curved without a repeat".into());
+                }
+                if !(lines && c.placement.along_line()) {
+                    if repeat.is_some_and(|r| r.is_some()) {
+                        unused.push("repeat");
+                    }
+                    if line_offset.is_some_and(|d| d != 0.0) {
+                        unused.push("lineOffset");
+                    }
                 }
                 Ok(())
             })?;
+            if !unused.is_empty() {
+                let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+                s.notify_text(
+                    NoticeText::format(
+                        "{name}: {keys} kept, but it does nothing here: it places only labels along a line (parallel or curved) where the layer has lines",
+                        [("name", name.into()), ("keys", unused.join(" and ").into())],
+                    ),
+                    false,
+                );
+            }
             if let Some(note) = callout_note {
                 s.notify(note, false);
             }
@@ -323,16 +389,67 @@ pub fn commands() -> Vec<C> {
                     false,
                 );
             }
+            if let Some(asked) = weight_asked {
+                let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+                let kept = rustgis_map::symbology::label_weight(asked);
+                let asked = if asked.abs() < 1e6 { asked.to_string() } else { format!("{asked:e}") };
+                s.notify_text(
+                    NoticeText::format(
+                        "{name}: weight {asked} adjusted to {kept} (a label's weight is a whole number from 0 to 10)",
+                        [("name", name.into()), ("asked", asked.into()), ("kept", kept.to_string().into())],
+                    ),
+                    false,
+                );
+            }
+            if let Some(asked) = clearance_asked {
+                let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+                let kept = rustgis_map::symbology::label_clearance(asked);
+                let asked = if asked.abs() < 1e6 { asked.to_string() } else { format!("{asked:e}") };
+                s.notify_text(
+                    NoticeText::format(
+                        "{name}: clearance {asked} adjusted to {kept} (a label's clearance is from 0 to 100 points)",
+                        [("name", name.into()), ("asked", asked.into()), ("kept", kept.to_string().into())],
+                    ),
+                    false,
+                );
+            }
+            if let Some(asked) = duplicates_asked {
+                let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+                let kept = rustgis_map::symbology::label_duplicates(asked);
+                let asked = if asked.abs() < 1e6 { asked.to_string() } else { format!("{asked:e}") };
+                s.notify_text(
+                    NoticeText::format(
+                        "{name}: removeDuplicates {asked} adjusted to {kept} (duplicates are removed within 1 to 2000 points)",
+                        [("name", name.into()), ("asked", asked.into()), ("kept", kept.to_string().into())],
+                    ),
+                    false,
+                );
+            }
             Ok(done)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .inputs(super::Inputs::single_layer)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?, "class"?: name (none: the Default class, by whatever name it has), "position"?: "auto"|"center"|"above"|"below"|"left"|"right"|"aboveRight"|"aboveLeft"|"belowRight"|"belowLeft"|"parallel" (along a line, straight)|"curved" (along a line, following its bends)|"perpendicular" (a point's, square to the nearest line of `to`, starting at the point; none that near: as auto) (required without offset, repeat, lineOffset, otherPositions, showAll, callout, to, side, fit or abbreviations), "to"?: {"layer": a line or polygon layer's name, "within"?: points (1 to 500; 20)} | null, "side"?: "away" (the side of the line the point isn't on; the default)|"left"|"right" (as the line runs), "offset"?: [right, down] points (-200 to 200 each) the label moves from where its position puts it ([0, 0]: none; perpendicular: [out along the normal, down as the text reads]; a label along a line isn't moved), "repeat"?: points (10 to 10000) between a line's labels, spaced out from the one at its middle, at most 32 a line (0 or null: the one at its middle; parallel and curved only), "lineOffset"?: points (-200 to 200) between a line and its label's nearest edge, above the line as the text reads, negative below it (0 or null: on the line; parallel and curved only), "otherPositions"?: bool (a label whose place is taken tries others: a point's round the point, corners first; a line's along the line, nearest its middle first, placed parallel or curved without a repeat; true is refused for any other line label and on polygons), "fit"?: "auto"|"off" (curved along a line: "auto" abbreviates a name that can't follow the line, sets one longer than a third of it on its straightest stretch, and spreads one over labels.style's stretch of a line more than three times its length; "off" or null: as placed), "abbreviations"?: {word: abbreviation} (whole words a fitted label puts short, ignoring case, over the built-in English, Portuguese and Spanish list, as {"Creek": "Cr.", "Córrego": "Cór."}; null or {}: the built-in list alone), "showAll"?: bool (every label drawn, over the others where they crowd), "callout"?: true|false|points (5 to 500: a label crowded off its spot moves to a free one nearby, a line drawn back to its feature at most this long; true keeps its length, or 40; false, 0 or null: none; not labels along a line or with an icon)}"#,
+            r#"{"layer"?, "class"?: name (none: the Default class, by whatever name it has), "position"?: "auto"|"center"|"above"|"below"|"left"|"right"|"aboveRight"|"aboveLeft"|"belowRight"|"belowLeft"|"parallel" (along a line, straight)|"curved" (along a line, following its bends)|"perpendicular" (a point's, square to the nearest line of `to`, starting at the point; none that near: as auto) (required without offset, repeat, lineOffset, otherPositions, showAll, weight, clearance, removeDuplicates, callout, to, side, fit, abbreviations or guide), "to"?: {"layer": a line or polygon layer's name, "within"?: points (1 to 500; 20)} | null, "side"?: "away" (the side of the line the point isn't on; the default)|"left"|"right" (as the line runs), "offset"?: [right, down] points (-200 to 200 each) the label moves from where its position puts it ([0, 0]: none; perpendicular: [out along the normal, down as the text reads]; a label along a line isn't moved), "repeat"?: points (10 to 10000) between a line's labels, spaced out from the one at its middle, at most 32 a line (0 or null: the one at its middle; parallel and curved only), "lineOffset"?: points (-200 to 200) between a line and its label's nearest edge, above the line as the text reads, negative below it (0 or null: on the line; parallel and curved only), "otherPositions"?: bool (a label whose place is taken tries others: a point's round the point, corners first; a line's along the line, nearest its middle first, placed parallel or curved without a repeat; a polygon's goes first where its shape fits best inside it, then where it goes without this; true is refused for any other line label, and on polygons for a curved label or one along a guide), "fit"?: "auto"|"off" (curved along a line: "auto" abbreviates a name that can't follow the line, sets one longer than a third of it on its straightest stretch, and spreads one over labels.style's stretch of a line more than three times its length; "off" or null: as placed), "abbreviations"?: {word: abbreviation} (whole words a fitted label puts short, ignoring case, over the built-in English, Portuguese and Spanish list, as {"Creek": "Cr.", "Córrego": "Cór."}; null or {}: the built-in list alone), "showAll"?: bool (every label drawn, over the others where they crowd), "weight"?: 0 to 10 (where labels compete for a place, the heavier class's wins, whatever its layer's place; equal weights: the layer above, then the class listed first; a fraction rounded; null: 5), "clearance"?: points (0 to 100: the room the class's labels keep free of other labels, two labels keeping both their clearances apart; null: 2), "removeDuplicates"?: points (1 to 2000: a label is left out within this distance of one placed before it for another feature of its layer and class with the same text; a label moved by hand always shows; false or null: off), "callout"?: true|false|points (5 to 500: a label crowded off its spot moves to a free one nearby, a line drawn back to its feature at most this long; true keeps its length, or 40; false, 0 or null: none; not labels along a line or with an icon), "guide"?: {"layer": a line layer's name (as ridge or valley lines; not drawn by this), "field"?: a field both layers have} | null (points and polygons, not perpendicular ones: each label curved along its guide line, the one with the feature's value in field, else the longest in view under the label inside its polygon, or the nearest to its point within the text's width; a feature with none its text fits along is labelled as without a guide; null: none)}"#,
         ),
         // Labels moved by hand (the Move Label tool, as QGIS's): kept by their feature's id.
         C::new("labels.move", "Move Label", "Labeling › Label Placement", |s, p| {
-            let feature = p.get("feature").and_then(Value::as_u64).ok_or("feature is a feature's id")?;
+            // By its id (what a move is kept by) or its row (as read_features gives it, #3391).
+            let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+            let by_id = given("feature").map(|v| v.as_u64().ok_or("feature is a feature's id")).transpose()?;
+            let row = given("row")
+                .map(|v| v.as_u64().and_then(|r| usize::try_from(r).ok()).ok_or("row is a row number, as read_features gives it"))
+                .transpose()?;
+            let feature = match (by_id, row) {
+                (Some(_), Some(_)) => return Err("give feature (a feature's id) or row, not both".into()),
+                (None, None) => return Err("feature is a feature's id, or row a row number (as read_features gives it)".into()),
+                (Some(f), None) => f,
+                (None, Some(r)) => s
+                    .layer_id(p)
+                    .ok()
+                    .and_then(|id| s.map().layer(id)?.dataset.features.row(r).map(|f| f.id()))
+                    .ok_or_else(|| format!("row {r} is not one of the layer's loaded rows"))?,
+            };
             let to = match p.get("to") {
                 None => return Err("to is [x, y] (longitude, latitude), or null to put it back".into()),
                 Some(Value::Null) => None,
@@ -355,7 +472,7 @@ pub fn commands() -> Vec<C> {
                 .filter(|l| l.labels.in_order().any(|c| c.moved.len() >= rustgis_map::symbology::MAX_MOVED_LABELS))
                 .map(|l| l.dataset.features.iter().map(|f| f.id).collect());
             let mut pruned = 0usize;
-            let r = with_labels(s, p, |labels| {
+            with_labels(s, p, |labels| {
                 let c = class_in(labels, p)?;
                 if let Some(live) = &live
                     && c.moved.len() >= rustgis_map::symbology::MAX_MOVED_LABELS
@@ -387,13 +504,17 @@ pub fn commands() -> Vec<C> {
                     false,
                 );
             }
+            let (label, hidden) = moved_label(s, p, feature);
+            if let Some(said) = hidden.filter(|_| to.is_some()) {
+                s.notify(said, false);
+            }
             // Locked, the labels are locked again where they are placed next (`with_labels`: the
             // moves changed), as the one moved may not have been placed when the lock was taken.
-            Ok(r)
+            Ok(json!({"feature": feature, "label": label}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .inputs(super::Inputs::single_layer)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "class"?: name (none: the Default class), "feature": the feature's id, "to": [x, y] (longitude, latitude: where the label's text is centred) | null (back where its class puts it)}"#),
+        .params(r#"{"layer"?, "class"?: name (none: the Default class), "feature"?: the feature's id (read_features's _id), "row"?: its row (read_features's _row; one of feature or row), "to": [x, y] (longitude, latitude: where the label's text is centred) | null (back where its class puts it); answers with the feature's id and its label's text (its class's text expression, else its field), and says when the definition query or the class's where leaves the feature out}"#),
         C::new("labels.resetMoved", "Reset Moved", "Labeling › Label Placement", |s, p| {
             let all = match p.get("all") {
                 None | Some(Value::Null) => false,
@@ -497,10 +618,10 @@ pub fn commands() -> Vec<C> {
     ]
 }
 
-/// Whether the layer holds points and lines: declared so, or among its features, as the renderer
+/// Whether the layer holds points, lines and polygons: declared so, or among its features, as the renderer
 /// goes by each feature's geometry.
-fn points_and_lines(l: &Layer) -> (bool, bool) {
-    (l.has_geometry(GeometryType::Point), l.has_geometry(GeometryType::Polyline))
+fn held_geometries(l: &Layer) -> (bool, bool, bool) {
+    (l.has_geometry(GeometryType::Point), l.has_geometry(GeometryType::Polyline), l.has_geometry(GeometryType::Polygon))
 }
 
 /// `labels.placement`'s `to`: the line or polygon layer a perpendicular label is square to, by
@@ -524,11 +645,52 @@ fn square_to(s: &Session, p: &Value) -> Result<Option<Option<SquareTo>>, String>
     Ok(Some(Some(SquareTo { layer: layer.name.clone(), within, side: Default::default() })))
 }
 
-/// Whether a class on a layer holding these has other places to try when its label's own is taken:
-/// round a point at any position (#1011), or along a line for a label at its middle (#1187). Each
+/// `labels.placement`'s `guide` (#2262): the line layer a point's or polygon's label is curved
+/// along, by name, and the field both layers have that matches a feature to its line; null clears
+/// it, none leaves it.
+fn label_guide(s: &Session, p: &Value, labelled: &Layer) -> Result<Option<Option<LabelGuide>>, String> {
+    let g = match p.get("guide") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(v) => v,
+    };
+    if !labelled.has_geometry(GeometryType::Point) && !labelled.has_geometry(GeometryType::Polygon) {
+        return Err("guide is for point and polygon labels (a line's label follows its own line: position \"curved\")".into());
+    }
+    let name = g.get("layer").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
+    let name = name.ok_or("guide is {\"layer\": a line layer's name, \"field\"?: a field both layers have}")?;
+    let layer = s.map().layer_by_name(name).ok_or_else(|| format!("no layer named '{name}'"))?;
+    if !layer.has_geometry(GeometryType::Polyline) {
+        return Err(format!("'{name}' has no lines to guide labels along"));
+    }
+    // Only a window of it at hand, a view's worth: labels couldn't follow the lines out of it.
+    if layer.source.is_some() {
+        return Err(format!(
+            "'{name}' is read in place from its file, a view at a time: Load All Features (layer.loadAll) before guiding labels along it"
+        ));
+    }
+    let field = match g.get("field") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(f)) if f.trim().is_empty() => None,
+        Some(Value::String(f)) => {
+            for l in [layer, labelled] {
+                if l.dataset.field_index(f).is_none() {
+                    return Err(format!("guide field '{f}' isn't a field of '{}'", l.name));
+                }
+            }
+            Some(f.clone())
+        }
+        Some(_) => return Err("guide's field is a field's name, or null for none".into()),
+    };
+    Ok(Some(Some(LabelGuide { layer: layer.name.clone(), field })))
+}
+
+/// Whether a class on a layer holding these (points, lines, polygons) has other places to try when
+/// its label's own is taken: round a point at any position (#1011), along a line for a label at its
+/// middle (#1187), or inside a polygon for a label neither curved nor along a guide (#3268). Each
 /// repeat is already a place of its own, so repeats get none.
-fn tries_other_places(points: bool, lines: bool, c: &LabelClass) -> bool {
-    points || (lines && c.placement.along_line() && c.repeat.is_none())
+fn tries_other_places((points, lines, polygons): (bool, bool, bool), c: &LabelClass) -> bool {
+    points || (lines && c.placement.along_line() && c.repeat.is_none()) || (polygons && c.places_inside_polygons())
 }
 
 /// `labels.by`: sets a label class's expressions, each checked against the layer's fields.
@@ -584,6 +746,46 @@ pub(crate) fn with_class(s: &mut Session, p: &Value, f: impl FnOnce(&mut LabelCl
     })
 }
 
+/// For a label moved (#3391): its text, as its class's text expression or field gives it (null
+/// where the feature isn't loaded or has none), and a notice when the map doesn't draw it there.
+fn moved_label(s: &Session, p: &Value, feature: u64) -> (Option<String>, Option<String>) {
+    let Some(l) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)) else { return (None, None) };
+    let ds = &l.dataset;
+    let Some(row) = ds.features.rows().position(|f| f.id() == feature) else { return (None, None) };
+    let class = match class_param(p, "class") {
+        Ok(Some(n)) => l.labels.class(n),
+        _ => Some(&l.labels.default),
+    };
+    // As the map draws it (and `convert` takes it): a text expression first, else the field.
+    let by_text = class.and_then(|c| rustgis_map::label_by::LabelExprs::new(&c.by, ds, Some(s.map().scale()))).filter(|e| e.has_text());
+    let label = match by_text.and_then(|e| e.text(ds, row)) {
+        Some(text) => text,
+        None => class
+            .and_then(|c| ds.fields.iter().position(|f| f.name == c.field))
+            .map(|fi| ds.features.value(row, fi))
+            .filter(|v| !v.is_null())
+            .map(ToString::to_string),
+    };
+    let env = rustgis_data::query::Env::default();
+    // A definition query that doesn't read draws every feature (`Layer::query_rows`).
+    let query = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds).ok();
+    let why = if query.is_some_and(|q| q.is_filtered() && !q.matches(ds, row, &env)) {
+        Some(format!("feature {feature} isn't drawn (the definition query leaves it out); its label is moved but won't show"))
+    } else {
+        // The class's where hides its label only: the feature, and other classes' labels, still draw.
+        let hidden = |why: String| format!("the label of feature {feature} won't show ({why}); it is moved all the same");
+        class.and_then(|c| match c.query(ds) {
+            None => Some(hidden(format!("label class {}'s where doesn't read", c.name))),
+            // At the map's scale, as `LabelMatcher` reads it (`@map_scale`).
+            Some(Some(e)) if !rustgis_data::query::matches(&e, ds, row, &env.at_scale(Some(s.map().scale()))) => {
+                Some(hidden(format!("label class {}'s where leaves it out", c.name)))
+            }
+            Some(_) => None,
+        })
+    };
+    (label, why)
+}
+
 /// The label class `p` names (`"class"`; Default when none).
 pub(crate) fn class_in<'a>(labels: &'a mut Labeling, p: &Value) -> Result<&'a mut LabelClass, String> {
     match class_param(p, "class")? {
@@ -635,15 +837,24 @@ pub(crate) fn lock_holds(l: &Layer, b: &Labeling) -> bool {
 
 /// Whether the layer's classes and those of `b` (listed alike) put their labels in the same places.
 /// A lock names the place round its point or along its line a label took by its number among its
-/// class's (#1011, #1187), so another position, or trying the others turned on or off, locks the
+/// class's (#1011, #1187, #3268), so another position, or trying the others turned on or off, locks the
 /// labels again; with no class trying them a new position keeps the lock, as before. The flag only
 /// counts where it has an effect: kept on a line's class at a position off the line, or with a
-/// repeat, it does nothing ([`tries_other_places`]).
+/// repeat, it does nothing ([`tries_other_places`]). Along a line, off it, each place is tried on
+/// both sides, the label's own first: its number says which, so the other side, or a distance
+/// where there was none, locks the labels again too; another distance on the same side doesn't.
 fn same_places(l: &Layer, b: &Labeling) -> bool {
-    let (points, lines) = points_and_lines(l);
+    let held = held_geometries(l);
+    let (_, lines, _) = held;
     let classes = |labels: &Labeling| {
-        let tries = |c: &LabelClass| c.other_positions && tries_other_places(points, lines, c);
-        labels.classes.iter().chain([&labels.default]).map(|c| (c.placement, tries(c), c.repeat.is_some())).collect::<Vec<_>>()
+        let tries = |c: &LabelClass| c.other_positions && tries_other_places(held, c);
+        // -1 below, 1 above, 0 on the line (-0.0 too).
+        let side = |c: &LabelClass| {
+            if lines && c.placement.along_line() { i8::from(c.line_offset > 0.0) - i8::from(c.line_offset < 0.0) } else { 0 }
+        };
+        // A repeat counts only along a line, where it places labels.
+        let repeats = |c: &LabelClass| lines && c.placement.along_line() && c.repeat.is_some();
+        labels.classes.iter().chain([&labels.default]).map(|c| (c.placement, tries(c), repeats(c), side(c))).collect::<Vec<_>>()
     };
     classes(&l.labels).into_iter().zip(classes(b)).all(|(x, y)| x == y || !(x.1 || y.1))
 }
@@ -813,8 +1024,10 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Its features, all of them: a copy of a layer read in place holds those of its whole source.
     let whole = if s.map().layer(id).ok_or("no such layer")?.is_streamed() {
-        let (ds, unread) = super::whole::take_or_read(s, id)?;
+        let (mut ds, unread) = super::whole::take_or_read(s, id)?;
         let mut copy = s.map().layer(id).ok_or("no such layer")?.clone();
+        // Shown on the map as the live layer is, for moved labels' places (Dataset::shown_in).
+        ds.shown_in = copy.dataset.shown_in;
         copy.dataset = ds;
         copy.source = None;
         Some((copy, unread))
@@ -866,36 +1079,105 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         GeometryType::Point,
         out_fields,
     );
+    // Made in the labelled layer's own coordinates when it holds them in a projected system, as
+    // the analysis tools work in it (rustgis_analysis::works_in): a label point found there, as a
+    // map in that system draws it (#2032 C2e-5). Else made in longitude/latitude, then held as the
+    // labelled layer is (Dataset::hold_as).
+    let system = (l.dataset.coord_crs(), l.dataset.crs);
+    let own = rustgis_analysis::works_in(system.0);
     let mut moved = Vec::new();
-    for (row, ft) in l.dataset.features.iter().enumerate() {
+    let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
+    // A moved label's place, kept in longitude/latitude, in the layer's own system.
+    let to_own = if own { Some(rustgis_data::raster::Crs::LonLat.to(system.0).map_err(|e| format!("{}: {e}", l.name))?) } else { None };
+    // A moved label is drawn where the map puts its place, by the direct operation into the
+    // map's system when there is one (Dataset::shown_through): its annotation is put at the
+    // layer's coordinates the map draws there, given in longitude/latitude through WGS 84 as
+    // hold_as reads them back.
+    let shown = match l.dataset.shown_through() {
+        Some(_) => Some(l.dataset.shown_from_lonlat().map_err(|e| format!("{}: {e}", l.name))?),
+        None => None,
+    };
+    // Those the map's way doesn't reach are put through WGS 84, and said; in the layer's own
+    // system, those WGS 84 can't put there either are left at their feature's label point, and
+    // said.
+    let astray = std::cell::Cell::new(0usize);
+    let unplaced = std::cell::Cell::new(0usize);
+    // Features left without annotation, a place of theirs having none in longitude/latitude.
+    let mut unplaced_features = 0usize;
+    // `None` for one left at its feature's label point, which isn't moved there any more.
+    let put_at = |[x, y]: [f64; 2]| -> Option<Coord> {
+        let c = Coord::new(x, y);
+        let by_map = shown.as_ref().map(|back| back.point(c).filter(|c| c.is_finite()));
+        let Some(to_own) = &to_own else {
+            return Some(match by_map {
+                None => c,
+                Some(own) => own.and_then(|own| to.point(own)).filter(|l| l.is_finite()).unwrap_or_else(|| {
+                    astray.set(astray.get() + 1);
+                    c
+                }),
+            });
+        };
+        match by_map {
+            Some(Some(own)) => Some(own),
+            by_map => match to_own.point(c).filter(|c| c.is_finite()) {
+                Some(own) => {
+                    astray.set(astray.get() + usize::from(by_map.is_some()));
+                    Some(own)
+                }
+                None => {
+                    unplaced.set(unplaced.get() + 1);
+                    None
+                }
+            },
+        }
+    };
+    // A class's label text for a row, and whether it was cut: `None` when it gives none (no
+    // expression or field, an expression with no value, a null field), so no label is made.
+    let text_of = |i: usize, row: usize| -> Option<(String, bool)> {
+        match by_text(i).and_then(|e| e.text_cut(&l.dataset, row)) {
+            Some(Some((t, was_cut))) => Some((t, was_cut)),
+            Some(None) => None,
+            None => {
+                let fi = fields.get(i).copied().flatten()?;
+                let v = l.dataset.value(row, fi);
+                (!v.is_null()).then(|| (v.to_string(), false))
+            }
+        }
+    };
+    for (row, ft) in l.dataset.features.rows().enumerate() {
         if rows.get(row) != Some(&true) {
             continue;
         }
-        let Some(at) = ft.geometry.as_ref().and_then(Geometry::label_point) else { continue };
+        // In the system the annotation layer is made in (above).
+        let Some(g) = ft.geometry() else { continue };
+        // One with a place that can't be given in longitude/latitude, which the map doesn't
+        // draw either, becomes no annotation, and is said.
+        let g = if own {
+            std::borrow::Cow::Borrowed(g)
+        } else if let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) {
+            g
+        } else {
+            // Counted only when it has a label to convert: a visible class giving it text.
+            unplaced_features += usize::from(matcher.classes_of(&l.dataset, row).any(|(i, c)| c.visible && text_of(i, row).is_some()));
+            continue;
+        };
+        let Some(at) = g.label_point() else { continue };
         for (i, class) in matcher.classes_of(&l.dataset, row).filter(|(_, c)| c.visible) {
-            let text = match by_text(i).and_then(|e| e.text_cut(&l.dataset, row)) {
-                Some(Some((t, was_cut))) => {
-                    cut += usize::from(was_cut);
-                    t
-                }
-                Some(None) => continue,
-                None => {
-                    let Some(fi) = fields.get(i).copied().flatten() else { continue };
-                    let v = l.dataset.value(row, fi);
-                    if v.is_null() {
-                        continue;
-                    }
-                    v.to_string()
-                }
-            };
+            let Some((text, was_cut)) = text_of(i, row) else { continue };
+            cut += usize::from(was_cut);
             let mut attrs = vec![Attr::Text(text)];
             if classes {
                 attrs.push(Attr::Text(class.name.clone()));
             }
             // A label moved by hand becomes an annotation where it was put, and stays moved there
             // (its class's offset leaves it).
-            let put = class.moved_to(ft.id);
-            let at = put.map_or(at, |[x, y]| Coord::new(x, y));
+            // One that can't be placed in the layer's own system stays at its label point, and
+            // isn't moved in the annotation's labels either.
+            let moved_to = class.moved_to(ft.id());
+            let (put, at) = match moved_to.map(|put| (put, put_at(put))) {
+                Some((put, Some(placed))) => (Some(put), placed),
+                Some((_, None)) | None => (None, at),
+            };
             let e = exprs.get(i).and_then(Option::as_ref);
             let number = |v: Option<f32>| v.map_or(Attr::Null, |v| Attr::Float(f64::from(v)));
             if by_size {
@@ -906,11 +1188,11 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 attrs.push(c.map_or(Attr::Null, |c| Attr::Text(format!("{},{},{},{}", c.r(), c.g(), c.b(), c.a()))));
             }
             if by_angle {
-                let turns = class.by.angle.is_some() && !along(class, ft.geometry.as_ref());
+                let turns = class.by.angle.is_some() && !along(class, ft.geometry());
                 attrs.push(number(e.filter(|_| turns).and_then(|e| e.angle(&l.dataset, row))));
             }
             ds.push(Some(Geometry::Point(at)), attrs);
-            let flat = put.is_none() && along(class, ft.geometry.as_ref());
+            let flat = moved_to.is_none() && along(class, ft.geometry());
             flattened += usize::from(flat);
             repeated += usize::from(flat && class.repeat.is_some());
             if let (Some(put), Some(new)) = (put, ds.features.last()) {
@@ -919,9 +1201,20 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     if ds.features.is_empty() {
+        if unplaced_features > 0 {
+            return Err(format!(
+                "the layer has no labels to convert: {unplaced_features} feature(s) have a place that can't be given in longitude/latitude"
+            ));
+        }
         return Err("the layer has no labels to convert".into());
     }
     let n = ds.features.len();
+    let unplaced_features_note = (unplaced_features > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} feature(s) of {layer} have a place that can't be given in longitude/latitude, so their labels aren't converted",
+            [("name", ds.name.clone().into()), ("n", unplaced_features.to_string().into()), ("layer", l.name.clone().into())],
+        )
+    });
     let flattened_note = (flattened > 0).then(|| {
         NoticeText::format(
             "{name}: {n} label(s) along lines made upright points at their lines' middle vertex, no longer laid along the line",
@@ -932,6 +1225,18 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         NoticeText::format(
             "{name}: {n} label(s) whose class repeats along lines converted once each",
             [("name", ds.name.clone().into()), ("n", repeated.to_string().into())],
+        )
+    });
+    let astray_note = (astray.get() > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} moved label(s) the map's own conversion doesn't reach put through WGS 84, which may be some decimetres from where they were drawn",
+            [("name", ds.name.clone().into()), ("n", astray.get().to_string().into())],
+        )
+    });
+    let unplaced_note = (unplaced.get() > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} moved label(s) that can't be placed in {system} became annotation at their feature's label point",
+            [("name", ds.name.clone().into()), ("n", unplaced.get().to_string().into()), ("system", system.0.label().into())],
         )
     });
     let cut_note = (cut > 0).then(|| {
@@ -972,6 +1277,12 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         labels.classes.get_mut(class).unwrap_or(&mut labels.default).move_label(id, Some(at));
     }
     let (min_scale, max_scale) = (l.min_scale, l.max_scale);
+    // Before the labelled layer changes, so a cancel leaves it as it was.
+    if own {
+        (ds.held_in, ds.crs) = system;
+    } else {
+        super::workflows::hold_as(s, &mut ds, system)?;
+    }
     if let Some(src) = s.map_mut().layer_mut(id) {
         src.labels.enabled = false;
     }
@@ -984,11 +1295,15 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         a.min_scale = min_scale;
         a.max_scale = max_scale;
     }
+    // Text cut, and labels of features it can't place, are lost from the annotation.
     if let Some(note) = cut_note {
-        s.notify(note, false);
+        s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
     }
-    for note in [flattened_note, repeated_note].into_iter().flatten() {
+    for note in [flattened_note, repeated_note, astray_note, unplaced_note].into_iter().flatten() {
         s.notify_text(note, false);
+    }
+    if let Some(note) = unplaced_features_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, note);
     }
     if let Some((_, unread)) = &whole {
         unread.say(s);

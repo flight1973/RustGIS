@@ -218,6 +218,22 @@ fn assistant_note_translations_are_real_when_available() {
     }
 }
 
+/// Provider preset descriptions reach `tl!` as variables, so no literal flags them: when a catalog
+/// has one, it is a translation, not the English kept. Labels are left out: most are product
+/// names (Google Gemini, OpenRouter), which stay in English.
+#[test]
+fn assistant_preset_translations_are_real_when_available() {
+    for l in &LANGUAGES[1..] {
+        let (m, _) = parse(l.source);
+        for preset in rustgis_assistant::provider::PRESETS {
+            let key = preset.description;
+            if let Some(tr) = m.get(key) {
+                assert_ne!(tr, key, "{}: {key:?} isn't translated", l.code);
+            }
+        }
+    }
+}
+
 #[test]
 fn skills_controls_are_in_every_catalog() {
     let keys = [
@@ -365,6 +381,7 @@ fn context_lookup_fallback_macros_and_formatted_values() {
         script: Script::Alphabetic,
         source: "Open\tDefault\nverb\tOpen\tÖffnen\nstate\tOpen\tOffen\ncount\t{n} open\t{n} offen\nrtl\tOpen\tباز RustGIS\n",
         catalog: OnceLock::new(),
+        letters: OnceLock::new(),
         visual: OnceLock::new(),
     };
     let lang = Lang(&INFO);
@@ -384,4 +401,16 @@ fn context_lookup_fallback_macros_and_formatted_values() {
     });
     set_current(previous);
     result.unwrap();
+}
+
+/// Script marks, punctuation and numerals are required even when they are not alphabetic.
+#[test]
+fn catalog_coverage_keeps_script_marks_punctuation_and_numerals() {
+    for (code, marks) in [("bn", "়্।০"), ("lo", "່້໊໋໌ໍ"), ("fa", "ًِٔ،؛؟۰")] {
+        let lang = Lang::from_code(code).unwrap();
+        for mark in marks.chars() {
+            assert!(lang.0.source.contains(mark), "{code}: fixture mark is not in this catalog");
+            assert!(lang.letters().contains(&mark), "{code}: omitted U+{:04X}", u32::from(mark));
+        }
+    }
 }

@@ -16,6 +16,8 @@ pub struct Route {
     pub rows: Vec<usize>,
     /// Segments omitted because an endpoint has non-finite coordinates or an invalid latitude.
     pub skipped_segments: usize,
+    /// Lines closed because their cost times a segment's length is past the largest number.
+    pub overflowing: usize,
 }
 
 #[derive(PartialEq)]
@@ -28,7 +30,7 @@ impl PartialOrd for State {
 }
 impl Ord for State {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        o.0.partial_cmp(&self.0).unwrap_or(std::cmp::Ordering::Equal)
+        o.0.total_cmp(&self.0)
     }
 }
 
@@ -46,13 +48,47 @@ struct Network {
     adj: Vec<Vec<Edge>>,
     segs: Vec<Segment>,
     skipped_segments: usize,
+    /// Lines whose cost times a segment's length is past the largest number: closed, as a
+    /// search would never take an edge of infinite cost.
+    overflowing: usize,
+}
+
+/// Whether a segment of a line in `parts` costs no finite number at `weight` a metre. Segments
+/// left out for their coordinates don't count. It looks at Cancel as `build` does, every 4096
+/// segments measured.
+fn cost_overflows(parts: &[Vec<Coord>], weight: f64, pace: &mut crate::control::Pace) -> Result<bool, String> {
+    // No segment is longer than half the Earth's circumference: a weight finite at that length
+    // is finite on every segment, so the segments are measured only past it.
+    if (weight * 2.1e7).is_finite() {
+        return Ok(false);
+    }
+    for w in parts.iter().flat_map(|part| part.windows(2)) {
+        if pace.stop(4096) {
+            return Err(crate::control::Cancelled.into());
+        }
+        if let (Some(a), Some(b)) = (w.first(), w.get(1))
+            && a.is_finite()
+            && b.is_finite()
+            && a.y.abs() <= 90.0
+            && b.y.abs() <= 90.0
+            && !(wgs84_distance_m(*a, *b) * weight).is_finite()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Network {
-    /// Builds edges in source order, preserving shortest-path tie breaking and arithmetic.
+    /// Builds edges in source order, preserving shortest-path tie breaking and arithmetic. In
+    /// longitude/latitude: a layer held in another system has each line given there as it is read
+    /// (no copy of the layer); the segments of one with a place that has none there are left out,
+    /// counted as segments with invalid coordinates.
     fn build(ds: &Dataset, rows: &[usize], cost_field: Option<usize>) -> Result<Self, String> {
-        let route_error = |reason, skipped| route_error(ds, reason, skipped);
+        let to = ds.lonlat_conversion()?;
+        let route_error = |reason, skipped, overflowing| route_error(ds, reason, skipped, overflowing);
         let mut skipped_segments = 0;
+        let mut overflowing = 0;
         let mut ids: HashMap<(i64, i64), usize> = HashMap::new();
         let mut nodes: Vec<Coord> = Vec::new();
         let mut adj: Vec<Vec<Edge>> = Vec::new();
@@ -69,7 +105,7 @@ impl Network {
         for (i, r) in rows.iter().enumerate() {
             crate::control::check()?;
             crate::control::reached(i);
-            let Some(Geometry::Line(parts)) = ds.features.get(*r).and_then(|f| f.geometry.as_ref()) else { continue };
+            let Some(line @ Geometry::Line(held)) = ds.features.get(*r).and_then(|f| f.geometry.as_ref()) else { continue };
             // A cost multiplies each edge's length; no value means 1, and zero or less closes the
             // line (impassable).
             let weight = match cost_field.map(|fi| ds.value(*r, fi).as_f64()) {
@@ -77,6 +113,15 @@ impl Network {
                 Some(Some(_)) => continue,
                 _ => 1.0,
             };
+            let Some(line) = Dataset::converted_to_lonlat(&to, line) else {
+                skipped_segments += held.iter().map(|part| part.len().saturating_sub(1)).sum::<usize>();
+                continue;
+            };
+            let Geometry::Line(parts) = &*line else { continue };
+            if cost_overflows(parts, weight, &mut pace)? {
+                overflowing += 1;
+                continue;
+            }
             for part in parts {
                 for w in part.windows(2) {
                     if pace.stop(4096) {
@@ -100,16 +145,16 @@ impl Network {
                     segs.push((ia, ib, weight, *r));
                     // Checked per segment, so one huge feature can't grow the network unbounded.
                     if segs.len() > 10_000_000 || nodes.len() > 5_000_000 {
-                        return Err(route_error("the network is too large".into(), skipped_segments));
+                        return Err(route_error("the network is too large".into(), skipped_segments, overflowing));
                     }
                 }
             }
         }
         if segs.is_empty() && skipped_segments > 0 {
-            return Err(route_error("no usable network remains".into(), skipped_segments));
+            return Err(route_error("no usable network remains".into(), skipped_segments, overflowing));
         }
         crate::control::finish();
-        Ok(Self { nodes, adj, segs, skipped_segments })
+        Ok(Self { nodes, adj, segs, skipped_segments, overflowing })
     }
 
     /// Heap storage retained by the cache, including spare capacity in every adjacency list.
@@ -127,6 +172,10 @@ const GRAPH_CACHE_BYTES: usize = 256 << 20;
 
 struct CachedNetwork {
     features: Weak<Vec<Feature>>,
+    /// The system the rows held their coordinates in, and the datum grids there were, when the
+    /// graph was built: a relabel (Define Projection keeps the rows) or a grid downloaded since
+    /// gives another graph from the same rows.
+    held: (rustgis_data::raster::Crs, u64),
     rows: Vec<usize>,
     cost_field: Option<usize>,
     graph: Arc<Network>,
@@ -136,36 +185,62 @@ static NETWORK: Mutex<Option<CachedNetwork>> = Mutex::new(None);
 
 /// Reuses one bounded graph across calls and workers, without retaining the source features.
 /// Mutable feature access invalidates the weak allocation identity, including in-place edits.
+/// The graph is in longitude/latitude, each line given there as it is built when `ds` holds its
+/// coordinates in another system ([`Network::build`]), and kept under `ds` as it holds them, so a
+/// layer in a projected system isn't converted again while its graph is kept (#2032 C2e-5).
 fn network_for(
     cache: &Mutex<Option<CachedNetwork>>,
     ds: &Dataset,
     rows: &[usize],
     cost_field: Option<usize>,
 ) -> Result<Arc<Network>, String> {
+    network_keyed(cache, ds, rows, cost_field, || Network::build(ds, rows, cost_field))
+}
+
+/// [`network_for`] kept under `ds`'s rows as it holds them (its system, and the datum grids
+/// there are), the rows the graph stands for, and built by `build` only when the one kept isn't
+/// theirs.
+fn network_keyed(
+    cache: &Mutex<Option<CachedNetwork>>,
+    ds: &Dataset,
+    rows: &[usize],
+    cost_field: Option<usize>,
+    build: impl FnOnce() -> Result<Network, String>,
+) -> Result<Arc<Network>, String> {
     crate::control::check()?;
     let features = ds.features.allocation_key();
+    let held = (ds.coord_crs(), rustgis_data::raster::crs::grid_generation());
     {
         let cached = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cached.as_ref().filter(|c| c.features.ptr_eq(&features) && c.rows == rows && c.cost_field == cost_field) {
+        if let Some(cached) =
+            cached.as_ref().filter(|c| c.features.ptr_eq(&features) && c.held == held && c.rows == rows && c.cost_field == cost_field)
+        {
             return Ok(cached.graph.clone());
         }
     }
     // Build outside the lock: another run can check Cancel while this one builds its graph.
-    let graph = Arc::new(Network::build(ds, rows, cost_field)?);
+    let graph = Arc::new(build()?);
     let bytes = graph.bytes().saturating_add(rows.len().saturating_mul(size_of::<usize>()));
     crate::control::check()?;
     let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
-    *cached = (bytes <= GRAPH_CACHE_BYTES).then(|| CachedNetwork { features, rows: rows.to_vec(), cost_field, graph: graph.clone() });
+    *cached = (bytes <= GRAPH_CACHE_BYTES).then(|| CachedNetwork { features, held, rows: rows.to_vec(), cost_field, graph: graph.clone() });
     Ok(graph)
 }
 
-/// Preserve clean-network errors; failed partial routes must still disclose omissions.
-fn route_error(ds: &Dataset, reason: String, skipped_segments: usize) -> String {
-    if skipped_segments == 0 {
-        reason
-    } else {
-        format!("{reason}; {skipped_segments} segments with invalid coordinates were omitted from '{}'", ds.name)
+/// Preserve clean-network errors; failed partial routes must still disclose omissions: segments
+/// with invalid coordinates and lines closed for a cost past the largest number.
+fn route_error(ds: &Dataset, reason: String, skipped_segments: usize, overflowing: usize) -> String {
+    let mut said = reason;
+    if skipped_segments > 0 {
+        said.push_str(&format!("; {skipped_segments} segments with invalid coordinates were omitted from '{}'", ds.name));
     }
+    if overflowing > 0 {
+        said.push_str(&format!(
+            "; {overflowing} line(s) of '{}' cost so much that a segment's cost is past the largest number, and were closed",
+            ds.name
+        ));
+    }
+    said
 }
 
 /// The shortest route between two points over the lines of `rows`, joining where vertices
@@ -185,6 +260,34 @@ pub fn shortest_route(
     shortest_route_with(&NETWORK, ds, rows, from, to, cost_field, snap_m)
 }
 
+/// [`shortest_route`] over `held`, a layer held in another system than longitude/latitude. The
+/// graph is built from `held`'s lines, each converted to longitude/latitude as it is read (no
+/// converted copy of the layer is made), only when the one kept isn't for `held`'s rows as they
+/// are, and is kept under them. Later routes over the same layer then reuse it.
+pub fn shortest_route_held(
+    held: &Dataset,
+    rows: &[usize],
+    from: Coord,
+    to: Coord,
+    cost_field: Option<usize>,
+    snap_m: f64,
+) -> Result<Route, String> {
+    check_route_ends(from, to, snap_m)?;
+    let graph = network_keyed(&NETWORK, held, rows, cost_field, || Network::build(held, rows, cost_field))?;
+    route_on(&graph, held, from, to, snap_m)
+}
+
+/// Refuses a snap distance or route end a route can't be found from.
+fn check_route_ends(from: Coord, to: Coord, snap_m: f64) -> Result<(), String> {
+    if !snap_m.is_finite() {
+        return Err("the snap distance must be finite".into());
+    }
+    if [from, to].iter().any(|c| !c.is_finite() || c.y.abs() > 90.0) {
+        return Err("a route end has invalid coordinates".into());
+    }
+    Ok(())
+}
+
 /// Keeps endpoint validation, graph reuse and search on the same path for any cache owner.
 fn shortest_route_with(
     cache: &Mutex<Option<CachedNetwork>>,
@@ -195,12 +298,7 @@ fn shortest_route_with(
     cost_field: Option<usize>,
     snap_m: f64,
 ) -> Result<Route, String> {
-    if !snap_m.is_finite() {
-        return Err("the snap distance must be finite".into());
-    }
-    if [from, to].iter().any(|c| !c.is_finite() || c.y.abs() > 90.0) {
-        return Err("a route end has invalid coordinates".into());
-    }
+    check_route_ends(from, to, snap_m)?;
     let graph = network_for(cache, ds, rows, cost_field)?;
     route_on(&graph, ds, from, to, snap_m)
 }
@@ -208,6 +306,10 @@ fn shortest_route_with(
 /// The closest point on any of `segs` to `p`: (segment, fraction along it, the point, metres
 /// away). With `within`, only segments whose box comes within about that many metres of `p` are
 /// measured; one farther can't be within it, so a nearer one is never missed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a lower bound that skips candidates, scaled to the ellipsoid's smallest radius; the distance kept is the ellipsoid's"
+)]
 fn nearest_segment(segs: &[Segment], nodes: &[Coord], p: Coord, within: Option<f64>) -> Result<Option<(usize, f64, Coord, f64)>, String> {
     crate::control::check()?;
     let window = within.and_then(|m| snap_window(p, m));
@@ -280,24 +382,96 @@ fn snap_window(p: Coord, m: f64) -> Option<[f64; 4]> {
     (p.x - dlon > -180.0 && p.x + dlon < 180.0).then_some([p.x - dlon, p.x + dlon, p.y - dlat, p.y + dlat])
 }
 
-/// Runs the original search on a private copy, so endpoint attachments never leak across calls.
-/// Cloning the node and adjacency vectors is one step without a Cancel check inside it.
+/// Per-query endpoint attachments layered over the shared [`Network`] without cloning its node or
+/// adjacency vectors: at most two virtual snapped nodes (`base_n`, `base_n + 1`) and at most ten
+/// extra directed edges (four per interior snap, plus two for a direct same-segment link).
+struct ExtraGraph {
+    base_n: usize,
+    nodes: [Coord; 2],
+    node_len: usize,
+    edges: [(usize, Edge); 10],
+    edge_len: usize,
+    /// Base nodes (`< base_n`) that have at least one outgoing edge in `edges`.
+    base_sources: [usize; 6],
+    base_source_len: usize,
+}
+
+impl ExtraGraph {
+    fn new(base_n: usize) -> Self {
+        Self {
+            base_n,
+            nodes: [Coord::new(0.0, 0.0); 2],
+            node_len: 0,
+            edges: [(0, (0, 0.0, 0.0, 0)); 10],
+            edge_len: 0,
+            base_sources: [0; 6],
+            base_source_len: 0,
+        }
+    }
+
+    fn total_nodes(&self) -> usize {
+        self.base_n + self.node_len
+    }
+
+    fn push_node(&mut self, c: Coord) -> Option<usize> {
+        let slot = self.nodes.get_mut(self.node_len)?;
+        *slot = c;
+        let id = self.base_n + self.node_len;
+        self.node_len += 1;
+        Some(id)
+    }
+
+    fn push_edge(&mut self, from: usize, edge: Edge) {
+        if let Some(slot) = self.edges.get_mut(self.edge_len) {
+            *slot = (from, edge);
+            self.edge_len += 1;
+        }
+        if from < self.base_n
+            && let Some(seen) = self.base_sources.get(..self.base_source_len)
+            && !seen.contains(&from)
+            && let Some(slot) = self.base_sources.get_mut(self.base_source_len)
+        {
+            *slot = from;
+            self.base_source_len += 1;
+        }
+    }
+
+    fn coord(&self, graph: &Network, id: usize) -> Option<Coord> {
+        if id < self.base_n {
+            graph.nodes.get(id).copied()
+        } else {
+            let idx = id - self.base_n;
+            (idx < self.node_len).then(|| self.nodes.get(idx).copied()).flatten()
+        }
+    }
+
+    fn has_edges(&self, u: usize) -> bool {
+        u >= self.base_n || self.base_sources.get(..self.base_source_len).is_some_and(|s| s.contains(&u))
+    }
+
+    fn edges(&self) -> &[(usize, Edge)] {
+        self.edges.get(..self.edge_len).unwrap_or(&[])
+    }
+}
+
+/// Searches the shared graph directly with a tiny overlay for snapped endpoints, so endpoint
+/// attachments never leak across calls and the node and adjacency vectors are never cloned.
 fn route_on(graph: &Network, ds: &Dataset, from: Coord, to: Coord, snap_m: f64) -> Result<Route, String> {
     crate::control::check()?;
-    let mut nodes = graph.nodes.clone();
-    let mut adj = graph.adj.clone();
     let segs = &graph.segs;
     let skipped_segments = graph.skipped_segments;
-    let route_error = |reason, skipped| route_error(ds, reason, skipped);
-    let nearest = |p: Coord, nodes: &[Coord]| nearest_segment(segs, nodes, p, None);
+    let route_error = |reason, skipped| route_error(ds, reason, skipped, graph.overflowing);
+    if segs.is_empty() {
+        return Err(route_error("the layer has no lines".into(), skipped_segments));
+    }
+    let too_far =
+        || route_error(format!("a route end is more than {} from the network", rustgis_geom::format_distance(snap_m)), skipped_segments);
+    let mut extra = ExtraGraph::new(graph.nodes.len());
     // Each end becomes a node on its segment, joined to the segment's two ends.
-    let attach = |p: Coord, nodes: &mut Vec<Coord>, adj: &mut Vec<Vec<Edge>>| -> Result<(usize, usize, f64), String> {
-        let (si, t, q, d) = nearest(p, nodes)?.ok_or_else(|| route_error("the layer has no lines".into(), skipped_segments))?;
+    let mut attach = |p: Coord| -> Result<(usize, usize, f64), String> {
+        let (si, t, q, d) = nearest_segment(segs, &graph.nodes, p, Some(snap_m))?.ok_or_else(too_far)?;
         if d > snap_m {
-            return Err(route_error(
-                format!("a route end is more than {} from the network", rustgis_geom::format_distance(snap_m)),
-                skipped_segments,
-            ));
+            return Err(too_far());
         }
         let &(a, b, weight, row) = segs.get(si).ok_or_else(|| route_error("the layer has no lines".into(), skipped_segments))?;
         if t <= 0.0 {
@@ -306,44 +480,35 @@ fn route_on(graph: &Network, ds: &Dataset, from: Coord, to: Coord, snap_m: f64) 
         if t >= 1.0 {
             return Ok((b, si, t));
         }
-        nodes.push(q);
-        adj.push(Vec::new());
-        let n = nodes.len() - 1;
+        let n = extra.push_node(q).ok_or_else(|| route_error("the layer has no lines".into(), skipped_segments))?;
         for end in [a, b] {
-            let len = wgs84_distance_m(q, nodes.get(end).copied().unwrap_or(q));
-            if let Some(v) = adj.get_mut(n) {
-                v.push((end, len * weight, len, row));
-            }
-            if let Some(v) = adj.get_mut(end) {
-                v.push((n, len * weight, len, row));
-            }
+            let len = wgs84_distance_m(q, graph.nodes.get(end).copied().unwrap_or(q));
+            extra.push_edge(n, (end, len * weight, len, row));
+            extra.push_edge(end, (n, len * weight, len, row));
         }
         Ok((n, si, t))
     };
-    let (s, s_seg, s_t) = attach(from, &mut nodes, &mut adj)?;
-    let (t, t_seg, t_t) = attach(to, &mut nodes, &mut adj)?;
+    let (s, s_seg, s_t) = attach(from)?;
+    let (t, t_seg, t_t) = attach(to)?;
     // Both ends on one segment: they're joined directly along it.
     if s_seg == t_seg && s != t && (0.0..=1.0).contains(&s_t) && (0.0..=1.0).contains(&t_t) {
-        let (Some(&(_, _, weight, row)), Some(a), Some(b)) = (segs.get(s_seg), nodes.get(s).copied(), nodes.get(t).copied()) else {
+        let (Some(&(_, _, weight, row)), Some(a), Some(b)) = (segs.get(s_seg), extra.coord(graph, s), extra.coord(graph, t)) else {
             return Err(route_error("the layer has no lines".into(), skipped_segments));
         };
         let len = wgs84_distance_m(a, b);
-        if let Some(v) = adj.get_mut(s) {
-            v.push((t, len * weight, len, row));
-        }
-        if let Some(v) = adj.get_mut(t) {
-            v.push((s, len * weight, len, row));
-        }
+        extra.push_edge(s, (t, len * weight, len, row));
+        extra.push_edge(t, (s, len * weight, len, row));
     }
-    let n = nodes.len();
+    let n = extra.total_nodes();
     let mut dist = vec![f64::INFINITY; n];
     let mut prev: Vec<Option<(usize, f64, usize)>> = vec![None; n];
     let mut heap = BinaryHeap::new();
+    let mut summed_past = false;
     if let Some(d) = dist.get_mut(s) {
         *d = 0.0;
     }
     heap.push(State(0.0, s));
-    crate::control::begin(nodes.len());
+    crate::control::begin(n);
     let mut visited = 0;
     let mut pace = crate::control::Pace::default();
     while let Some(State(d, u)) = heap.pop() {
@@ -356,11 +521,14 @@ fn route_on(graph: &Network, ds: &Dataset, from: Coord, to: Coord, snap_m: f64) 
         if d > dist.get(u).copied().unwrap_or(f64::INFINITY) {
             continue;
         }
-        for &(v, c, len, row) in adj.get(u).map(Vec::as_slice).unwrap_or(&[]) {
+        let mut relax = |(v, c, len, row): Edge| -> Result<(), String> {
             if pace.stop(4096) {
                 return Err(crate::control::Cancelled.into());
             }
             let nd = d + c;
+            // Each edge's cost is finite, but a path's sum of them can pass the largest number:
+            // never taken, and said if the route then has none.
+            summed_past |= c.is_finite() && !nd.is_finite();
             if nd < dist.get(v).copied().unwrap_or(f64::INFINITY) {
                 if let Some(x) = dist.get_mut(v) {
                     *x = nd;
@@ -370,20 +538,38 @@ fn route_on(graph: &Network, ds: &Dataset, from: Coord, to: Coord, snap_m: f64) 
                 }
                 heap.push(State(nd, v));
             }
+            Ok(())
+        };
+        for &edge in graph.adj.get(u).map(Vec::as_slice).unwrap_or(&[]) {
+            relax(edge)?;
+        }
+        if extra.has_edges(u) {
+            for &(src, edge) in extra.edges() {
+                if src == u {
+                    relax(edge)?;
+                }
+            }
         }
     }
     let cost = dist.get(t).copied().unwrap_or(f64::INFINITY);
     if !cost.is_finite() {
-        return Err(route_error("the two points aren't connected by the network".into(), skipped_segments));
+        // A sum past the largest number seen anywhere in the search may or may not be on the
+        // way to the target: both are said.
+        let why = if summed_past {
+            "the two points aren't joined by a route whose costs stay within the largest number: the costs along the network add up past it, or they aren't connected (give the lines smaller costs)"
+        } else {
+            "the two points aren't connected by the network"
+        };
+        return Err(route_error(why.into(), skipped_segments));
     }
     let mut path = Vec::new();
     let mut length = 0.0;
     let mut used = Vec::new();
     let mut at = t;
-    path.push(nodes.get(t).copied().unwrap_or(to));
+    path.push(extra.coord(graph, t).unwrap_or(to));
     while let Some(Some((p, len, row))) = prev.get(at) {
         crate::control::check()?;
-        path.push(nodes.get(*p).copied().unwrap_or(from));
+        path.push(extra.coord(graph, *p).unwrap_or(from));
         length += len;
         if used.last() != Some(row) {
             used.push(*row);
@@ -394,7 +580,7 @@ fn route_on(graph: &Network, ds: &Dataset, from: Coord, to: Coord, snap_m: f64) 
     used.reverse();
     used.dedup();
     crate::control::finish();
-    Ok(Route { path, length_m: length, cost, rows: used, skipped_segments })
+    Ok(Route { path, length_m: length, cost, rows: used, skipped_segments, overflowing: graph.overflowing })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -443,6 +629,12 @@ impl Graph {
     /// Segments left out of the network for invalid coordinates.
     pub(crate) fn skipped_segments(&self) -> usize {
         self.0.skipped_segments
+    }
+
+    /// Lines left out of the network as their cost times a segment's length is past the largest
+    /// number.
+    pub(crate) fn overflowing(&self) -> usize {
+        self.0.overflowing
     }
 
     /// Segment `i`, in the order the lines and their vertices were read; None past the last.
@@ -653,6 +845,19 @@ impl Search {
 pub const MAX_POINTS: usize = 1_000_000;
 const MAX_TRIES: usize = 50_000_000;
 
+/// Whether `e` is a finite, positive-area bounding box that [`random_points`] can sample inside.
+pub fn usable_polygon_extent(e: rustgis_geom::Extent) -> bool {
+    !e.is_empty()
+        && e.min_x.is_finite()
+        && e.max_x.is_finite()
+        && e.min_y.is_finite()
+        && e.max_y.is_finite()
+        && e.width().is_finite()
+        && e.height().is_finite()
+        && e.width() > 0.0
+        && e.height() > 0.0
+}
+
 /// Points spread at random (but reproducibly, from `seed`) inside polygons: `per` in each, up to
 /// [`MAX_POINTS`] in all; thin polygons may get fewer (tries are bounded too).
 pub fn random_points(ds: &Dataset, rows: &[usize], per: usize, seed: u64) -> Vec<(usize, Coord)> {
@@ -666,17 +871,23 @@ pub fn random_points(ds: &Dataset, rows: &[usize], per: usize, seed: u64) -> Vec
     };
     let mut out = Vec::new();
     crate::control::begin(rows.len());
-    for (i, r) in rows.iter().enumerate() {
+    'rows: for (i, r) in rows.iter().enumerate() {
         if crate::control::cancelled() {
             break;
         }
         crate::control::reached(i);
         let Some(Geometry::Polygon(polys)) = ds.features.get(*r).and_then(|f| f.geometry.as_ref()) else { continue };
         let e = ds.features.get(*r).and_then(|f| f.geometry.as_ref()).map(|g| g.extent()).unwrap_or_default();
+        if !usable_polygon_extent(e) {
+            continue;
+        }
         let mut placed = 0;
         let mut tries = 0usize;
         while placed < per && tries < per.saturating_mul(200) && budget > 0 && out.len() < MAX_POINTS {
             tries += 1;
+            if tries & 1023 == 0 && crate::control::cancelled() {
+                break 'rows;
+            }
             budget -= 1;
             let c = Coord::new(e.min_x + rnd() * e.width(), e.min_y + rnd() * e.height());
             if polys.iter().any(|rings| rustgis_data::geometry::polygon_contains(rings, c)) {
@@ -756,30 +967,142 @@ pub fn profile_fields(ds: &Dataset) -> Vec<FieldProfile> {
         .collect()
 }
 
-/// Rows ranked by how close their numeric attributes are to a row's (z-scored Euclidean
-/// distance over `fields`), nearest first, excluding the row itself.
-pub fn similar(ds: &Dataset, row: usize, fields: &[usize], n: usize) -> Vec<(usize, f64)> {
-    let stats: Vec<(f64, f64)> = fields
-        .iter()
-        .map(|fi| {
-            let vals: Vec<f64> = (0..ds.features.len()).filter_map(|r| ds.value(r, *fi).as_f64()).filter(|v| v.is_finite()).collect();
-            let m = vals.iter().sum::<f64>() / vals.len().max(1) as f64;
-            let sd = (vals.iter().map(|v| (v - m).powi(2)).sum::<f64>() / vals.len().max(1) as f64).sqrt();
-            (m, if sd > 0.0 { sd } else { 1.0 })
-        })
-        .collect();
-    let vec_of = |r: usize| -> Option<Vec<f64>> {
-        fields.iter().zip(&stats).map(|(fi, (m, sd))| ds.value(r, *fi).as_f64().filter(|v| v.is_finite()).map(|v| (v - m) / sd)).collect()
-    };
-    let Some(target) = vec_of(row) else { return Vec::new() };
-    let mut out: Vec<(usize, f64)> = (0..ds.features.len())
-        .filter(|r| *r != row)
-        .filter_map(|r| vec_of(r).map(|v| (r, v.iter().zip(&target).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt())))
-        .collect();
-    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    out.truncate(n);
-    out
+/// Ranked rows and the count of other resident rows lacking a finite value in at least one
+/// compared field. Per-field standardization still uses every finite value in that field.
+#[derive(Debug)]
+pub struct Similarity {
+    pub matches: Vec<(usize, f64)>,
+    pub skipped: usize,
 }
+
+/// Rows ranked by how close their numeric attributes are to a row's (z-scored Euclidean
+/// distance over `fields`), nearest first, excluding the row itself. Counts progress and checks
+/// Cancel between rows and within wide vectors. Only the `n` nearest so far are kept (a heap of
+/// `n` entries however many rows the layer has; `data.similar` takes `n` up to 1,000); sorting
+/// those at the end is one indivisible step, checked immediately before and after. Equal-distance rows keep their original
+/// order. Non-finite standardization statistics are refused before ranking any candidates.
+pub fn similar(ds: &Dataset, row: usize, fields: &[usize], n: usize) -> Result<Similarity, String> {
+    use crate::control;
+    control::begin(ds.features.len().saturating_mul(fields.len().saturating_mul(3).saturating_add(1)));
+    let mut stats = Vec::with_capacity(fields.len());
+    for fi in fields {
+        let mut vals = Vec::new();
+        for r in 0..ds.features.len() {
+            control::check()?;
+            control::advance(1);
+            if let Some(v) = ds.value(r, *fi).as_f64().filter(|v| v.is_finite()) {
+                vals.push(v);
+            }
+        }
+        // Result's sum delegates to the same f64 reduction as the original iterator sum;
+        // cancellation changes neither its order nor its identity value.
+        let m = vals
+            .iter()
+            .map(|v| {
+                control::check()?;
+                control::advance(1);
+                Ok(*v)
+            })
+            .sum::<Result<f64, control::Cancelled>>()?
+            / vals.len().max(1) as f64;
+        let sd = (vals
+            .iter()
+            .map(|v| {
+                control::check()?;
+                control::advance(1);
+                Ok((v - m).powi(2))
+            })
+            .sum::<Result<f64, control::Cancelled>>()?
+            / vals.len().max(1) as f64)
+            .sqrt();
+        if !m.is_finite() || !sd.is_finite() {
+            return Err("a compared field's values are too large to standardize (its mean or spread overflows)".into());
+        }
+        stats.push((m, if sd > 0.0 { sd } else { 1.0 }));
+    }
+    let mut vector_pace = control::Pace::default();
+    let mut vec_of = |r: usize| -> Result<Option<Vec<f64>>, control::Cancelled> {
+        fields
+            .iter()
+            .zip(&stats)
+            .map(|(fi, (m, sd))| {
+                if vector_pace.stop(1) {
+                    return Err(control::Cancelled);
+                }
+                Ok(ds.value(r, *fi).as_f64().filter(|v| v.is_finite()).map(|v| (v - m) / sd))
+            })
+            .collect()
+    };
+    let Some(target) = vec_of(row)? else {
+        return Err("the reference row needs a finite numeric value in every compared field".into());
+    };
+    let mut distance_pace = control::Pace::default();
+    // The `n` nearest so far, the farthest of them on top: by distance (`total_cmp`), then row.
+    let mut nearest = std::collections::BinaryHeap::<Ranked>::with_capacity(n.min(ds.features.len()).saturating_add(1));
+    let mut skipped = 0;
+    for r in 0..ds.features.len() {
+        control::check()?;
+        control::advance(1);
+        if r != row {
+            let Some(v) = vec_of(r)? else {
+                skipped += 1;
+                continue;
+            };
+            let distance = v
+                .iter()
+                .zip(&target)
+                .map(|(a, b)| {
+                    if distance_pace.stop(1) {
+                        return Err(control::Cancelled);
+                    }
+                    Ok((a - b).powi(2))
+                })
+                .sum::<Result<f64, control::Cancelled>>()?
+                .sqrt();
+            let ranked = Ranked { distance, row: r };
+            if nearest.len() < n {
+                nearest.push(ranked);
+            } else if let Some(mut top) = nearest.peek_mut()
+                && ranked < *top
+            {
+                *top = ranked;
+            }
+        }
+    }
+    control::check()?;
+    let out: Vec<(usize, f64)> = nearest.into_sorted_vec().into_iter().map(|r| (r.row, r.distance)).collect();
+    control::check()?;
+    control::finish();
+    Ok(Similarity { matches: out, skipped })
+}
+
+/// A candidate of [`similar`], ordered by distance (`total_cmp`), then by row, as a stable sort by
+/// distance of rows taken in order leaves them.
+#[derive(Clone, Copy, Debug)]
+struct Ranked {
+    distance: f64,
+    row: usize,
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.distance.total_cmp(&other.distance).then(self.row.cmp(&other.row))
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Ranked {}
 
 fn radius_scale(at: Coord) -> f64 {
     1.0 / at.y.to_radians().cos().max(0.01)
@@ -929,7 +1252,7 @@ pub fn within_report(ds: &Dataset, rows: &[usize], at: Coord, radius_m: f64) -> 
             (d.is_finite() && d <= radius_m).then_some((*r, d))
         })
         .collect();
-    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
     WithinReport { rows: out, bounded, invalid_latitudes, missing_coordinates }
 }
 
@@ -1395,6 +1718,32 @@ mod tests {
         assert!(placed.is_some_and(|p| p.seg == 0), "{placed:?}");
     }
 
+    /// A network held in a projected system is searched in longitude/latitude, its graph built
+    /// from it converted there and kept under it as it holds it: a later search over it reuses
+    /// the graph without converting it again (#2032 C2e-5).
+    #[test]
+    fn a_held_networks_graph_is_kept_under_it() {
+        let cache = Mutex::new(None);
+        let utm = rustgis_data::raster::Crs::Epsg(32632);
+        let mut ds = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(11.5, 48.7), Coord::new(11.51, 48.7), Coord::new(11.51, 48.71)]])), vec![]);
+        let lonlat = ds.clone();
+        ds.hold_in(utm).unwrap();
+        let graph = network_for(&cache, &ds, &[0], None).unwrap();
+        let converted = ds.in_lonlat().unwrap();
+        let Some(Geometry::Line(parts)) = &converted.features[0].geometry else { panic!("a line") };
+        assert_eq!(graph.nodes, parts[0], "the graph is in longitude/latitude");
+        let Some(Geometry::Line(given)) = &lonlat.features[0].geometry else { panic!("a line") };
+        assert!(graph.nodes.iter().zip(&given[0]).all(|(a, b)| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9));
+        assert!(Arc::ptr_eq(&graph, &network_for(&cache, &ds, &[0], None).unwrap()), "kept under the held layer");
+        assert_eq!(graph.skipped_segments, 0);
+        // A line with a place that has no longitude/latitude (far beyond the Earth in UTM) is left
+        // out, its segments counted as ones with invalid coordinates; the others are searched.
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(1e12, 0.0), Coord::new(1e12 + 1.0, 0.0), Coord::new(1e12 + 2.0, 0.0)]])), vec![]);
+        let graph = network_for(&cache, &ds, &[0, 1], None).unwrap();
+        assert_eq!((graph.skipped_segments, graph.segs.len()), (2, 2));
+    }
+
     /// Repeated pairs reuse topology without retaining endpoint edits; every graph input
     /// invalidates it, even an attribute/geometry mutation with no other strong feature owner.
     #[test]
@@ -1457,6 +1806,28 @@ mod tests {
         assert!(control.looked() > 0);
     }
 
+    /// The bounded ranking keeps exactly what a full stable sort by distance, cut to `n`, keeps:
+    /// the same rows, in the same order (ties by row), with the same distance bits.
+    #[test]
+    fn similar_keeps_the_n_nearest_as_a_full_sort_would() {
+        let mut ds = Dataset::new("v", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        // Values 0..5 repeated: many candidates at each distance from row 0.
+        for i in 0..40 {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![Value::Int(i % 5)]);
+        }
+        let all = similar(&ds, 0, &[0], usize::MAX).unwrap_or_else(|e| panic!("{e}")).matches;
+        assert_eq!(all.len(), 39);
+        let mut reference = all.clone();
+        reference.sort_by_key(|(row, _)| *row);
+        reference.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let bits = |v: &[(usize, f64)]| v.iter().map(|(r, d)| (*r, d.to_bits())).collect::<Vec<_>>();
+        assert_eq!(bits(&all), bits(&reference));
+        for n in [0, 1, 5, 8, 12, 39, 100] {
+            let got = similar(&ds, 0, &[0], n).unwrap_or_else(|e| panic!("{e}")).matches;
+            assert_eq!(bits(&got), bits(&reference[..n.min(reference.len())]), "n = {n}");
+        }
+    }
+
     #[test]
     fn routes_points_profiles_and_similarity() {
         // A square of roads with a slow diagonal.
@@ -1471,6 +1842,25 @@ mod tests {
         let cheap =
             shortest_route(&ds, &rows, Coord::new(0.0, 0.0), Coord::new(1.0, 1.0), Some(0), 1000.0).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cheap.rows, vec![0, 1], "by cost the two sides win");
+        assert_eq!((short.overflowing, cheap.overflowing), (0, 0));
+        // A cost whose segments' costs overflow closes its line, and the route says so.
+        let mut huge = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("cost", FieldType::Double)]);
+        huge.push(l((0.0, 0.0), (1.0, 0.0)), vec![Value::Float(1.0)]);
+        huge.push(l((1.0, 0.0), (1.0, 1.0)), vec![Value::Float(1.0)]);
+        huge.push(l((0.0, 0.0), (1.0, 1.0)), vec![Value::Float(1e306)]);
+        let around =
+            shortest_route(&huge, &rows, Coord::new(0.0, 0.0), Coord::new(1.0, 1.0), Some(0), 1000.0).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((around.rows, around.overflowing), (vec![0, 1], 1));
+        // Each edge finite, their sum past the largest number: said, not "not connected".
+        let mut summed = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("cost", FieldType::Double)]);
+        let two = vec![Coord::new(0.0, 0.0), Coord::new(0.00001, 0.0), Coord::new(0.00002, 0.0)];
+        summed.push(Some(Geometry::Line(vec![two])), vec![Value::Float(1e308)]);
+        let e = shortest_route(&summed, &[0], Coord::new(0.0, 0.0), Coord::new(0.00002, 0.0), Some(0), 1000.0).unwrap_err();
+        assert!(e.contains("add up past it"), "{e}");
+        // The same beside a target on a line of its own: either may be why, so both are said.
+        summed.push(Some(Geometry::Line(vec![vec![Coord::new(1.0, 1.0), Coord::new(1.001, 1.0)]])), vec![Value::Float(1.0)]);
+        let e = shortest_route(&summed, &[0, 1], Coord::new(0.0, 0.0), Coord::new(1.001, 1.0), Some(0), 1000.0).unwrap_err();
+        assert!(e.contains("add up past it, or they aren't connected"), "{e}");
         assert!(shortest_route(&ds, &rows, Coord::new(5.0, 5.0), Coord::new(1.0, 1.0), None, 1000.0).is_err());
         let mut poly = Dataset::new("p", GeometryType::Polygon, vec![]);
         poly.push(
@@ -1489,8 +1879,8 @@ mod tests {
         assert_eq!(random_points(&poly, &[0], 25, 7), pts, "reproducible");
         let p = profile_fields(&ds);
         assert_eq!((p[0].min, p[0].max, p[0].distinct), (Some(1.0), Some(5.0), 2));
-        let sim = similar(&ds, 0, &[0], 2);
-        assert_eq!(sim[0].0, 1);
+        let sim = similar(&ds, 0, &[0], 2).unwrap();
+        assert_eq!(sim.matches[0].0, 1);
         let near = within(&ds, &rows, Coord::new(0.5, 0.001), 500.0);
         assert_eq!(near.first().map(|x| x.0), Some(0));
     }
@@ -1534,6 +1924,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "the test compares the sphere's ranking with the ellipsoid's")]
     fn snap_acceptance_uses_the_nearest_ellipsoidal_candidate() {
         let mut ds = Dataset::new("roads", GeometryType::Polyline, vec![]);
         // At the equator, 0.001 degrees east is nearer on the sphere than 0.001003
@@ -1658,5 +2049,131 @@ mod tests {
         let mut ds = Dataset::new("legacy prefilter", GeometryType::Point, vec![]);
         ds.push(Some(Geometry::Point(point)), vec![]);
         assert!(within(&ds, &[0], center, 100_000.0).is_empty());
+    }
+
+    /// Bounding-box culling in `route_on` matches unculled snapping bit for bit and preserves the
+    /// distinct error messages for an empty network versus an endpoint beyond `snap_m`.
+    #[test]
+    fn route_on_culls_by_snap_window_with_identical_results_and_errors() {
+        let n = 25usize;
+        let step = 0.001;
+        let (x0, y0) = (-84.0, 35.9);
+        let mut ds = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        for r in 0..n {
+            for c in 0..(n - 1) {
+                let a = Coord::new(x0 + c as f64 * step, y0 + r as f64 * step);
+                let b = Coord::new(x0 + (c + 1) as f64 * step, y0 + r as f64 * step);
+                ds.push(Some(Geometry::Line(vec![vec![a, b]])), vec![]);
+            }
+        }
+        for r in 0..(n - 1) {
+            for c in 0..n {
+                let a = Coord::new(x0 + c as f64 * step, y0 + r as f64 * step);
+                let b = Coord::new(x0 + c as f64 * step, y0 + (r + 1) as f64 * step);
+                ds.push(Some(Geometry::Line(vec![vec![a, b]])), vec![]);
+            }
+        }
+        let rows: Vec<usize> = (0..ds.features.len()).collect();
+        let graph = Network::build(&ds, &rows, None).unwrap();
+        let stops: Vec<Coord> = (0..10)
+            .map(|i| {
+                let c = (i * 5 + 2) % (n - 1);
+                let r = (i * 7 + 1) % (n - 1);
+                Coord::new(x0 + (c as f64 + 0.5) * step, y0 + r as f64 * step + 0.0001)
+            })
+            .collect();
+        for &p in &stops {
+            let unculled = nearest_segment(&graph.segs, &graph.nodes, p, None).unwrap().unwrap();
+            let culled = nearest_segment(&graph.segs, &graph.nodes, p, Some(50.0)).unwrap().unwrap();
+            assert_eq!(unculled.0, culled.0);
+            assert_eq!(unculled.1.to_bits(), culled.1.to_bits());
+            assert_eq!(unculled.2.x.to_bits(), culled.2.x.to_bits());
+            assert_eq!(unculled.2.y.to_bits(), culled.2.y.to_bits());
+            assert_eq!(unculled.3.to_bits(), culled.3.to_bits());
+        }
+        for w in stops.windows(2) {
+            let r = route_on(&graph, &ds, w[0], w[1], 50.0).unwrap();
+            assert!(!r.rows.is_empty() && r.length_m > 0.0);
+        }
+        // Culled to None on a non-empty network still reports a distance error, not an empty layer.
+        let far = route_on(&graph, &ds, Coord::new(x0 - 1.0, y0), stops[0], 50.0).unwrap_err();
+        assert!(far.contains("from the network"), "{far}");
+        let neg = route_on(&graph, &ds, stops[0], stops[1], -1.0).unwrap_err();
+        assert!(neg.contains("from the network"), "{neg}");
+        // An actually empty network still reports having no lines.
+        let empty_ds = Dataset::new("empty", GeometryType::Polyline, vec![]);
+        let empty_graph = Network::build(&empty_ds, &[], None).unwrap();
+        let empty_err = route_on(&empty_graph, &empty_ds, stops[0], stops[1], 50.0).unwrap_err();
+        assert!(empty_err.contains("the layer has no lines"), "{empty_err}");
+    }
+
+    #[test]
+    fn random_points_skips_empty_extents_and_checks_cancel_inside_loop() {
+        // 1,000 empty polygons (each would burn 250 * 200 = 50,000 tries = 50,000,000 total)
+        // followed by one valid unit square: the empty polygons must not exhaust the try budget.
+        let mut ds = Dataset::new("p", GeometryType::Polygon, vec![]);
+        for _ in 0..1000 {
+            ds.push(Some(Geometry::Polygon(vec![])), vec![]);
+        }
+        ds.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(0.0, 0.0),
+                Coord::new(1.0, 0.0),
+                Coord::new(1.0, 1.0),
+                Coord::new(0.0, 1.0),
+                Coord::new(0.0, 0.0),
+            ]]])),
+            vec![],
+        );
+        let rows: Vec<usize> = (0..ds.features.len()).collect();
+        let pts = random_points(&ds, &rows, 250, 7);
+        assert_eq!(pts.len(), 250);
+        assert!(pts.iter().all(|(r, _)| *r == 1000));
+
+        // A very thin diagonal sliver polygon forces many rejection tries; cancellation must be
+        // observed inside the rejection loop rather than only between features.
+        let mut sliver = Dataset::new("sliver", GeometryType::Polygon, vec![]);
+        sliver.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(0.0, 0.0),
+                Coord::new(1.0, 1.0),
+                Coord::new(1.0, 1.0 - 1e-6),
+                Coord::new(0.0, 0.0),
+            ]]])),
+            vec![],
+        );
+        let ctrl = crate::control::Control::cancelled_at_look(2);
+        let _installed = crate::control::install(Some(ctrl.clone()));
+        let got = random_points(&sliver, &[0], 10_000, 7);
+        assert!(ctrl.looked() >= 2, "expected cancel check inside rejection loop, looked {}", ctrl.looked());
+        assert!(got.len() < 10_000);
+    }
+
+    #[test]
+    fn route_overlay_handles_empty_far_same_segment_and_endpoint_snaps() {
+        let cache = Mutex::new(None);
+        let empty = Dataset::new("empty", GeometryType::Polyline, vec![]);
+        let err = shortest_route_with(&cache, &empty, &[], Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), None, 100.0).unwrap_err();
+        assert!(err.contains("the layer has no lines"), "{err}");
+
+        let mut ds = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.1, 0.0)]])), vec![]);
+        // Outside snap window: still reports the snap-distance error rather than "no lines".
+        let far = shortest_route_with(&cache, &ds, &[0], Coord::new(5.0, 5.0), Coord::new(0.05, 0.0), None, 50.0).unwrap_err();
+        assert!(far.contains("more than"), "{far}");
+
+        // Reverse direction along the same segment (interior to interior) and vertex-to-interior.
+        let rev = shortest_route_with(&cache, &ds, &[0], Coord::new(0.07, 0.0), Coord::new(0.02, 0.0), None, 50.0).unwrap();
+        let expected_rev = wgs84_distance_m(Coord::new(0.07, 0.0), Coord::new(0.02, 0.0));
+        assert!((rev.length_m - expected_rev).abs() < 1e-6 && rev.path.len() == 2, "{rev:?}");
+
+        let v2i = shortest_route_with(&cache, &ds, &[0], Coord::new(0.0, 0.0), Coord::new(0.04, 0.0), None, 50.0).unwrap();
+        let expected_v2i = wgs84_distance_m(Coord::new(0.0, 0.0), Coord::new(0.04, 0.0));
+        assert!((v2i.length_m - expected_v2i).abs() < 1e-6 && v2i.path.len() == 2, "{v2i:?}");
+
+        // Vertex to vertex on the same segment.
+        let v2v = shortest_route_with(&cache, &ds, &[0], Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), None, 50.0).unwrap();
+        let expected_v2v = wgs84_distance_m(Coord::new(0.0, 0.0), Coord::new(0.1, 0.0));
+        assert!((v2v.length_m - expected_v2v).abs() < 1e-6 && v2v.path.len() == 2, "{v2v:?}");
     }
 }

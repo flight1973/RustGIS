@@ -69,6 +69,7 @@ pub struct Confirm {
 /// Installed tab with why, until it loads or the user removes it.
 struct Unloaded {
     saved: Saved,
+    /// Why, in logical order: shaped once by the message it goes into, or when painted alone.
     reason: String,
 }
 
@@ -118,16 +119,20 @@ fn prepare_env(app: &mut RustGisApp, id: &str) {
     }
     let job = Arc::new(Mutex::new(EnvJob::default()));
     app.plugins.envs.insert(id.to_string(), job.clone());
-    let id = id.to_string();
-    std::thread::spawn(move || {
+    let (id, work) = (id.to_string(), job.clone());
+    let spawned = std::thread::Builder::new().name("rustgis-plugin-env".into()).spawn(move || {
         let set = |f: &mut dyn FnMut(&mut EnvJob)| {
-            if let Ok(mut j) = job.lock() {
+            if let Ok(mut j) = work.lock() {
                 f(&mut j);
             }
         };
         let r = rp::pyenv::prepare(&id, &mut |line| set(&mut |j| j.now = line.to_string()));
         set(&mut |j| j.done = Some(r.clone().map(|p| p.display().to_string())));
     });
+    if let Err(e) = spawned {
+        let why = crate::i18n::fmt("The system refused a thread to do this on ({error}); try again", &[("error", &e.to_string())]);
+        job.lock().unwrap_or_else(|e| e.into_inner()).done = Some(Err(why));
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -257,7 +262,7 @@ pub(crate) fn fetch(app: &RustGisApp, url: &str, limit: usize, ctx: Option<egui:
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (url, out) = (url.to_string(), slot.clone());
-        std::thread::spawn(move || {
+        crate::work_off_frame("rustgis-plugin-registry", &slot, move || {
             let r = rp::registry::fetch(&url, limit);
             if let Ok(mut s) = out.lock() {
                 *s = Some(r);
@@ -278,7 +283,7 @@ pub(crate) fn fetch(app: &RustGisApp, url: &str, limit: usize, ctx: Option<egui:
 }
 
 pub(crate) fn take(slot: &Download) -> Option<Result<Vec<u8>, String>> {
-    slot.lock().ok().and_then(|mut s| s.take())
+    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
 }
 
 /// Whether the web app keeps installed plugins in its preferences (the desktop keeps them in
@@ -397,14 +402,14 @@ fn start_restore(app: &mut RustGisApp, s: Saved, ctx: Option<egui::Context>, ret
         use base64::Engine;
         let got = base64::engine::general_purpose::STANDARD
             .decode(data)
-            .map_err(|e| crate::i18n::fmt("its copy kept in the browser is damaged: {error}", &[("error", &e.to_string())]));
+            .map_err(|e| crate::i18n::fmt_raw("its copy kept in the browser is damaged: {error}", &[("error", &e.to_string())]));
         finish_restore(app, s, got, retry);
     } else if let Some(url) = s.url.clone() {
         let slot = fetch(app, &url, rp::package::MAX_PACKAGE, ctx);
         app.plugins.jobs.push(Job::Restore { saved: s, slot, retry });
     } else {
         // Not made by an install: a record edited by hand.
-        let reason = tl!("the browser kept neither a copy of it nor where to download it").to_string();
+        let reason = tl_raw!("the browser kept neither a copy of it nor where to download it").to_string();
         finish_restore(app, s, Err(reason), retry);
     }
 }
@@ -415,7 +420,7 @@ fn finish_restore(app: &mut RustGisApp, s: Saved, got: Result<Vec<u8>, String>, 
     let r = got.and_then(|bytes| {
         let sha = rp::package::sha256_hex(&bytes);
         if !sha.eq_ignore_ascii_case(&s.sha256) {
-            return Err(tl!("it changed since it was installed: install it again from the Plugin Manager").to_string());
+            return Err(tl_raw!("it changed since it was installed: install it again from the Plugin Manager").to_string());
         }
         rustgis_engine::cmd::plugins::install_bytes(&bytes)
     });
@@ -723,11 +728,12 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                         ));
                         Vec::new()
                     });
-                    for name in pulled {
-                        app.session.notify(
-                            crate::i18n::fmt("{name} was withdrawn from the plugin registry and has been turned off.", &[("name", &name)]),
-                            true,
-                        );
+                    // One warning for them all, with a count: the withdrawal was applied as asked.
+                    if !pulled.is_empty() {
+                        app.session.warn(crate::i18n::fmt(
+                            "{n} plugin(s) were withdrawn from the plugin registry and turned off: {names}",
+                            &[("n", &pulled.len().to_string()), ("names", &pulled.join(", "))],
+                        ));
                     }
                 }
                 // Another registry may have no blocklist (it blocks nothing); the hosted one always
@@ -884,7 +890,7 @@ fn installed_tab(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
                 });
             });
             chip(ui, t, tl!("Not loaded"), t.red);
-            ui.label(egui::RichText::new(reason).size(11.5).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::shaped(reason)).size(11.5).color(t.text_dim));
         });
     }
     match act {
@@ -1587,6 +1593,16 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Remove").is_some());
         assert!(h.query_by_label("Retry").is_none());
+    }
+
+    /// Why a plugin wasn't loaded is kept in logical order, so the message it goes into shapes
+    /// it once.
+    #[test]
+    fn an_unloaded_plugin_s_reason_is_kept_in_logical_order() {
+        let mut app = RustGisApp::with_sample();
+        start_restore(&mut app, Saved { url: None, data: None, ..record("bare", "0") }, None, false);
+        let reason = app.plugins.unloaded.first().map(|u| u.reason.clone());
+        assert_eq!(reason.as_deref(), Some(tl_raw!("the browser kept neither a copy of it nor where to download it")));
     }
 
     /// Removing an unloaded plugin erases what it kept, and when that fails it stays listed (#1261).

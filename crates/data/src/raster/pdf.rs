@@ -5,7 +5,7 @@
 //! The whole page is drawn, its title and legend too, and the map frame's coordinates run across
 //! it, as readers of GeoPDFs do.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,13 +13,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use hayro::hayro_interpret::font::FontQuery;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
-use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::content::TypedIter;
 use hayro::hayro_syntax::content::ops::TypedInstruction;
-use hayro::hayro_syntax::object::{Array, Dict, Name, Rect, Stream, String as PdfString};
+use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, ObjectIdentifier, Rect, Stream, String as PdfString};
 use hayro::hayro_syntax::page::Page;
+use hayro::hayro_syntax::xref::XRef;
+use hayro::hayro_syntax::{Pdf, PdfData};
 use hayro::kurbo::{Affine, Point};
-use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::Pixmap;
+use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
+use hayro::vello_cpu::color::{AlphaColor, Srgb};
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use rustgis_geom::Coord;
 
@@ -36,6 +39,10 @@ const MAX_SIDE: f64 = 65_535.0;
 pub const MAX_BYTES: u64 = 1 << 30;
 /// The most other pages a notice names.
 const NAMED_PAGES: usize = 20;
+/// The most PDF layers a page is read as: the others are drawn with what is in none.
+const MAX_LAYERS: usize = 64;
+/// The longest a PDF layer's name is, in characters, with the names it is nested in.
+const MAX_NAME: usize = 200;
 
 /// Reads page `page` of the PDF at `path` (its number, from 1; the first when `None`), placed by
 /// its coordinates when `place` (else a scan, as `"as": "scan"` opens it).
@@ -68,13 +75,49 @@ pub fn read_file(path: &Path, page: Option<&str>, place: bool) -> Result<Raster>
 /// its data, and forms drawn within forms multiply the work. `hayro` gives no way to bound or stop
 /// any of them (#2482: decoded-size and work limits need hayro support).
 pub fn read_bytes(name: &str, bytes: Vec<u8>, page: Option<&str>, place: bool) -> Result<Raster> {
-    read_limited(name, bytes, page, place, max_samples())
+    read_limited(name, bytes.into(), page, place, max_samples())
+}
+
+/// Reads a PDF while sharing its original bytes with an embedded layer or download.
+/// The decoder retains the same allocation for the duration of rendering, then releases it.
+pub fn read_shared(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: Option<&str>, place: bool) -> Result<Raster> {
+    read_limited(name, bytes.into(), page, place, max_samples())
 }
 
 /// [`read_bytes`], drawing the page in at most `max` samples (the tests' small limit exercises the
 /// reduction).
-fn read_limited(name: &str, bytes: Vec<u8>, page: Option<&str>, place: bool, max: usize) -> Result<Raster> {
-    if bytes.len() as u64 > MAX_BYTES {
+fn read_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, max: usize) -> Result<Raster> {
+    // A layer of the page, saved as "<page>#<its PDF layer>".
+    if let Some((page, layer)) = page.and_then(|p| p.split_once(LAYER_MARK)) {
+        let mut all = layers_limited(bytes, Some(page), place, max, Some(layer))?;
+        let mut one = all.layers.pop().ok_or_else(|| DataError::Format(format!("no PDF layer '{layer}' on page {page}")))?;
+        one.raster.lost = all.lost;
+        return Ok(one.raster);
+    }
+    let (pdf, number, count) = open(bytes, page)?;
+    let page = pdf.pages().get(number - 1).ok_or_else(|| DataError::Format(format!("no page {number}")))?;
+    let title = if count > 1 { format!("{name} page {number}") } else { name.to_string() };
+    crate::progress::check()?;
+    let (mut r, scale) = draw(page, &title, max)?;
+    crate::progress::check()?;
+    r.lost.extend(more_pages(number, count));
+    Ok(if place { place_by_viewport(r, page, scale) } else { r })
+}
+
+/// That a PDF of `count` pages has others than page `number`, when it has.
+fn more_pages(number: usize, count: usize) -> Option<String> {
+    // Only the pages named are written out, however many the file has.
+    let others = count.checked_sub(1).filter(|o| *o > 0)?;
+    let shown: Vec<String> = (1..=count).filter(|n| *n != number).take(NAMED_PAGES).map(|n| n.to_string()).collect();
+    let more = others.saturating_sub(NAMED_PAGES);
+    let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+    Some(format!("it has {others} more pages ({}{tail}): add one with \"layer\"", shown.join(", ")))
+}
+
+/// The PDF in `bytes`, the number of its page `page` (from 1; the first when `None`), and how
+/// many pages it has.
+fn open(bytes: PdfData, page: Option<&str>) -> Result<(Pdf, usize, usize)> {
+    if bytes.as_ref().len() as u64 > MAX_BYTES {
         return Err(DataError::Format(format!("the PDF is larger than {} MB, too large to open", MAX_BYTES >> 20)));
     }
     crate::progress::check()?;
@@ -84,8 +127,7 @@ fn read_limited(name: &str, bytes: Vec<u8>, page: Option<&str>, place: bool, max
             hayro::hayro_syntax::LoadPdfError::Invalid => "not a PDF RustGIS can read".to_string(),
         })
     })?;
-    let pages = pdf.pages();
-    let count = pages.len();
+    let count = pdf.pages().len();
     if count == 0 {
         return Err(DataError::Format("the PDF has no pages".into()));
     }
@@ -100,73 +142,350 @@ fn read_limited(name: &str, bytes: Vec<u8>, page: Option<&str>, place: bool, max
             .filter(|n| (1..=count).contains(n))
             .ok_or_else(|| DataError::Format(format!("no page '{p}': give a number from 1 to {count}")))?,
     };
-    let Some(page) = pages.get(number - 1) else {
-        return Err(DataError::Format(format!("no page {number}")));
-    };
-    let title = if count > 1 { format!("{name} page {number}") } else { name.to_string() };
-    crate::progress::check()?;
-    let (mut r, scale) = draw(page, &title, max)?;
-    crate::progress::check()?;
-    if count > 1 {
-        // Only the pages named are written out, however many the file has.
-        let others = count - 1;
-        let shown: Vec<String> = (1..=count).filter(|n| *n != number).take(NAMED_PAGES).map(|n| n.to_string()).collect();
-        let more = others.saturating_sub(NAMED_PAGES);
-        let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
-        r.lost.push(format!("it has {others} more pages ({}{tail}): add one with \"layer\"", shown.join(", ")));
-    }
-    Ok(if place { place_by_viewport(r, page, scale) } else { r })
+    Ok((pdf, number, count))
 }
 
-/// The page drawn on white, as red, green and blue bands, and the pixels a point spans: at
-/// [`DPI`], or less where its bands wouldn't fit in `max` samples or within the renderer's limit
-/// (said in `lost`).
-fn draw(page: &Page<'_>, name: &str, max: usize) -> Result<(Raster, f64)> {
-    let (w, h) = page.render_dimensions();
-    let (w, h) = (f64::from(w), f64::from(h));
-    if !(w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite()) {
-        return Err(DataError::Format("the page has no area".into()));
-    }
-    let wanted = DPI / 72.0;
-    // Three samples a pixel kept (red, green, blue); the drawing's four bytes a pixel are a
-    // fraction of what they take as `f32`.
-    let fits = (max as f64 / 3.0 / (w * h)).sqrt();
-    let largest = MAX_SIDE / w.max(h);
-    let scale = wanted.min(largest).min(fits);
-    if w * scale < 1.0 || h * scale < 1.0 {
-        return Err(DataError::Format("the page is too large to draw".into()));
-    }
-    let settings = PixmapSettings { x_scale: scale as f32, y_scale: scale as f32, bg_color: WHITE };
-    // What couldn't be drawn, counted by kind: images, fonts, annotations, and anything else; and
-    // whether `hayro` asked for a font program it carries: a standard font not in the file, or a
-    // stand-in for another font not in the file.
-    let warned: Arc<[AtomicUsize; 4]> = Arc::new(Default::default());
-    let asked = Arc::new(AtomicBool::new(false));
-    let defaults = InterpreterSettings::default();
-    let resolve = Arc::clone(&defaults.font_resolver);
-    let (sink, asked_by) = (Arc::clone(&warned), Arc::clone(&asked));
-    let interpret = InterpreterSettings {
-        warning_sink: Arc::new(move |w| {
-            let kind = match w {
-                InterpreterWarning::ImageDecodeFailure => 0,
-                InterpreterWarning::UnsupportedFont => 1,
-                InterpreterWarning::UnresolvedAnnotationAppearance => 2,
-                _ => 3,
-            };
-            if let Some(n) = sink.get(kind) {
-                n.fetch_add(1, Ordering::Relaxed);
-            }
-        }),
-        font_resolver: Arc::new(move |query: &FontQuery| {
-            // Every query, a standard one too: `hayro` asks for a simple font not in the file (an
-            // Arial) as the standard font it picks for it, so the query alone can't tell a
-            // stand-in from one of the standard 14 drawn in its own.
-            asked_by.store(true, Ordering::Relaxed);
-            resolve(query)
-        }),
-        ..defaults
+/// What a layer's subdataset puts between its page and its PDF layer's name ("1#Mapa / Rios");
+/// nothing follows it for the content in no layer.
+pub const LAYER_MARK: char = '#';
+/// The name of the layer holding what a page draws whatever its PDF layers.
+pub const OUTSIDE: &str = "Not in a PDF layer";
+
+/// One of a page's PDF layers (optional content groups, #3442), drawn alone.
+pub struct PdfLayer {
+    /// Its group's name, after the names of those it is nested in ("Mapa / Rios").
+    pub name: String,
+    /// Whether the PDF shows it when opened.
+    pub visible: bool,
+    /// What reads it again ([`read_shared`]'s `page`).
+    pub subdataset: String,
+    /// Its drawing: red, green, blue and alpha, transparent where it has nothing.
+    pub raster: Raster,
+}
+
+/// A page's PDF layers, the top first, and what is said of them all.
+pub struct PdfLayers {
+    pub layers: Vec<PdfLayer>,
+    pub lost: crate::loss::Notes,
+}
+
+/// Page `page` of a PDF as one layer for each of its PDF layers, and one for what is in none
+/// ([`OUTSIDE`], left out when empty): none when it has no PDF layers, to read as a picture.
+/// They share the memory one page is drawn in.
+pub fn read_layers(bytes: std::sync::Arc<Vec<u8>>, page: Option<&str>, place: bool) -> Result<PdfLayers> {
+    read_layers_limited(bytes.into(), page, place, max_samples())
+}
+
+/// [`read_layers`] in at most `max` samples.
+fn read_layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize) -> Result<PdfLayers> {
+    layers_limited(bytes, page, place, max, None)
+}
+
+/// A PDF layer: its group, its name, and whether it is on when the PDF opens.
+struct Group {
+    id: ObjectIdentifier,
+    name: String,
+    on: bool,
+}
+
+/// The PDF's layers, in the order a reader lists them (the top first), with their names; how many
+/// of the names are cut; and how many of their characters couldn't be read.
+fn groups(pdf: &Pdf) -> (Vec<Group>, usize, usize) {
+    let xref = pdf.xref();
+    let Some(props) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"OCProperties".as_slice())) else {
+        return (Vec::new(), 0, 0);
     };
-    let pixmap = hayro::render(page, &RenderCache::new(), &interpret, &RenderSettings::default(), &settings);
+    let refs = |d: &Dict, key: &[u8]| -> Vec<ObjectIdentifier> {
+        d.get::<Array>(key).map(|a| a.raw_iter().filter_map(|i| i.as_obj_ref()).map(Into::into).collect()).unwrap_or_default()
+    };
+    let all = refs(&props, b"OCGs");
+    let unreadable = all
+        .iter()
+        .filter_map(|id| xref.get::<Dict>(*id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())))
+        .map(|n| text_string(n.as_bytes()).1)
+        .fold(0usize, usize::saturating_add);
+    let d = props.get::<Dict>(b"D");
+    // As hayro draws them: all on, or all off with /BaseState /OFF, then /ON and /OFF.
+    let base = d.as_ref().and_then(|d| d.get::<Name>(b"BaseState".as_slice())).is_none_or(|n| n.as_str() != "OFF");
+    let set = |d: &Dict, key: &[u8]| -> HashSet<ObjectIdentifier> { refs(d, key).into_iter().collect() };
+    let (on, off) = d.as_ref().map(|d| (set(d, b"ON"), set(d, b"OFF"))).unwrap_or_default();
+    let (member, mut seen): (HashSet<_>, HashSet<_>) = (all.iter().copied().collect(), HashSet::new());
+    let mut named = Vec::new();
+    if let Some(order) = d.as_ref().and_then(|d| d.get::<Array>(b"Order".as_slice())) {
+        walk(&order, xref, &member, "", (&mut named, &mut seen), 0);
+    }
+    for id in all {
+        if seen.insert(id) {
+            let (name, cut) = group_name(xref, id);
+            named.push((id, name, cut));
+        }
+    }
+    // A name a group shares with one before it is numbered, so each layer opens again as itself.
+    // Each name's count goes on from its last number, so a run of one name is numbered in linear time.
+    let (mut groups, mut taken, mut next) = (Vec::with_capacity(named.len()), HashSet::new(), HashMap::new());
+    let cut = named.iter().filter(|(_, _, cut)| *cut).count();
+    for (id, first, _) in named {
+        let mut n = next.get(&first).copied().unwrap_or(1);
+        let mut name = first.clone();
+        while !taken.insert(name.clone()) {
+            n += 1;
+            name = format!("{first} ({n})");
+        }
+        next.insert(first, n);
+        groups.push(Group { id, name, on: !off.contains(&id) && (base || on.contains(&id)) });
+    }
+    (groups, cut, unreadable)
+}
+
+/// A group's `/Name`, or "Unnamed" when it has none or an empty one (whose subdataset would be
+/// [`OUTSIDE`]'s).
+fn group_name(xref: &XRef, id: ObjectIdentifier) -> (String, bool) {
+    let name = xref.get::<Dict>(id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())).map(|n| text(n.as_bytes()));
+    name.filter(|n| !n.is_empty()).map_or_else(|| ("Unnamed".into(), false), |n| clip(&n))
+}
+
+/// `name` cut to [`MAX_NAME`] characters, with "…" where it is cut, so names nested under long
+/// labels stay short however deep they are.
+/// Whether it was cut is given too: a cut label or name always makes the full name it is in too
+/// long, so the full name's cut tells it.
+fn clip(name: &str) -> (String, bool) {
+    match name.char_indices().nth(MAX_NAME) {
+        Some((at, _)) => (format!("{}\u{2026}", name.get(..at).unwrap_or_default()), true),
+        None => (name.to_string(), false),
+    }
+}
+
+/// The groups of `all` an `/Order` array lists, after `prefix` ("Mapa / "): a group followed by
+/// an array has its children there, and an array whose first entry is text is a collection of
+/// its own, labelled by it.
+fn walk(
+    order: &Array,
+    xref: &XRef,
+    all: &HashSet<ObjectIdentifier>,
+    prefix: &str,
+    (named, seen): (&mut Vec<(ObjectIdentifier, String, bool)>, &mut HashSet<ObjectIdentifier>),
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    let (mut prefix, mut parent) = (prefix.to_string(), None);
+    for (i, item) in order.raw_iter().enumerate() {
+        match item {
+            MaybeRef::Ref(r) => {
+                let id = r.into();
+                if all.contains(&id) && seen.insert(id) {
+                    let (name, cut) = clip(&format!("{prefix}{}", group_name(xref, id).0));
+                    parent = Some(format!("{name} / "));
+                    named.push((id, name, cut));
+                }
+            }
+            MaybeRef::NotRef(o) => {
+                if let Some(a) = o.clone().into_array() {
+                    let labelled =
+                        a.raw_iter().next().is_some_and(|i| matches!(i, MaybeRef::NotRef(o) if o.clone().into_string().is_some()));
+                    let under = if labelled { None } else { parent.as_deref() };
+                    walk(&a, xref, all, under.unwrap_or(&prefix), (&mut *named, &mut *seen), depth + 1);
+                } else if let Some(label) = o.into_string().filter(|_| i == 0) {
+                    prefix = format!("{} / ", clip(&format!("{prefix}{}", clip(&text(label.as_bytes())).0)).0);
+                }
+            }
+        }
+    }
+}
+
+/// A PDF layer's name or label as text ([`text_string`]); what of the names couldn't be read is
+/// counted by [`groups`].
+fn text(b: &[u8]) -> String {
+    text_string(b).0
+}
+
+/// [`read_layers`], or with `only` the layer of that name alone ("" for [`OUTSIDE`]), drawn as
+/// when all are, and kept when empty.
+fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, only: Option<&str>) -> Result<PdfLayers> {
+    let (pdf, number, count) = open(bytes, page)?;
+    let (mut groups, cut, unreadable) = groups(&pdf);
+    let mut out = PdfLayers { layers: Vec::new(), lost: crate::loss::Notes::new() };
+    out.lost.extend(more_pages(number, count));
+    match unreadable {
+        0 => {}
+        1 => out.lost.push("1 character of its PDF layer names couldn't be read: replaced"),
+        n => out.lost.push(format!("{n} characters of its PDF layer names couldn't be read: replaced")),
+    }
+    if cut > 0 {
+        out.lost.push(format!("{cut} PDF layer names are cut to {MAX_NAME} characters"));
+    }
+    // Past the first MAX_LAYERS, groups are left to the content in none, as the PDF opens them.
+    let ids: Vec<ObjectIdentifier> = groups.iter().map(|g| g.id).collect();
+    let rest: Vec<ObjectIdentifier> = groups.iter().skip(MAX_LAYERS).filter(|g| g.on).map(|g| g.id).collect();
+    if groups.len() > MAX_LAYERS {
+        let other = groups.len() - MAX_LAYERS;
+        out.lost.push(format!(
+            "it has {} PDF layers: the first {MAX_LAYERS} are layers of their own, the other {other} are drawn in '{OUTSIDE}'",
+            groups.len()
+        ));
+        groups.truncate(MAX_LAYERS);
+    }
+    if groups.is_empty() && only.is_none_or(|o| !o.is_empty()) {
+        return match only {
+            Some(o) => Err(DataError::Format(format!("no PDF layer '{o}' on page {number}"))),
+            None => Ok(out),
+        };
+    }
+    let picked: Vec<&Group> = match only {
+        Some("") => Vec::new(),
+        Some(o) => {
+            vec![groups.iter().find(|g| g.name == o).ok_or_else(|| DataError::Format(format!("no PDF layer '{o}' on page {number}")))?]
+        }
+        None => groups.iter().collect(),
+    };
+    let Some(page) = pdf.pages().get(number - 1) else { return Err(DataError::Format(format!("no page {number}"))) };
+    // Every layer's four bands, and the content in none's, share what one page is drawn in.
+    let (scale, note) = scale_for(page, max, 4.0 * (groups.len() + 1) as f64)?;
+    out.lost.extend(note);
+    let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id());
+    let pages = catalog.and_then(|c| c.get_ref(b"Pages".as_slice())).ok_or_else(|| DataError::Format("the PDF has no page tree".into()))?;
+    // The page drawn with only `on` of its layers on, from a copy of the file whose catalog an
+    // update at its end rewrites (hayro draws by the catalog's default configuration).
+    let draw_with = |on: Option<ObjectIdentifier>, warned: &Warned| -> Result<Pixmap> {
+        crate::progress::check()?;
+        let on: Vec<ObjectIdentifier> = on.into_iter().chain(rest.iter().copied()).collect();
+        let copy = with_only(pdf.data().as_ref(), pdf.xref().root_id(), pages.into(), &ids, &on).and_then(|b| Pdf::new(b).ok());
+        let drawn =
+            copy.as_ref().filter(|c| only_on(c)).and_then(|c| c.pages().get(number - 1).map(|p| render(p, scale, TRANSPARENT, warned)));
+        drawn.ok_or_else(|| DataError::Format("its PDF layers can't be drawn one by one: open it with \"pdfLayers\": false".into()))
+    };
+    // A layer kept when it has something, or when asked for by name; else its name kept in `empty`.
+    let mut empty = Vec::new();
+    let mut add = |out: &mut PdfLayers, key: &str, visible: bool, (r, any): (Raster, bool)| {
+        if any || only.is_some() {
+            let (name, raster) = (r.name.clone(), if place { place_by_viewport(r, page, scale) } else { r });
+            out.layers.push(PdfLayer { name, visible, subdataset: format!("{number}{LAYER_MARK}{key}"), raster });
+        } else if !key.is_empty() {
+            empty.push(format!("'{key}'"));
+        }
+    };
+    // What `hayro` warns of: each layer's drawing has what is in none too, so only what a layer's
+    // drawing warns of beyond that one's is its own.
+    let none_warned = Warned::default();
+    let none = draw_with(None, &none_warned)?;
+    let (base, mut asked) = (none_warned.counts(), none_warned.asked());
+    let mut counts = base;
+    for g in picked {
+        let warned = Warned::default();
+        add(&mut out, &g.name, g.on, rgba(&draw_with(Some(g.id), &warned)?, Some(&none), &g.name)?);
+        for ((total, n), b) in counts.iter_mut().zip(warned.counts()).zip(base) {
+            *total = total.saturating_add(n.saturating_sub(b));
+        }
+        asked |= warned.asked();
+    }
+    if only.is_none_or(str::is_empty) {
+        add(&mut out, "", true, rgba(&none, None, OUTSIDE)?);
+    }
+    // Nothing drawn at all (a copy that can't be decrypted, say): the caller reads a picture.
+    if out.layers.is_empty() && only.is_none() {
+        out.lost.push("its PDF layers couldn't be drawn; the page is read as one picture");
+    } else if let [one] = empty.as_slice() {
+        out.lost.push(format!("its PDF layer {one} has nothing on this page: left out"));
+    } else if empty.len() > 1 {
+        let more = empty.len().saturating_sub(NAMED_PAGES);
+        let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+        let shown = empty.iter().take(NAMED_PAGES).cloned().collect::<Vec<_>>().join(", ");
+        out.lost.push(format!("{} of its PDF layers have nothing on this page, left out: {shown}{tail}", empty.len()));
+    }
+    // A page read as one picture says these itself.
+    if !out.layers.is_empty() || only.is_some() {
+        say_unread(page, counts, asked, &mut out.lost)?;
+    }
+    // Where the page is placed is said once, for all its layers.
+    let said = out.layers.iter_mut().map(|l| std::mem::take(&mut l.raster.lost)).last();
+    out.lost.extend(said.into_iter().flatten());
+    Ok(out)
+}
+
+/// `bytes`, a PDF whose catalog is `root`, with an update at its end giving it a catalog of only
+/// its page tree `pages` and its PDF layers `all`, all off but those `on`; none when what follows
+/// its last `startxref` isn't a number (the update's `/Prev` is only ever one).
+fn with_only(
+    bytes: &[u8],
+    root: ObjectIdentifier,
+    pages: ObjectIdentifier,
+    all: &[ObjectIdentifier],
+    on: &[ObjectIdentifier],
+) -> Option<Vec<u8>> {
+    let r = |id: &ObjectIdentifier| format!("{} {} R", id.obj_number, id.gen_number);
+    let prev = match bytes.windows(9).rposition(|w| w == b"startxref") {
+        Some(at) => {
+            let tail = String::from_utf8_lossy(bytes.get(at + 9..bytes.len().min(at + 40)).unwrap_or_default()).into_owned();
+            Some(tail.split_whitespace().next()?.parse::<u64>().ok()?)
+        }
+        None => None,
+    };
+    let mut out = bytes.to_vec();
+    out.push(b'\n');
+    let at = out.len();
+    let all: Vec<String> = all.iter().map(r).collect();
+    out.extend(
+        format!(
+            "{} {} obj\n<< /Type /Catalog /Pages {} /OCProperties << /OCGs [{}] /D << /BaseState /OFF /ON [{}] /RustGISOnly true >> >> >>\nendobj\n",
+            root.obj_number,
+            root.gen_number,
+            r(&pages),
+            all.join(" "),
+            on.iter().map(r).collect::<Vec<_>>().join(" ")
+        )
+        .bytes(),
+    );
+    let xref = out.len();
+    let entry = format!("{at:010} {:05} n \n", root.gen_number);
+    let prev = prev.map(|p| format!(" /Prev {p}")).unwrap_or_default();
+    let size = root.obj_number + 1;
+    out.extend(
+        format!("xref\n{} 1\n{entry}trailer\n<< /Size {size} /Root {}{prev} >>\nstartxref\n{xref}\n%%EOF\n", root.obj_number, r(&root))
+            .bytes(),
+    );
+    Some(out)
+}
+
+/// Whether hayro reads the catalog [`with_only`] wrote (not one a broken file's repair found).
+fn only_on(pdf: &Pdf) -> bool {
+    let xref = pdf.xref();
+    let d = xref
+        .get::<Dict>(xref.root_id())
+        .and_then(|c| c.get::<Dict>(b"OCProperties".as_slice()))
+        .and_then(|p| p.get::<Dict>(b"D".as_slice()));
+    d.is_some_and(|d| d.contains_key(b"RustGISOnly".as_slice()))
+}
+
+/// A drawing on a transparent background as red, green, blue and alpha bands, named `name`,
+/// transparent where it is as `under` (drawn with no layer on) is, and whether anything is left.
+fn rgba(drawn: &Pixmap, under: Option<&Pixmap>, name: &str) -> Result<(Raster, bool)> {
+    let (w, h) = (u32::from(drawn.width()), u32::from(drawn.height()));
+    let mut bands: Vec<Vec<f32>> = (0..4).map(|_| grid(w as usize, h as usize)).collect::<Result<_>>()?;
+    let under = under.map(|u| u.data_as_u8_slice().as_chunks::<4>().0);
+    let mut any = false;
+    for (i, px) in drawn.data_as_u8_slice().as_chunks::<4>().0.iter().take(w as usize * h as usize).enumerate() {
+        let keep = px[3] > 0 && under.is_none_or(|u| u.get(i) != Some(px));
+        any |= keep;
+        // Premultiplied colours, divided by their alpha.
+        let a = u32::from(px[3]);
+        let colour = |c: u8| ((u32::from(c) * 255 + a / 2) / a.max(1)).min(255) as f32;
+        let v = if keep { [colour(px[0]), colour(px[1]), colour(px[2]), f32::from(px[3])] } else { [0.0; 4] };
+        for (band, v) in bands.iter_mut().zip(v) {
+            band.push(v);
+        }
+    }
+    let mut r = Raster::new(name, w, h, bands, unreferenced(w, h), Crs::LonLat, None, ColorHint::Rgb { alpha: true }, "UInt8")?;
+    r.georeferenced = false;
+    Ok((r, any))
+}
+
+/// The page drawn on white, as red, green and blue bands, and the pixels a point spans
+/// ([`scale_for`]'s, three samples a pixel).
+fn draw(page: &Page<'_>, name: &str, max: usize) -> Result<(Raster, f64)> {
+    let (scale, note) = scale_for(page, max, 3.0)?;
+    let warned = Warned::default();
+    let pixmap = render(page, scale, WHITE, &warned);
     let (pw, ph) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
     // On an opaque background every pixel is opaque, so its premultiplied colour is its colour:
     // red, green and blue, the alpha left out.
@@ -180,10 +499,14 @@ fn draw(page: &Page<'_>, name: &str, max: usize) -> Result<(Raster, f64)> {
     drop(pixmap);
     let mut r = Raster::new(name, pw, ph, bands, unreferenced(pw, ph), Crs::LonLat, None, ColorHint::Rgb { alpha: false }, "UInt8")?;
     r.georeferenced = false;
-    if scale < wanted * 0.999 {
-        let why = if fits <= largest { "to fit in memory" } else { "the largest size it can be drawn at" };
-        r.lost.push(format!("its page is drawn at {:.0} dots an inch, not {DPI:.0}, {why}", scale * 72.0));
-    }
+    r.lost.extend(note);
+    say_unread(page, warned.counts(), warned.asked(), &mut r.lost)?;
+    Ok((r, scale))
+}
+
+/// Says in `lost` what `hayro` warned of while drawing `page`, `counts` times of each kind
+/// ([`Warned`]), and, when it `asked` for a font it carries, which fonts are drawn in a stand-in.
+fn say_unread(page: &Page<'_>, counts: [usize; 4], asked: bool, lost: &mut crate::loss::Notes) -> Result<()> {
     // `hayro` warns each time it meets one, not which one it is: an image (or its soft mask, which
     // it can't be told from) each time it is drawn, a font each time it is chosen (`Tf`), whether
     // or not text is then shown in it. The counts are of times, not of images or fonts. The last
@@ -194,18 +517,18 @@ fn draw(page: &Page<'_>, name: &str, max: usize) -> Result<(Raster, f64)> {
         "an annotation whose appearance can't be found is left out",
         "something on the page can't be drawn and is left out",
     ];
-    for (count, what) in warned.iter().map(|n| n.load(Ordering::Relaxed)).zip(warnings) {
+    for (count, what) in counts.into_iter().zip(warnings) {
         match count {
             0 => {}
-            1 => r.lost.push(format!("{what} (once)")),
-            n => r.lost.push(format!("{what} ({n} times)")),
+            1 => lost.push(format!("{what} (once)")),
+            n => lost.push(format!("{what} ({n} times)")),
         }
     }
     // Only when `hayro` asked for a font it carries is the page looked through for which fonts are
     // stand-ins. A search that stopped before naming one, or that met a Type 3 font whose glyphs it
     // doesn't read, says one may be; one that looked at everything else and named none found only
     // standard fonts.
-    if asked.load(Ordering::Relaxed) {
+    if asked {
         let found = substituted_fonts(page, FONT_SEARCH_BYTES, FONT_SEARCH_WORK)?;
         let shown: Vec<&str> = found.names.iter().take(MISSING_FONTS_NAMED).map(String::as_str).collect();
         let left = found.keys.len().saturating_sub(shown.len());
@@ -216,16 +539,14 @@ fn draw(page: &Page<'_>, name: &str, max: usize) -> Result<(Raster, f64)> {
             (true, n) => format!(", and {n} more (perhaps others)"),
         };
         if !shown.is_empty() {
-            r.lost.push(format!("fonts not in the file are drawn in a stand-in font: {}{tail}", shown.join(", ")));
+            lost.push(format!("fonts not in the file are drawn in a stand-in font: {}{tail}", shown.join(", ")));
         } else if found.stopped {
-            r.lost.push("fonts not in the file may be drawn in a stand-in font (the search for them stopped early)".into());
+            lost.push("fonts not in the file may be drawn in a stand-in font (the search for them stopped early)");
         } else if found.type3 {
-            r.lost.push(
-                "fonts not in the file may be drawn in a stand-in font (inside Type 3 fonts, whose glyphs aren't looked through)".into(),
-            );
+            lost.push("fonts not in the file may be drawn in a stand-in font (inside Type 3 fonts, whose glyphs aren't looked through)");
         }
     }
-    Ok((r, scale))
+    Ok(())
 }
 
 /// The most names of fonts not in the file kept, the most named in a notice, and the most told
@@ -670,6 +991,83 @@ fn program_rejected(font: &Dict<'_>) -> bool {
     loaded.is_some() && asked.load(Ordering::Relaxed)
 }
 
+/// The pixels a point spans when the page is drawn: at [`DPI`], or less where `per_pixel`
+/// samples a pixel wouldn't fit in `max` or within the renderer's limit, and then why.
+fn scale_for(page: &Page<'_>, max: usize, per_pixel: f64) -> Result<(f64, Option<String>)> {
+    let (w, h) = page.render_dimensions();
+    let (w, h) = (f64::from(w), f64::from(h));
+    if !(w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite()) {
+        return Err(DataError::Format("the page has no area".into()));
+    }
+    let wanted = DPI / 72.0;
+    // The drawing's four bytes a pixel are a fraction of what the samples take as `f32`.
+    let fits = (max as f64 / per_pixel / (w * h)).sqrt();
+    let largest = MAX_SIDE / w.max(h);
+    let scale = wanted.min(largest).min(fits);
+    if w * scale < 1.0 || h * scale < 1.0 {
+        return Err(DataError::Format("the page is too large to draw".into()));
+    }
+    let why = if fits <= largest { "to fit in memory" } else { "the largest size it can be drawn at" };
+    let note = (scale < wanted * 0.999).then(|| format!("its page is drawn at {:.0} dots an inch, not {DPI:.0}, {why}", scale * 72.0));
+    Ok((scale, note))
+}
+
+/// The page drawn at `scale` pixels a point on `background`, what `hayro` warns of counted in
+/// `warned`.
+fn render(page: &Page<'_>, scale: f64, background: AlphaColor<Srgb>, warned: &Warned) -> Pixmap {
+    let settings = PixmapSettings { x_scale: scale as f32, y_scale: scale as f32, bg_color: background };
+    hayro::render(page, &RenderCache::new(), &warned.settings(), &RenderSettings::default(), &settings)
+}
+
+/// What `hayro` warns of while it draws, counted by kind: images, fonts, annotations, and anything
+/// else; and whether it asked for a font program it carries: a standard font not in the file, or
+/// a stand-in for another font not in the file.
+#[derive(Default)]
+struct Warned {
+    kinds: Arc<[AtomicUsize; 4]>,
+    asked: Arc<AtomicBool>,
+}
+
+impl Warned {
+    /// Settings that count into these.
+    fn settings(&self) -> InterpreterSettings {
+        let defaults = InterpreterSettings::default();
+        let resolve = Arc::clone(&defaults.font_resolver);
+        let (sink, asked_by) = (Arc::clone(&self.kinds), Arc::clone(&self.asked));
+        InterpreterSettings {
+            warning_sink: Arc::new(move |w| {
+                let kind = match w {
+                    InterpreterWarning::ImageDecodeFailure => 0,
+                    InterpreterWarning::UnsupportedFont => 1,
+                    InterpreterWarning::UnresolvedAnnotationAppearance => 2,
+                    _ => 3,
+                };
+                if let Some(n) = sink.get(kind) {
+                    n.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            font_resolver: Arc::new(move |query: &FontQuery| {
+                // Every query, a standard one too: `hayro` asks for a simple font not in the file
+                // (an Arial) as the standard font it picks for it, so the query alone can't tell
+                // a stand-in from one of the standard 14 drawn in its own.
+                asked_by.store(true, Ordering::Relaxed);
+                resolve(query)
+            }),
+            ..defaults
+        }
+    }
+
+    /// The times of each kind warned of.
+    fn counts(&self) -> [usize; 4] {
+        std::array::from_fn(|k| self.kinds.get(k).map_or(0, |n| n.load(Ordering::Relaxed)))
+    }
+
+    /// Whether `hayro` asked for a font program it carries.
+    fn asked(&self) -> bool {
+        self.asked.load(Ordering::Relaxed)
+    }
+}
+
 /// A GeoPDF viewport: its rectangle on the page, its control points (latitude, longitude) and
 /// where they lie in that rectangle (fractions of it), and its coordinate system with the PROJ
 /// definition whose datum the points are given on.
@@ -1110,6 +1508,24 @@ mod tests {
         }
         out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
         out
+    }
+
+    /// A PDF of these objects, numbered from 1 (the first its catalog), with a correct
+    /// cross-reference table.
+    fn build(objects: &[String]) -> Vec<u8> {
+        let mut out = String::from("%PDF-1.7\n");
+        let mut at = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            at.push(out.len());
+            out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+        }
+        let xref = out.len();
+        out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+        for a in at {
+            out.push_str(&format!("{a:010} 00000 n \n"));
+        }
+        out.push_str(&format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1));
+        out.into_bytes()
     }
 
     /// A stream object of dictionary entries `dict` holding `data`.
@@ -1799,6 +2215,12 @@ mod tests {
 
     #[test]
     fn hostile_pdfs_are_refused_or_drawn_small_never_a_panic() {
+        // What follows the last `startxref` isn't a number: no copy is made from it, and that is said.
+        let good = String::from_utf8(layered_pdf("<< >>")).unwrap();
+        let at = good.rfind("startxref\n").unwrap() + "startxref\n".len();
+        let bad = format!("{}1>>/Root 9 0 R\n%%EOF\n", &good[..at]);
+        let e = read_layers(bad.into_bytes().into(), None, true).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("can't be drawn one by one"), "{e}");
         assert!(read_bytes("x", b"not a pdf".to_vec(), None, true).unwrap_err().to_string().contains("not a PDF"));
         // Cut short: whatever it reads, it doesn't panic.
         let whole = tiny_pdf("0 0 72 36", "");
@@ -1806,10 +2228,256 @@ mod tests {
             let _ = read_bytes("cut", whole[..cut].to_vec(), None, true);
         }
         // A page ten million points on a side is drawn within the limit, and says so.
-        let r = read_limited("huge", tiny_pdf("0 0 10000000 10000000", ""), None, true, 30_000).unwrap();
+        let r = read_limited("huge", tiny_pdf("0 0 10000000 10000000", "").into(), None, true, 30_000).unwrap();
         assert!(r.width * r.height * 3 <= 30_000 && r.width >= 1, "{} × {}", r.width, r.height);
         assert!(r.lost[0].contains("dots an inch, not 150"), "{:?}", r.lost);
         // A page box of no area: drawn at a size the renderer gives it, or refused, never a panic.
         let _ = read_bytes("flat", tiny_pdf("0 0 72 0", ""), None, true);
+    }
+
+    /// A 72 × 36 point page with four squares, 10 points a side, along its foot: red outside every
+    /// group, then green in "Relevo", blue in "Água" (its name in UTF-16) and yellow in "Quadro"
+    /// (objects 5 to 7), and a group "Vazio" (8) with nothing in it; `d` is the default
+    /// configuration's dictionary.
+    fn layered_pdf(d: &str) -> Vec<u8> {
+        layered(SQUARES, d)
+    }
+
+    /// [`layered_pdf`]'s four squares.
+    const SQUARES: &str = "1 0 0 rg 0 0 10 10 re f /OC /a BDC 0 1 0 rg 20 0 10 10 re f EMC \
+                           /OC /b BDC 0 0 1 rg 40 0 10 10 re f EMC /OC /c BDC 1 1 0 rg 60 0 10 10 re f EMC";
+
+    /// [`layered_pdf`]'s groups with this `content` drawn on the page.
+    fn layered(content: &str, d: &str) -> Vec<u8> {
+        build(&layered_objects(content, d))
+    }
+
+    /// [`layered`]'s objects, for a test to change before [`build`].
+    fn layered_objects(content: &str, d: &str) -> Vec<String> {
+        vec![
+            format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R 7 0 R 8 0 R] /D {d} >> >>"),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 36] /Contents 4 0 R \
+             /Resources << /Properties << /a 5 0 R /b 6 0 R /c 7 0 R >> >> >>"
+                .to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /OCG /Name (Relevo) >>".to_string(),
+            "<< /Type /OCG /Name <FEFF00C1006700750061> >>".to_string(),
+            "<< /Type /OCG /Name (Quadro) >>".to_string(),
+            "<< /Type /OCG /Name (Vazio) >>".to_string(),
+        ]
+    }
+
+    /// The names of the layers read from these objects.
+    fn layer_names(objects: &[String]) -> Vec<String> {
+        read_layers(build(objects).into(), None, true).unwrap().layers.into_iter().map(|l| l.name).collect()
+    }
+
+    #[test]
+    fn groups_without_a_name_or_named_in_another_encoding_are_named_and_kept() {
+        let mut objects = layered_objects(SQUARES, "<< >>");
+        // No /Name, and an empty one: named, so their squares stay in a layer that opens again.
+        objects[4] = "<< /Type /OCG >>".into();
+        objects[6] = "<< /Type /OCG /Name () >>".into();
+        assert_eq!(layer_names(&objects), ["Unnamed", "Água", "Unnamed (2)", OUTSIDE]);
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        let yellow = read_bytes("m", build(&objects), Some(&all.layers[2].subdataset), true).unwrap();
+        assert_eq!(square(&yellow, 60.0), [255.0, 255.0, 0.0, 255.0]);
+        // PDFDocEncoding (0x8A is a minus sign), and UTF-8 after its byte order mark.
+        objects[4] = "<< /Type /OCG /Name <526F616473208A204D616A6F72> >>".into();
+        objects[6] = "<< /Type /OCG /Name <EFBBBFC38167756120> >>".into();
+        assert_eq!(layer_names(&objects), ["Roads \u{2212} Major", "Água", "Água ", OUTSIDE]);
+        // A name longer than MAX_NAME characters is cut, and said once with the count.
+        objects[4] = format!("<< /Type /OCG /Name ({}) >>", "A".repeat(300));
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert_eq!(all.layers[0].name.chars().count(), MAX_NAME + 1);
+        let said = format!("1 PDF layer names are cut to {MAX_NAME} characters");
+        assert!(all.lost.says(&said), "{:?}", all.lost);
+    }
+
+    #[test]
+    fn layer_names_that_cant_be_read_are_said_with_a_count() {
+        // A lone UTF-16 surrogate in one name: replaced, and said once with the count.
+        let mut objects = layered_objects(SQUARES, "<< >>");
+        objects[4] = "<< /Type /OCG /Name <FEFF0041D800> >>".into();
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert_eq!(all.layers[0].name, "A\u{FFFD}");
+        assert!(all.lost.says("1 character of its PDF layer names couldn't be read: replaced"), "{:?}", all.lost);
+        // Clean names: nothing said of them.
+        let all = read_layers(layered_pdf("<< >>").into(), None, true).unwrap();
+        assert!(!all.lost.texts().any(|t| t.contains("couldn't be read")), "{:?}", all.lost);
+    }
+
+    #[test]
+    fn what_cant_be_drawn_in_layers_is_said_once_for_the_page() {
+        // A font of a kind that doesn't exist, chosen outside any layer and in layer /a. Each
+        // layer is drawn with what is in none, but the font is said as often as the page chooses it.
+        let content = "BT /F1 12 Tf 5 10 Td (Hi) Tj ET /OC /a BDC BT /F1 9 Tf 20 10 Td (Ho) Tj ET EMC";
+        let mut objects = layered_objects(content, "<< >>");
+        objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 36] /Contents 4 0 R \
+                      /Resources << /Properties << /a 5 0 R /b 6 0 R /c 7 0 R >> /Font << /F1 9 0 R >> >> >>"
+            .into();
+        objects.push("<< /Type /Font /Subtype /Nonsense /BaseFont /Bogus >>".into());
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        let font = "a font that can't be read is chosen: its text is drawn in a stand-in font (2 times)";
+        assert!(all.lost.says(font), "{:?}", all.lost);
+        // One layer opened again by name: what's outside and in it, the same.
+        let one = read_bytes("m", build(&objects), Some(&all.layers[0].subdataset), true).unwrap();
+        assert!(one.lost.says(font), "{:?}", one.lost);
+        // A page that draws cleanly says nothing of the kind.
+        let all = read_layers(layered_pdf("<< >>").into(), None, true).unwrap();
+        assert!(!all.lost.texts().any(|t| t.contains("can't be") || t.contains("stand-in")), "{:?}", all.lost);
+    }
+
+    #[test]
+    fn a_page_of_many_layers_draws_the_first_and_leaves_the_rest_to_the_page() {
+        // 70 groups, the last drawing a magenta square at the top left.
+        let mut objects = layered_objects("", "<< >>");
+        let groups: Vec<String> = (5..75).map(|n| format!("{n} 0 R")).collect();
+        objects[0] = format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{}] /D << >> >> >>", groups.join(" "));
+        objects[2] = objects[2].replace("/c 7 0 R", "/c 7 0 R /z 74 0 R");
+        let content = "/OC /a BDC 0 1 0 rg 20 0 10 10 re f EMC /OC /z BDC 1 0 1 rg 0 20 10 10 re f EMC";
+        objects[3] = format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len());
+        objects.extend((9..75).map(|n| format!("<< /Type /OCG /Name (G{n}) >>")));
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert_eq!(all.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Relevo", OUTSIDE]);
+        let said = format!("it has 70 PDF layers: the first {MAX_LAYERS} are layers of their own, the other 6 are drawn in '{OUTSIDE}'");
+        assert!(all.lost.says(&said), "{:?}", all.lost);
+        // The 63 empty ones in one notice, the first 20 named.
+        let empty: Vec<&str> = all.lost.texts().filter(|t| t.contains("nothing on this page")).collect();
+        assert_eq!(empty.len(), 1, "{empty:?}");
+        assert!(
+            empty[0].starts_with("63 of its PDF layers have nothing on this page, left out: 'Água', 'Quadro', 'Vazio', 'G9', ")
+                && empty[0].ends_with("'G25', and 43 more"),
+            "{}",
+            empty[0]
+        );
+        let outside = &all.layers[1].raster;
+        let at = |b: usize| outside.bands[b].data[20 * outside.width as usize + 10];
+        assert_eq!([at(0), at(1), at(2), at(3)], [255.0, 0.0, 255.0, 255.0]);
+        // A second page is said, as when the page is read as a picture.
+        objects[1] = format!("<< /Type /Pages /Kids [3 0 R {} 0 R] /Count 2 >>", objects.len() + 1);
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 36] >>".into());
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert!(all.lost.iter().any(|t| t.starts_with("it has 1 more pages (2)")), "{:?}", all.lost);
+    }
+
+    #[test]
+    fn a_layer_over_content_of_its_own_colour_leaves_it_to_the_layer_under_it() {
+        // A black frame outside every group, and black text (a square) in "Relevo" lying half on
+        // it, half beside it. A layer is what changes when its group is turned on: where the
+        // group draws the colour already there, it is left to "Not in a PDF layer", so the
+        // layers stacked still give the page, but hiding that layer hides it too (a known limit:
+        // hayro always draws what is in no group, so a group can't be drawn alone).
+        let content = "0 0 0 rg 0 0 30 20 re f /OC /a BDC 0 0 0 rg 20 0 20 10 re f EMC";
+        let all = read_layers(layered(content, "<< >>").into(), None, true).unwrap();
+        let names: Vec<&str> = all.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Relevo", OUTSIDE]);
+        let (black, none) = ([0.0, 0.0, 0.0, 255.0], [0.0; 4]);
+        // Its square beside the frame, at 30–40 points, is in the layer; on the frame, it is not.
+        assert_eq!([20.0, 30.0].map(|at| square(&all.layers[0].raster, at)), [none, black]);
+        assert_eq!([20.0, 30.0].map(|at| square(&all.layers[1].raster, at)), [black, none]);
+    }
+
+    /// Red, green, blue and alpha under the middle of the square `at` points from the page's
+    /// left edge, in a layer drawn at 150 dpi.
+    fn square(r: &Raster, at: f64) -> [f32; 4] {
+        let (col, row) = (((at + 5.0) * DPI / 72.0) as usize, 70);
+        std::array::from_fn(|b| r.bands[b].data[row * r.width as usize + col])
+    }
+
+    #[test]
+    fn a_page_with_layers_opens_one_raster_for_each_on_a_transparent_background() {
+        let d = "<< /Order [7 0 R [(Mapa) 6 0 R 5 0 R] 8 0 R] /OFF [7 0 R] >>";
+        let all = read_layers(layered_pdf(d).into(), None, true).unwrap();
+        let names: Vec<(&str, bool)> = all.layers.iter().map(|l| (l.name.as_str(), l.visible)).collect();
+        assert_eq!(names, [("Quadro", false), ("Mapa / Água", true), ("Mapa / Relevo", true), (OUTSIDE, true)]);
+        assert_eq!(all.lost, ["its PDF layer 'Vazio' has nothing on this page: left out"]);
+        let none = [0.0; 4];
+        let [red, green, blue, yellow] =
+            [[255.0, 0.0, 0.0], [0.0, 255.0, 0.0], [0.0, 0.0, 255.0], [255.0, 255.0, 0.0]].map(|[r, g, b]| [r, g, b, 255.0]);
+        let wanted = [[none, none, none, yellow], [none, none, blue, none], [none, green, none, none], [red, none, none, none]];
+        for (layer, want) in all.layers.iter().zip(wanted) {
+            let r = &layer.raster;
+            assert_eq!((r.width, r.height, r.bands.len()), (150, 75, 4), "{}", layer.name);
+            assert_eq!([0.0, 20.0, 40.0, 60.0].map(|at| square(r, at)), want, "{}", layer.name);
+            assert!(r.lost.is_empty(), "{:?}", r.lost);
+        }
+        // Each layer opens again alone from its subdataset, as drawn with the others.
+        for layer in &all.layers {
+            let one = read_bytes("m", layered_pdf(d), Some(&layer.subdataset), true).unwrap();
+            assert_eq!(one.name, layer.name);
+            assert!(one.bands.iter().zip(&layer.raster.bands).all(|(a, b)| a.data == b.data), "{}", layer.name);
+        }
+        let e = read_bytes("m", layered_pdf(d), Some("1#Lagos"), true).unwrap_err().to_string();
+        assert!(e.contains("no PDF layer 'Lagos'"), "{e}");
+        // A page without layers has none, and opens as one picture.
+        assert!(read_layers(tiny_pdf("0 0 72 36", "").into(), None, true).unwrap().layers.is_empty());
+    }
+
+    #[test]
+    fn layers_follow_the_groups_without_an_order_and_share_the_memory() {
+        // No /Order: the groups' own order; /BaseState /OFF with Água on.
+        let all = read_layers(layered_pdf("<< /BaseState /OFF /ON [6 0 R] >>").into(), None, true).unwrap();
+        let names: Vec<(&str, bool)> = all.layers.iter().map(|l| (l.name.as_str(), l.visible)).collect();
+        assert_eq!(names, [("Relevo", false), ("Água", true), ("Quadro", false), (OUTSIDE, true)]);
+        // Groups nested under another keep its name as a prefix.
+        let all = read_layers(layered_pdf("<< /Order [5 0 R [6 0 R 7 0 R]] >>").into(), None, true).unwrap();
+        let names: Vec<&str> = all.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Relevo", "Relevo / Água", "Relevo / Quadro", OUTSIDE]);
+        // Two groups of one name are told apart, and each opens again as itself.
+        let twice = String::from_utf8(layered_pdf("<< >>")).unwrap().replace("(Quadro)", "(Relevo)");
+        let all = read_layers(twice.clone().into_bytes().into(), None, true).unwrap();
+        let names: Vec<&str> = all.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Relevo", "Água", "Relevo (2)", OUTSIDE]);
+        let yellow = read_bytes("m", twice.into_bytes(), Some(&all.layers[2].subdataset), true).unwrap();
+        assert_eq!(square(&yellow, 60.0), [255.0, 255.0, 0.0, 255.0]);
+        // Four groups and the content outside them, four bands each, share the samples a page has.
+        let all = read_layers_limited(layered_pdf("<< >>").into(), None, true, 30_000).unwrap();
+        assert!(all.layers.iter().all(|l| l.raster.width * l.raster.height * 4 * 5 <= 30_000), "{}", all.layers[0].raster.width);
+        assert_eq!(all.lost.iter().filter(|t| t.contains("dots an inch, not 150")).count(), 1, "{:?}", all.lost);
+        // Groups, and nothing drawn (as when a copy can't be decrypted): said, and read as a picture.
+        let all = read_layers(layered("", "<< >>").into(), None, true).unwrap();
+        assert!(all.layers.is_empty());
+        assert_eq!(all.lost, ["its PDF layers couldn't be drawn; the page is read as one picture"]);
+    }
+
+    #[test]
+    fn many_groups_of_one_name_are_numbered_in_linear_time() {
+        let n = 30_000;
+        let mut objects = layered_objects("", "<< >>");
+        objects.truncate(4);
+        let refs: Vec<String> = (5..5 + n).map(|i| format!("{i} 0 R")).collect();
+        objects[0] = format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{}] /D << >> >> >>", refs.join(" "));
+        objects.extend((0..n).map(|_| "<< /Type /OCG /Name (Rio) >>".to_string()));
+        let pdf = Pdf::new(build(&objects)).unwrap();
+        let start = std::time::Instant::now();
+        let names: Vec<String> = groups(&pdf).0.into_iter().map(|g| g.name).collect();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert_eq!((names.len(), names[0].as_str(), names[1].as_str(), names[n - 1].as_str()), (n, "Rio", "Rio (2)", "Rio (30000)"));
+    }
+
+    #[test]
+    fn long_labels_nested_in_the_order_give_names_of_a_bounded_length() {
+        // 30 collections, one in another, each labelled with 16 KiB of text, round 30,000 groups:
+        // a name spelled out in full would be 480 KiB long, for each of the groups.
+        let n = 30_000;
+        let label = "L".repeat(16 << 10);
+        let refs: Vec<String> = (5..5 + n).map(|i| format!("{i} 0 R")).collect();
+        let order = format!("{}{}{}", format!("[({label}) ").repeat(30), refs.join(" "), "]".repeat(30));
+        let mut objects = layered_objects("", "<< >>");
+        objects.truncate(4);
+        objects[0] = format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{}] /D << /Order {order} >> >> >>", refs.join(" "));
+        objects.extend((0..n).map(|_| "<< /Type /OCG /Name (Rio) >>".to_string()));
+        let pdf = Pdf::new(build(&objects)).unwrap();
+        let start = std::time::Instant::now();
+        let (groups, cut, _) = groups(&pdf);
+        let names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert_eq!((names.len(), cut), (n, n));
+        let longest = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+        // The cut text, its "…", and the number a repeated name gets.
+        assert!(longest <= MAX_NAME + 1 + " (30000)".len(), "{longest} characters");
+        assert!(names[0].starts_with("LLL") && names[0].ends_with('…'), "{}", &names[0][..40]);
     }
 }

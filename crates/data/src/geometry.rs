@@ -164,6 +164,16 @@ impl Geometry {
         }
     }
 
+    /// Calls `f` with every coordinate, to change it where it lies.
+    pub fn for_each_coord_mut(&mut self, mut f: impl FnMut(&mut Coord)) {
+        match self {
+            Geometry::Point(c) => f(c),
+            Geometry::MultiPoint(v) => v.iter_mut().for_each(f),
+            Geometry::Line(parts) => parts.iter_mut().flatten().for_each(f),
+            Geometry::Polygon(polys) => polys.iter_mut().flatten().flatten().for_each(f),
+        }
+    }
+
     /// Whether every coordinate is a number: none is NaN (which some writers use for an empty
     /// point) or infinite, which have no place and which a saved project can't hold (#1985).
     pub fn is_finite(&self) -> bool {
@@ -298,6 +308,15 @@ impl Geometry {
             });
         }
         false
+    }
+
+    /// The part of a polygon [`label_point`](Self::label_point) places its point in: the largest
+    /// valid one. `None` for other geometries.
+    pub fn label_part(&self) -> Option<&Vec<Vec<Coord>>> {
+        match self {
+            Geometry::Polygon(polys) => largest_part(polys),
+            _ => None,
+        }
     }
 
     /// A point for a label or a pop-up: the point itself, the middle vertex of the longest line
