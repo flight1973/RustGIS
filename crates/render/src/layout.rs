@@ -462,7 +462,7 @@ fn draw_page(
                 let grid = grid.as_ref().map(|g| (g, layout.decimal_comma));
                 let sections: Vec<_> =
                     sections.iter().filter_map(|s| Some((s, section_ends(map, &cam, (fw, fh), shape, s.line).ok()?))).collect();
-                let over = FrameOver { grid, sections: &sections };
+                let over = FrameOver { grid, sections: &sections, shape: Some(shape) };
                 let mut failed_source = None;
                 let Some(mut frame_pm) = frame_canvas(map, &view, pm.is_recording(), &mut pending.frames, over, &mut failed_source, env)
                 else {
@@ -570,10 +570,11 @@ fn draw_page(
                     );
                 }
             }
-            ElementKind::NorthArrow { frame: f, style, fill, outline } => {
+            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name } => {
                 // Turned with its frame's map.
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
-                north_arrow(&mut pm, r, *style, *fill, *outline, ppp, bearing)
+                let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
+                north_arrow(&mut pm, r, *style, *fill, *outline, face, ppp, bearing)
             }
             ElementKind::ScaleBar { frame: f, color, fill, .. } => {
                 if let Some(&(_, mi, cam, _, _)) = frame(*f)
