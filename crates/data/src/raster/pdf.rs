@@ -189,7 +189,7 @@ struct Group {
 }
 
 /// The PDF's layers, in the order a reader lists them (the top first), with their names; how many
-/// of the names are cut; and how many of their characters couldn't be read.
+/// of the names are cut; and how many characters of their names and labels couldn't be read.
 fn groups(pdf: &Pdf) -> (Vec<Group>, usize, usize) {
     let xref = pdf.xref();
     let Some(props) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"OCProperties".as_slice())) else {
@@ -199,20 +199,21 @@ fn groups(pdf: &Pdf) -> (Vec<Group>, usize, usize) {
         d.get::<Array>(key).map(|a| a.raw_iter().filter_map(|i| i.as_obj_ref()).map(Into::into).collect()).unwrap_or_default()
     };
     let all = refs(&props, b"OCGs");
-    let unreadable = all
-        .iter()
-        .filter_map(|id| xref.get::<Dict>(*id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())))
-        .map(|n| text_string(n.as_bytes()).1)
-        .fold(0usize, usize::saturating_add);
     let d = props.get::<Dict>(b"D");
     // As hayro draws them: all on, or all off with /BaseState /OFF, then /ON and /OFF.
     let base = d.as_ref().and_then(|d| d.get::<Name>(b"BaseState".as_slice())).is_none_or(|n| n.as_str() != "OFF");
     let set = |d: &Dict, key: &[u8]| -> HashSet<ObjectIdentifier> { refs(d, key).into_iter().collect() };
     let (on, off) = d.as_ref().map(|d| (set(d, b"ON"), set(d, b"OFF"))).unwrap_or_default();
     let (member, mut seen): (HashSet<_>, HashSet<_>) = (all.iter().copied().collect(), HashSet::new());
+    // Each group's name once, however often `/OCGs` lists it; the labels `walk` meets add theirs.
+    let mut unreadable = member
+        .iter()
+        .filter_map(|id| xref.get::<Dict>(*id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())))
+        .map(|n| text_string(n.as_bytes()).1)
+        .fold(0usize, usize::saturating_add);
     let mut named = Vec::new();
     if let Some(order) = d.as_ref().and_then(|d| d.get::<Array>(b"Order".as_slice())) {
-        walk(&order, xref, &member, "", (&mut named, &mut seen), 0);
+        walk(&order, xref, &member, "", (&mut named, &mut seen, &mut unreadable), 0);
     }
     for id in all {
         if seen.insert(id) {
@@ -257,13 +258,14 @@ fn clip(name: &str) -> (String, bool) {
 
 /// The groups of `all` an `/Order` array lists, after `prefix` ("Mapa / "): a group followed by
 /// an array has its children there, and an array whose first entry is text is a collection of
-/// its own, labelled by it.
+/// its own, labelled by it. The characters of those labels that couldn't be read are added to
+/// `unreadable` (the groups' own names are counted by [`groups`]).
 fn walk(
     order: &Array,
     xref: &XRef,
     all: &HashSet<ObjectIdentifier>,
     prefix: &str,
-    (named, seen): (&mut Vec<(ObjectIdentifier, String, bool)>, &mut HashSet<ObjectIdentifier>),
+    (named, seen, unreadable): (&mut Vec<(ObjectIdentifier, String, bool)>, &mut HashSet<ObjectIdentifier>, &mut usize),
     depth: usize,
 ) {
     if depth > 32 {
@@ -285,17 +287,19 @@ fn walk(
                     let labelled =
                         a.raw_iter().next().is_some_and(|i| matches!(i, MaybeRef::NotRef(o) if o.clone().into_string().is_some()));
                     let under = if labelled { None } else { parent.as_deref() };
-                    walk(&a, xref, all, under.unwrap_or(&prefix), (&mut *named, &mut *seen), depth + 1);
+                    walk(&a, xref, all, under.unwrap_or(&prefix), (&mut *named, &mut *seen, &mut *unreadable), depth + 1);
                 } else if let Some(label) = o.into_string().filter(|_| i == 0) {
-                    prefix = format!("{} / ", clip(&format!("{prefix}{}", clip(&text(label.as_bytes())).0)).0);
+                    let (label, bad) = text_string(label.as_bytes());
+                    *unreadable = unreadable.saturating_add(bad);
+                    prefix = format!("{} / ", clip(&format!("{prefix}{}", clip(&label).0)).0);
                 }
             }
         }
     }
 }
 
-/// A PDF layer's name or label as text ([`text_string`]); what of the names couldn't be read is
-/// counted by [`groups`].
+/// A PDF layer's name as text ([`text_string`]); what of it couldn't be read is counted by
+/// [`groups`].
 fn text(b: &[u8]) -> String {
     text_string(b).0
 }
@@ -309,8 +313,10 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
     out.lost.extend(more_pages(number, count));
     match unreadable {
         0 => {}
-        1 => out.lost.push("1 character of its PDF layer names couldn't be read: replaced"),
-        n => out.lost.push(format!("{n} characters of its PDF layer names couldn't be read: replaced")),
+        n => out.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::ChangedEncoding,
+            format!("{} of its PDF layer names couldn't be read: replaced or left out", characters(n)),
+        )),
     }
     if cut > 0 {
         out.lost.push(format!("{cut} PDF layer names are cut to {MAX_NAME} characters"));
@@ -538,6 +544,8 @@ fn say_unread(page: &Page<'_>, counts: [usize; 4], asked: bool, lost: &mut crate
             (true, 0) => ", and perhaps others".to_string(),
             (true, n) => format!(", and {n} more (perhaps others)"),
         };
+        // Fonts chosen within a Type 3 font's glyphs aren't looked through.
+        let tail = if found.type3 && !found.stopped { format!("{tail} (perhaps others, inside Type 3 fonts)") } else { tail };
         if !shown.is_empty() {
             lost.push(format!("fonts not in the file are drawn in a stand-in font: {}{tail}", shown.join(", ")));
         } else if found.stopped {
@@ -851,7 +859,7 @@ impl<'a> FontSearch<'a> {
         match res.fonts.get::<Dict<'a>>(name) {
             Some(font) => self.font_dict(&font),
             // `hayro` draws its text in Helvetica.
-            None => self.named(format!("/{} (not in its resources)", name.as_str())),
+            None => self.named(format!("/{} (not in its resources)", name_text(name.as_ref()))),
         }
     }
 
@@ -1079,7 +1087,7 @@ struct Viewport {
     def: Option<String>,
     note: Option<String>,
     /// What of its coordinate system's text couldn't be read.
-    text_note: Option<String>,
+    text_note: Option<crate::loss::Note>,
 }
 
 impl Viewport {
@@ -1178,8 +1186,10 @@ fn viewport(vp: &Dict<'_>, measure: &Dict<'_>) -> std::result::Result<Viewport, 
     };
     // What couldn't be read of the text is said only where the text placed the page.
     let text_note = (text_used && unread > 0).then(|| {
-        let chars = if unread == 1 { "1 character".to_string() } else { format!("{unread} characters") };
-        format!("{chars} of its coordinate system's text (/WKT) couldn't be read: replaced or left out")
+        crate::loss::Note::loss(
+            crate::loss::LossCode::ChangedEncoding,
+            format!("{} of its coordinate system's text (/WKT) couldn't be read: replaced or left out", characters(unread)),
+        )
     });
     let def = match crs {
         Crs::Epsg(c) => crs::epsg_proj4(c).map(str::to_string),
@@ -1240,14 +1250,22 @@ fn pdf_doc_char(c: u8) -> Option<char> {
     }
 }
 
+/// "1 character" or "`n` characters".
+fn characters(n: usize) -> String {
+    if n == 1 { "1 character".to_string() } else { format!("{n} characters") }
+}
+
 /// A PDF text string's text (ISO 32000-2 § 7.9.2.2), and how many characters couldn't be read
 /// (each the replacement character, U+FFFD, or left out). UTF-16 after a byte-order mark (FE FF,
 /// big-endian, as RustGIS writes one; or FF FE), UTF-8 after its own (EF BB BF), either with its
 /// language escapes taken out ([`without_language_escapes`]). Without a mark, UTF-8 where the
 /// bytes are that (as some writers use, though the standard says PDFDocEncoding), its characters
 /// below U+0080 read as PDFDocEncoding; else PDFDocEncoding ([`pdf_doc_char`]). Either way a byte
-/// PDFDocEncoding defines no character for is replaced.
+/// PDFDocEncoding defines no character for is replaced. NULs at its end, as some writers end a
+/// string the way C does, aren't text: they are left out, and not counted.
 fn text_string(b: &[u8]) -> (String, usize) {
+    let marked = [&[0xFE, 0xFF][..], &[0xFF, 0xFE], &[0xEF, 0xBB, 0xBF]].iter().any(|m| b.starts_with(m));
+    let b = if marked { b } else { b.get(..b.iter().rposition(|&c| c != 0).map_or(0, |at| at + 1)).unwrap_or_default() };
     let (text, bad) = if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
         crate::io::utf16_text(rest, true)
     } else if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
@@ -1282,7 +1300,7 @@ fn text_string(b: &[u8]) -> (String, usize) {
         let bad = chars.iter().filter(|c| c.is_none()).count();
         return (chars.into_iter().map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect(), bad);
     };
-    let (text, stray) = without_language_escapes(&text);
+    let (text, stray) = without_language_escapes(text.trim_end_matches('\0'));
     (text, bad + stray)
 }
 
@@ -1639,7 +1657,23 @@ mod tests {
         let odd = hex16(&own).replace('>', "00>");
         let r = read_bytes("geo", tiny_pdf("0 0 72 36", &geo(&format!("/Type /PROJCS /WKT {odd}"))), None, true).unwrap();
         assert!(r.georeferenced, "{:?}", r.lost);
-        assert_eq!(r.lost, ["1 character of its coordinate system's text (/WKT) couldn't be read: replaced or left out"]);
+        assert_eq!(
+            r.lost.texts().collect::<Vec<_>>(),
+            ["1 character of its coordinate system's text (/WKT) couldn't be read: replaced or left out"]
+        );
+        assert_eq!(r.lost.into_vec()[0].loss, Some(crate::loss::LossCode::ChangedEncoding));
+        // Ending in a NUL, as C ends a string, in UTF-16 or without a mark: placed, nothing said.
+        let ascii = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        let hex = |b: &[u8]| b.iter().map(|c| format!("{c:02X}")).collect::<String>();
+        for wkt in [hex16(&own).replace('>', "0000>"), format!("<{}00>", hex(ascii.as_bytes())), format!("<{}0000>", hex(ascii.as_bytes()))]
+        {
+            let r = read_bytes("geo", tiny_pdf("0 0 72 36", &geo(&format!("/Type /PROJCS /WKT {wkt}"))), None, true).unwrap();
+            assert!(r.georeferenced && r.lost.is_empty(), "{wkt}: {:?}", r.lost);
+        }
+        assert_eq!(text_string(b"GEO\0\0"), ("GEO".into(), 0));
+        assert_eq!(text_string(&[0xFE, 0xFF, 0, b'G', 0, 0]), ("G".into(), 0));
+        // A NUL inside the text is still not a character of PDFDocEncoding.
+        assert_eq!(text_string(b"G\0O"), ("G\u{FFFD}O".into(), 1));
         // Text strings in their other forms, and what each couldn't read.
         let read = |b: &[u8]| text_string(b);
         assert_eq!(read(&[0xFF, 0xFE, b'G', 0, 0xB0, 0]), ("G°".into(), 0));
@@ -1678,7 +1712,7 @@ mod tests {
         let note = "1 character of its coordinate system's text (/WKT) couldn't be read: replaced or left out";
         // The text alone places the page: said.
         let r = read_bytes("geo", tiny_pdf("0 0 72 36", &geo(&format!("/Type /GEOGCS /WKT {odd}"))), None, true).unwrap();
-        assert!(r.georeferenced && r.lost == [note], "{:?}", r.lost);
+        assert!(r.georeferenced && r.lost.texts().eq([note]), "{:?}", r.lost);
         // A code it gives no other shift or body than places it: the text isn't used, and
         // nothing is said of it.
         let r = read_bytes("geo", tiny_pdf("0 0 72 36", &geo(&format!("/Type /GEOGCS /EPSG 4326 /WKT {odd}"))), None, true).unwrap();
@@ -1756,6 +1790,18 @@ mod tests {
             read_bytes("x", glyphs, None, true).unwrap().lost,
             ["fonts not in the file may be drawn in a stand-in font (inside Type 3 fonts, whose glyphs aren't looked through)"]
         );
+        // A stand-in named beside a Type 3 font: named, and said that there may be others.
+        let both = pdf_of(
+            "0 0 72 36",
+            "/Resources << /Font << /T3 5 0 R /F2 7 0 R >> >>",
+            b"BT /T3 12 Tf 5 10 Td (H) Tj /F2 12 Tf (a) Tj ET",
+            &[type3.as_bytes().to_vec(), stream("", b"1000 0 d0"), arial.as_bytes().to_vec()],
+        );
+        assert_eq!(read_bytes("x", both, None, true).unwrap().lost, [notice("Arial,Bold (perhaps others, inside Type 3 fonts)")]);
+        // The stand-in alone: named, with nothing more.
+        let alone =
+            pdf_of("0 0 72 36", "/Resources << /Font << /F2 5 0 R >> >>", b"BT /F2 12 Tf 5 10 Td (a) Tj ET", &[arial.as_bytes().to_vec()]);
+        assert_eq!(read_bytes("x", alone, None, true).unwrap().lost, [notice("Arial,Bold")]);
         assert_eq!(font_key("Arial,Bold"), font_key("Arial-BoldMT"));
         assert_eq!(font_key("TimesNewRomanPSMT"), font_key("TimesNewRoman"));
         assert_eq!(font_key("TimesNewRomanPS"), font_key("TimesNewRoman"));
@@ -1801,6 +1847,9 @@ mod tests {
         // Tf naming a font the resources don't have: drawn in Helvetica, said.
         let missing = pdf_of("0 0 72 36", "/Resources << /Font << >> >>", b"BT /F9 12 Tf 5 10 Td (Hi) Tj ET", &[]);
         assert_eq!(read_bytes("x", missing, None, true).unwrap().lost, [stand_in("/F9 (not in its resources)")]);
+        // One whose name isn't UTF-8 (Shift-JIS): written with `#` and hex, as a PDF name is.
+        let missing = pdf_of("0 0 72 36", "/Resources << /Font << >> >>", b"BT /#82#A0 12 Tf 5 10 Td (Hi) Tj ET", &[]);
+        assert_eq!(read_bytes("x", missing, None, true).unwrap().lost, [stand_in("/#82#A0 (not in its resources)")]);
         // Helvetica named: nothing.
         let r = read_bytes("x", page_with("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", &[]), None, true).unwrap();
         assert!(r.lost.is_empty(), "{:?}", r.lost);
@@ -2297,15 +2346,32 @@ mod tests {
 
     #[test]
     fn layer_names_that_cant_be_read_are_said_with_a_count() {
-        // A lone UTF-16 surrogate in one name: replaced, and said once with the count.
+        let said = |all: &PdfLayers, n: &str| {
+            let text = format!("{n} of its PDF layer names couldn't be read: replaced or left out");
+            all.lost.clone().into_vec().into_iter().find(|l| l.as_str() == text).map(|l| l.loss)
+        };
+        // A lone UTF-16 surrogate in one name, listed twice in /OCGs: replaced, and said once
+        // with the count of the name's characters, not of its listings.
         let mut objects = layered_objects(SQUARES, "<< >>");
+        objects[0] = objects[0].replace("/OCGs [5 0 R", "/OCGs [5 0 R 5 0 R");
         objects[4] = "<< /Type /OCG /Name <FEFF0041D800> >>".into();
         let all = read_layers(build(&objects).into(), None, true).unwrap();
         assert_eq!(all.layers[0].name, "A\u{FFFD}");
-        assert!(all.lost.says("1 character of its PDF layer names couldn't be read: replaced"), "{:?}", all.lost);
-        // Clean names: nothing said of them.
-        let all = read_layers(layered_pdf("<< >>").into(), None, true).unwrap();
-        assert!(!all.lost.texts().any(|t| t.contains("couldn't be read")), "{:?}", all.lost);
+        assert_eq!(said(&all, "1 character"), Some(Some(crate::loss::LossCode::ChangedEncoding)), "{:?}", all.lost);
+        // A collection's label in /Order with one: counted with the names.
+        let objects = layered_objects(SQUARES, "<< /Order [[<FEFF0042D800> 5 0 R]] >>");
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert_eq!(all.layers[0].name, "B\u{FFFD} / Relevo");
+        assert!(said(&all, "1 character").is_some(), "{:?}", all.lost);
+        let mut objects = objects;
+        objects[4] = "<< /Type /OCG /Name <FEFF0041D800> >>".into();
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert!(said(&all, "2 characters").is_some(), "{:?}", all.lost);
+        // Clean names and labels: nothing said of them.
+        for d in ["<< >>", "<< /Order [[(Base) 5 0 R]] >>"] {
+            let all = read_layers(layered_pdf(d).into(), None, true).unwrap();
+            assert!(!all.lost.texts().any(|t| t.contains("couldn't be read")), "{:?}", all.lost);
+        }
     }
 
     #[test]

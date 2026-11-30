@@ -67,7 +67,7 @@ pub fn layers(dir: &Path) -> Result<Vec<String>> {
     let read = |file: &str| -> Result<Vec<u8>> {
         read_file(dir, file)?.ok_or_else(|| DataError::Format(format!("{name}: not a File Geodatabase (no {file})")))
     };
-    Ok(own_tables(catalog(name, &read("a00000001.gdbtable")?, &read("a00000001.gdbtablx")?)?).map(|(_, n, _)| n).collect())
+    Ok(own_tables(catalog(name, &read("a00000001.gdbtable")?, &read("a00000001.gdbtablx")?)?).map(|(_, n, _, _)| n).collect())
 }
 
 /// One file of a geodatabase folder, `None` when it isn't there; one past [`MAX_TABLE_BYTES`] is
@@ -85,21 +85,21 @@ fn read_file(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
 /// The tables the catalog lists that hold the geodatabase's data, not its own bookkeeping
 /// (`GDB_…`) nor nothing at all: their number, name and whether they are compressed. What
 /// [`layers`] lists and [`read`] reads (or says it can't).
-fn own_tables(listed: Vec<(u64, String, Option<f64>)>) -> impl Iterator<Item = (u64, String, bool)> {
+fn own_tables(listed: Vec<(u64, String, Option<f64>, usize)>) -> impl Iterator<Item = (u64, String, bool, usize)> {
     listed
         .into_iter()
-        .filter(|(_, n, _)| !n.starts_with("GDB_"))
-        .filter_map(|(row, n, format)| match format {
-            None | Some(0.0) => Some((row, n, false)),
-            Some(1.0) => Some((row, n, true)),
+        .filter(|(_, n, _, _)| !n.starts_with("GDB_"))
+        .filter_map(|(row, n, format, bad)| match format {
+            None | Some(0.0) => Some((row, n, false, bad)),
+            Some(1.0) => Some((row, n, true, bad)),
             _ => None,
         })
         .take(MAX_TABLES)
 }
 
-/// Each table the system catalog lists: its number, name and storage (0: a table of its own;
-/// 1: compressed; 2: none).
-fn catalog(name: &str, t: &[u8], x: &[u8]) -> Result<Vec<(u64, String, Option<f64>)>> {
+/// Each table the system catalog lists: its number, name, storage (0: a table of its own;
+/// 1: compressed; 2: none), and how many characters of its name couldn't be read.
+fn catalog(name: &str, t: &[u8], x: &[u8]) -> Result<Vec<(u64, String, Option<f64>, usize)>> {
     let table = Table::parse(t)?;
     let rows = row_offsets(x)?;
     let format_at = table.field("FileFormat");
@@ -110,10 +110,23 @@ fn catalog(name: &str, t: &[u8], x: &[u8]) -> Result<Vec<(u64, String, Option<f6
         .into_iter()
         .filter_map(|(row, offset)| {
             let values = table.row(t, offset)?;
-            let Some(Value::Text(name)) = values.get(name_at).map(|v| v.value.clone()) else { return None };
-            Some((row, name, format_at.and_then(|i| values.get(i)).and_then(|v| v.value.as_f64())))
+            let cell = values.get(name_at)?;
+            let Value::Text(name) = cell.value.clone() else { return None };
+            Some((row, name, format_at.and_then(|i| values.get(i)).and_then(|v| v.value.as_f64()), cell.bad_chars))
         })
         .collect())
+}
+
+/// That `n` characters of `what` in table `table` couldn't be read, by the table's name (as a note
+/// several tables share is said once by [`read`]).
+fn encoding(table: &str, what: &str, n: usize) -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::ChangedEncoding,
+        format!(
+            "{table}: {} of {what} couldn't be read: replaced or left out",
+            if n == 1 { "1 character".to_string() } else { format!("{n} characters") }
+        ),
+    )
 }
 
 /// Reads the feature classes and tables of a geodatabase whose files `open` gives by name
@@ -125,14 +138,14 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
     // The coordinate system codes the item definitions give, by table name.
     let wkids = listed
         .iter()
-        .find(|(_, n, _)| n == "GDB_Items")
-        .and_then(|(row, _, _)| {
+        .find(|(_, n, _, _)| n == "GDB_Items")
+        .and_then(|(row, _, _, _)| {
             let file = format!("a{row:08x}");
             Some(wkids(&open(&format!("{file}.gdbtable")).ok()??, &open(&format!("{file}.gdbtablx")).ok()??))
         })
         .unwrap_or_default();
     let mut out = Read::default();
-    for (row, table_name, compressed) in own_tables(listed) {
+    for (row, table_name, compressed, name_unreadable) in own_tables(listed) {
         if layer.is_some_and(|l| !l.eq_ignore_ascii_case(&table_name)) {
             continue;
         }
@@ -168,7 +181,12 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         let mut codes = wkids.iter().filter(|(n, _)| n.eq_ignore_ascii_case(&table_name)).map(|&(_, c)| c);
         let wkid = codes.next().filter(|&c| codes.all(|d| d == c));
         match read_table(&table_name, &t, &x, wkid) {
-            Ok(Some(read)) => out.layers.push(read),
+            Ok(Some(mut read)) => {
+                if name_unreadable > 0 {
+                    read.1.messages.insert(0, encoding(&table_name, "its name", name_unreadable));
+                }
+                out.layers.push(read);
+            }
             Ok(None) => {}
             Err(e) => out.unread.push((table_name, e.to_string())),
         }
@@ -330,7 +348,6 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
     let table = Table::parse(t)?;
     let rows = row_offsets(x)?;
     let mut report = ReadReport::default();
-    let chars = |n: usize| if n == 1 { "1 character".to_string() } else { format!("{n} characters") };
     let layer_type = match table.shape {
         _ if table.geometry.is_none() => GeometryType::None,
         Shape::Point | Shape::Multipoint => GeometryType::Point,
@@ -345,7 +362,7 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
     // code, places the layer.
     let wkt_unreadable = table.geometry.as_ref().map_or(0, |g| g.wkt_unreadable);
     if wkt_unreadable > 0 && wkt.is_some() && !placed_by_code(code, wkt) {
-        report.messages.push(format!("{} of its coordinate system (WKT) couldn't be read: replaced or left out", chars(wkt_unreadable)));
+        report.messages.push(encoding(name, "its coordinate system (WKT)", wkt_unreadable));
     }
     let (crs, to_lonlat) = esri_crs(code, wkt, &mut report)?;
     // The attribute fields: every field but the geometry, and the object ID first.
@@ -386,7 +403,7 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
         columns.push(i);
     }
     if unreadable > 0 {
-        report.messages.push(format!("{} of its field names or aliases couldn't be read: replaced or left out", chars(unreadable)));
+        report.messages.push(encoding(name, "its field names or aliases", unreadable));
     }
     // Said by the table's name, as another table with the same fields says it too.
     if let Some(note) = crate::source::columns_note(
@@ -496,8 +513,7 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
         ds.push_next(geometry, attrs);
     }
     if bad_text > 0 {
-        let chars = if bad_text == 1 { "1 character".to_string() } else { format!("{bad_text} characters") };
-        report.messages.push(format!("{chars} of its text values couldn't be read: replaced"));
+        report.messages.push(encoding(name, "its text values", bad_text));
     }
     let rounded: usize = rounded_dates.iter().sum();
     if rounded > 0 {

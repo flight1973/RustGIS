@@ -331,7 +331,53 @@ fn a_field_name_that_isnt_utf16_is_said() {
     let layers = read_files(&geodatabase(vec![("Broken", (t, x))])).unwrap();
     let (ds, report) = &layers[0];
     assert_eq!(ds.fields[1].name, "\u{FFFD}name");
-    assert!(report.messages.iter().any(|m| m == &format!("1 character {notice}: replaced or left out")), "{:?}", report.messages);
+    let said = format!("Broken: 1 character {notice}: replaced or left out");
+    let note = report.messages.iter().find(|m| m.as_str() == said);
+    assert_eq!(note.map(|n| n.loss), Some(Some(crate::loss::LossCode::ChangedEncoding)), "{:?}", report.messages);
+}
+
+/// Two tables with the same loss each say it, by their own names: notes several tables share are
+/// said once, so a note without the table's name would be said only for the first.
+#[test]
+fn two_tables_with_the_same_unreadable_name_each_say_it() {
+    let fields = [F::Oid, F::Text("Qname")];
+    let rows = vec![vec![V::Text(Some("a"))]];
+    let broken = || {
+        let (mut t, x) = table(0, &fields, &rows);
+        let at = t.windows(10).position(|w| w == utf16_bytes("Qname").as_slice()).unwrap();
+        t[at..at + 2].copy_from_slice(&[0x00, 0xD8]);
+        (t, x)
+    };
+    let layers = read_files(&geodatabase(vec![("First", broken()), ("Second", broken())])).unwrap();
+    for (table, (_, report)) in ["First", "Second"].iter().zip(&layers) {
+        let said = format!("{table}: 1 character of its field names or aliases couldn't be read: replaced or left out");
+        assert!(report.messages.iter().any(|m| m.as_str() == said), "{:?}", report.messages);
+    }
+    // Clean tables: neither says it.
+    let clean = || table(0, &fields, &rows);
+    let layers = read_files(&geodatabase(vec![("First", clean()), ("Second", clean())])).unwrap();
+    assert!(layers.iter().all(|(_, r)| !r.messages.iter().any(|m| m.contains("couldn't be read"))), "{layers:?}");
+}
+
+/// A table's name in the system catalog that isn't its encoding is read with it replaced and
+/// said in that table's report; a clean name says nothing.
+#[test]
+fn a_table_name_that_cant_be_read_is_said() {
+    let fields = [F::Oid, F::Text("name")];
+    let rows = vec![vec![V::Text(Some("a"))]];
+    let mut files = geodatabase(vec![("Qtab", table(0, &fields, &rows)), ("Other", table(0, &fields, &rows))]);
+    let clean = read_files(&files).unwrap();
+    assert!(clean.iter().all(|(_, r)| !r.messages.iter().any(|m| m.contains("couldn't be read"))), "{clean:?}");
+    let catalog = &mut files[0].1;
+    let at = catalog.windows(4).position(|w| w == b"Qtab").unwrap();
+    catalog[at] = 0xFF;
+    let layers = read_files(&files).unwrap();
+    let (ds, report) = &layers[0];
+    assert_eq!(ds.name, "\u{FFFD}tab");
+    let said = "\u{FFFD}tab: 1 character of its name couldn't be read: replaced or left out";
+    let note = report.messages.iter().find(|m| m.as_str() == said);
+    assert_eq!(note.map(|n| n.loss), Some(Some(crate::loss::LossCode::ChangedEncoding)), "{:?}", report.messages);
+    assert!(!layers[1].1.messages.iter().any(|m| m.contains("couldn't be read")), "{:?}", layers[1].1.messages);
 }
 
 /// A text value with bytes that aren't its encoding (UTF-8 in this table) is read with them
@@ -340,7 +386,7 @@ fn a_field_name_that_isnt_utf16_is_said() {
 fn text_values_that_cant_be_read_are_said() {
     let fields = [F::Oid, F::Text("name")];
     let rows = vec![vec![V::Text(Some("Qval"))], vec![V::Text(Some("Qval"))]];
-    let notice = "of its text values couldn't be read: replaced";
+    let notice = "of its text values couldn't be read: replaced or left out";
     let (clean, x) = table(0, &fields, &rows);
     let said = |t: &[u8]| read_table("places", t, &x, None).unwrap().unwrap().1.messages;
     assert!(said(&clean).iter().all(|m| !m.contains(notice)), "{:?}", said(&clean));
@@ -351,7 +397,8 @@ fn text_values_that_cant_be_read_are_said() {
         t[at] = 0xFF;
         from = at + 4;
     }
-    assert!(said(&t).iter().any(|m| m == &format!("2 characters {notice}")), "{:?}", said(&t));
+    let note = said(&t).into_vec().into_iter().find(|m| m.as_str() == format!("places: 2 characters {notice}"));
+    assert_eq!(note.map(|n| n.loss), Some(Some(crate::loss::LossCode::ChangedEncoding)), "{:?}", said(&t));
 }
 
 /// The geometry field's name isn't kept as a field, so a character of it that can't be read isn't
@@ -368,7 +415,7 @@ fn only_kept_field_names_that_arent_utf16_are_said() {
         read_table("places", &t, &x, None).unwrap().unwrap().1.messages
     };
     assert!(said("SHAPE").iter().all(|m| !m.contains(notice)), "{:?}", said("SHAPE"));
-    assert!(said("name").iter().any(|m| m == &format!("1 character {notice}: replaced or left out")), "{:?}", said("name"));
+    assert!(said("name").iter().any(|m| m.as_str() == format!("places: 1 character {notice}: replaced or left out")), "{:?}", said("name"));
 }
 
 /// A coordinate system's WKT that isn't all UTF-16 is said only when the WKT places the layer:
@@ -377,14 +424,14 @@ fn only_kept_field_names_that_arent_utf16_are_said() {
 fn a_coordinate_systems_unreadable_wkt_is_said_only_when_it_is_read() {
     let fields = [F::Oid, F::Shape { z: false, wkt: LONLAT }];
     let rows = vec![vec![V::Blob(polygon(&square(20.0, 20.0, 5.0)))]];
-    let notice = "1 character of its coordinate system (WKT) couldn't be read: replaced or left out";
+    let notice = "places: 1 character of its coordinate system (WKT) couldn't be read: replaced or left out";
     let (clean, x) = table(4, &fields, &rows);
     // The first letter of its name, GCS_WGS_1984, made a lone surrogate (D800).
     let mut t = clean.clone();
     let at = t.windows(8).position(|w| w == utf16_bytes("GCS_").as_slice()).unwrap();
     t[at..at + 2].copy_from_slice(&[0x00, 0xD8]);
     let said = |wkid: Option<u32>, t: &[u8]| read_table("places", t, &x, wkid).unwrap().unwrap().1.messages;
-    assert!(said(None, &t).iter().any(|m| m == notice), "{:?}", said(None, &t));
+    assert!(said(None, &t).iter().any(|m| m.as_str() == notice), "{:?}", said(None, &t));
     assert!(said(Some(4326), &t).iter().all(|m| !m.contains("couldn't be read")), "{:?}", said(Some(4326), &t));
     // A clean WKT: nothing said either way.
     assert!(said(None, &clean).iter().all(|m| !m.contains("couldn't be read")), "{:?}", said(None, &clean));
