@@ -182,7 +182,7 @@ the nearest such number to it, or what a program computes for it (days plus the 
 or seconds or milliseconds since 1970 turned into days). A workbook's serial may also be the
 number's 15-digit text. A workbook's 1900-02-29 (serial 60, a day
 that never existed) is read as empty and counted, in a column of dates or any other.
-Times without a day stay text; Parquet clocks retain `Z` when declared UTC.
+Times without a day stay text, but in a workbook of the 1904 date system a time-only cell reads as a date-time on 1904-01-01, as before: the reader can't tell a time format from a date format there; Parquet clocks retain `Z` when declared UTC.
 
 GeoParquet exports use native dates and microsecond timestamps. Zoned date-times are written
 as UTC instants, with a notice when their displayed offsets change; unzoned times stay unzoned.
