@@ -1604,7 +1604,7 @@ fn write_path_as(
                 )));
             }
             let declaration_changes = if compare {
-                shapefile_declaration_changes(path, files.existing("dbf"), &parts, &ds.fields)
+                shapefile_declaration_changes(path, files.existing("dbf").or(files.unreadable("dbf")), &parts, &ds.fields)
             } else {
                 DeclarationChanges::Unchanged
             };
@@ -1636,8 +1636,9 @@ fn write_path_as(
     }
 }
 
-/// Compares the old attributes (`old_dbf`, the `.dbf` the Shapefile at `path` had, `None` when it
-/// had none) independently of the state of the geometry file.
+/// Compares the old attributes (`old_dbf`, the `.dbf` the Shapefile at `path` had, or what is there
+/// at its name when it isn't a file, which can't be compared; `None` when there is nothing)
+/// independently of the state of the geometry file.
 fn shapefile_declaration_changes(
     path: &Path,
     old_dbf: Option<&Path>,
