@@ -314,8 +314,9 @@ pub(crate) fn serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)>
 }
 
 /// As [`serial_datetime`], for a serial stored as a binary double (a File Geodatabase's): one a
-/// known program computes reads as the time it stores (a whole second for Unix seconds), else as
-/// the nearest microsecond; it held more than its microsecond unless it is the f64 nearest it or
+/// known program computes (days plus a fraction, Unix milliseconds over a day's, Unix seconds over
+/// 3600 over 24) reads as the time it stores, a whole second or millisecond, else as the nearest
+/// microsecond; it held more than its microsecond unless it is the f64 nearest it or
 /// one a program computes for it ([`stores_microsecond`]), never decimal text.
 pub(crate) fn binary_serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)> {
     serial_datetime_as(days, epoch, Serial::Binary)
@@ -350,8 +351,9 @@ fn serial_datetime_as(days: f64, epoch: i64, kind: Serial) -> Option<(DateTime, 
     let rounded = scaled.round();
     let off = (scaled - rounded) + product_error(fraction, DAY_US as f64, scaled) + lost * DAY_US as f64;
     let part = rounded as i64;
-    // The microsecond a way of storing it gives (a computation can land one from its second),
-    // else the nearest one, and said to be rounded.
+    // The microsecond a way of storing it gives, else the nearest one, and said to be rounded. A
+    // computed second or millisecond can be a microsecond from the nearest one, and several past
+    // day 65536 (2079), where an f64's step passes a microsecond.
     let (part, held_more) = match stores_microsecond(days, whole, part, off, epoch, kind) {
         Some(stored) => (stored, false),
         None => (part, true),
@@ -779,15 +781,14 @@ mod tests {
         }
         // Whole seconds and milliseconds from 1970 to 2100 as milliseconds since 1970 over a
         // day's, plus 25569: that sum rounds at the size of the days since 1970 first. From day
-        // 65536 (2079) an f64's step is 1.26 µs, so the serial is read a microsecond from its
-        // millisecond at most: the f64 can't hold it closer.
+        // 65536 (2079) an f64's step is 1.26 µs, but the computation is tried at the millisecond
+        // nearest the serial, so each reads as its millisecond exactly.
         for unix_day in (0..47_482i64).step_by(97) {
             for ms in (0..86_400_000i64).step_by(86_400_000 / 211 + 7).chain([1_000, 59_999, 86_399_000]) {
                 let unix_ms = unix_day * 86_400_000 + ms;
                 let serial = unix_ms as f64 / 86_400_000.0 + 25_569.0;
                 let (t, rounded) = serial_datetime(serial, -25_569).unwrap();
-                let slack = if serial >= 65_536.0 { 1 } else { 0 };
-                assert!((t.micros() - unix_ms * 1000).abs() <= slack, "{unix_ms} ms: {t}");
+                assert_eq!(t.micros(), unix_ms * 1000, "{unix_ms} ms: {t}");
                 assert!(!rounded, "{unix_ms} ms");
             }
         }
