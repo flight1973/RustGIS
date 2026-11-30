@@ -119,7 +119,15 @@ impl Sidecars {
     pub(crate) fn shapefile(path: &Path) -> Sidecars {
         let upper_of = |p: &Path| p.extension().is_some_and(|e| upper_extension(e.as_encoded_bytes()));
         let mut found: Vec<(&'static str, Vec<PathBuf>)> = SHAPEFILE.iter().map(|&e| (e, Vec::new())).collect();
-        let file = match (path.file_name(), list(path)) {
+        // A listing that doesn't hold the file, though it is there, can't see its names: the disk
+        // reaches it by a name it stores in other bytes (macOS keeps `Québec.shp` decomposed,
+        // and opens it by its composed name; Windows matches non-ASCII letters in either case).
+        // Each spelling is tried instead, as for a folder that can't be listed.
+        let listed = list(path).filter(|entries| {
+            let name = path.file_name().map(|n| n.as_encoded_bytes()).unwrap_or_default();
+            entries.iter().any(|n| n.as_encoded_bytes().eq_ignore_ascii_case(name)) || path.symlink_metadata().is_err()
+        });
+        let file = match (path.file_name(), listed) {
             (Some(name), Some(entries)) => {
                 let name = name.as_encoded_bytes();
                 let exact = entries.iter().any(|n| n.as_encoded_bytes() == name);
@@ -342,6 +350,9 @@ pub(crate) mod tests {
     fn spellings_are_lower_case_first() {
         assert_eq!(case_spellings("cpg"), ["cpg", "CPG", "CPg", "CpG", "Cpg", "cPG", "cPg", "cpG"]);
         assert_eq!(case_spellings("7z"), ["7z", "7Z"]);
+        // A part looked up on its own takes the spelling the listing takes.
+        assert_eq!(case_spellings("cpg"), crate::dbf::CPG_SPELLINGS);
+        assert_eq!(case_spellings("dbf"), crate::dbf::DBF_SPELLINGS);
     }
 
     /// One extension's file is found by its spellings, in that order.

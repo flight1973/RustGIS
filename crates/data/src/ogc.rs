@@ -4050,7 +4050,7 @@ pub enum Step {
     Done(Vec<u8>, Option<String>),
     /// An ArcGIS layer read in protocol buffer pages (`f=pbf`, see [`begin_with_pbf`]): its
     /// features, what reading them said, and a note when some were left unread.
-    Decoded(Box<crate::Dataset>, crate::ReadReport, Option<String>),
+    Decoded(Box<crate::Dataset>, Box<crate::ReadReport>, Option<String>),
     /// The features couldn't be fetched at all: why.
     Failed(String),
 }
@@ -5041,7 +5041,7 @@ impl Pages {
                 }
             }
             report.messages.extend(losses.messages());
-            return Step::Decoded(Box::new(ds), report, note);
+            return Step::Decoded(Box::new(ds), Box::new(report), note);
         }
         // Done before a page was read (a limit of none).
         if self.doc.is_null() {
@@ -6761,7 +6761,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { page.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -6873,7 +6873,7 @@ mod tests {
                         };
                         step = (*pages).land(Ok(a));
                     }
-                    Step::Decoded(ds, report, note) => break (*ds, report, note),
+                    Step::Decoded(ds, report, note) => break (*ds, *report, note),
                     other => panic!("{other:?}"),
                 }
             };
@@ -6970,7 +6970,7 @@ mod tests {
                     };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -6999,7 +6999,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { bad_wkt.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -7018,7 +7018,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { degrees.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };

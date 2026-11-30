@@ -1443,6 +1443,8 @@ pub(crate) struct ShapefileSaved {
     /// The old file's `.prj` files removed, every spelling that was there by the name it had: the
     /// system written has no `.prj` form, and they would go on saying another.
     pub(crate) removed_prj: Vec<std::path::PathBuf>,
+    /// Those of them that couldn't be removed, so still say the old file's system.
+    pub(crate) kept_prj: Vec<std::path::PathBuf>,
     /// The note for parts kept under another spelling beside the ones written (`ROADS.DBF`
     /// beside the `ROADS.dbf` written, where case is told apart).
     pub(crate) kept: Option<String>,
@@ -1459,6 +1461,12 @@ impl ShapefileSaved {
                 "{path}: {} removed: {} the old file's system, and the one written has no .prj form",
                 names.join(", "),
                 if names.len() == 1 { "it said" } else { "they said" }
+            ));
+        }
+        for p in &self.kept_prj {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            notes.push(format!(
+                "{path}: {name} could not be removed and still says the old file's system, though the one written has no .prj form; remove it by hand"
             ));
         }
         notes
@@ -1569,7 +1577,8 @@ fn write_path_as(
             let mut stale: Vec<std::path::PathBuf> =
                 crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| files.spellings(e)).map(Path::to_path_buf).collect();
             let old_prj: Vec<std::path::PathBuf> = if shapefile_prj(crs).is_none() {
-                files.spellings("prj").into_iter().filter(|p| p.symlink_metadata().is_ok()).map(Path::to_path_buf).collect()
+                // Only a file says a system: a folder or a link to nothing there isn't one.
+                files.spellings("prj").into_iter().filter(|p| p.is_file()).map(Path::to_path_buf).collect()
             } else {
                 Vec::new()
             };
@@ -1609,10 +1618,8 @@ fn write_path_as(
                 DeclarationChanges::Unchanged
             };
             let kept = place_shapefile(files.file(), &staged, &stale)?;
-            let saved = ShapefileSaved {
-                removed_prj: old_prj.into_iter().filter(|p| p.symlink_metadata().is_err()).collect(),
-                kept: files.duplicates_note(),
-            };
+            let (removed_prj, kept_prj) = old_prj.into_iter().partition(|p| p.symlink_metadata().is_err());
+            let saved = ShapefileSaved { removed_prj, kept_prj, kept: files.duplicates_note() };
             let notes = unplaced
                 .into_iter()
                 .chain(kept_backups_note(path, &kept).map(crate::loss::Note::plain))
@@ -1865,8 +1872,9 @@ pub(crate) fn place_shapefile(
     // A copy that can't be removed is returned, to be said: it holds an old part beside the file.
     let left: Vec<std::path::PathBuf> = backups.into_iter().filter(|(bak, _)| remove_backup(bak).is_err()).map(|(bak, _)| bak).collect();
     // A spatial index left from an older file of the same name would no longer match.
+    // One that can't be removed is left: a caller that replaces one it must say looks again.
     for p in stale {
-        let _ = std::fs::remove_file(p);
+        let _ = remove_stale(p);
     }
     // Every part is renamed within `path`'s folder.
     sync_folder(path);
@@ -1878,6 +1886,21 @@ thread_local! {
     /// Makes [`remove_backup`] fail on this thread, for the tests of a copy that can't be removed
     /// (no permission does that alone: the folder must still take the renames).
     static KEEP_BACKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`remove_stale`] fail on this thread, for the tests of a file that can't be removed.
+    pub(crate) static KEEP_STALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Removes a file the placed Shapefile makes stale ([`place_shapefile`]).
+fn remove_stale(p: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if KEEP_STALE.get() {
+        return Err(std::io::Error::other("kept for the test"));
+    }
+    std::fs::remove_file(p)
 }
 
 /// Removes an old part's copy once the new parts have landed ([`place_shapefile`]).

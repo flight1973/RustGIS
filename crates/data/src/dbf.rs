@@ -576,13 +576,15 @@ fn cpg_result(result: std::io::Result<Option<Vec<u8>>>, ldid: u8, notes: &mut cr
     }
 }
 
-/// Every ASCII case of the `.cpg` extension, the conventional spellings first: tried in turn,
-/// without scanning a potentially large directory. Non-file spellings are skipped; the first
-/// regular file wins.
-pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
+/// Every ASCII case of the `.cpg` extension, lower case first, then in byte order, the order a
+/// Shapefile's parts are taken in ([`crate::sidecar::case_spellings`]): tried in turn, without
+/// scanning a potentially large directory. Non-file spellings are skipped; the first regular file
+/// wins.
+pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "CPg", "CpG", "Cpg", "cPG", "cPg", "cpG"];
 
-/// Every ASCII case of a Shapefile attribute table's extension, in reader preference order.
-pub const DBF_SPELLINGS: [&str; 8] = ["dbf", "DBF", "Dbf", "dBf", "dbF", "DBf", "DbF", "dBF"];
+/// Every ASCII case of a Shapefile attribute table's extension, in reader preference order (as
+/// [`CPG_SPELLINGS`]).
+pub const DBF_SPELLINGS: [&str; 8] = ["dbf", "DBF", "DBf", "DbF", "Dbf", "dBF", "dBf", "dbF"];
 
 /// Skips special-file spellings, retaining an unusable-declaration notice if none is regular.
 fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
