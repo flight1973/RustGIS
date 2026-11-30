@@ -57,12 +57,6 @@ pub(crate) fn find_one(path: &Path, ext: &str) -> Option<PathBuf> {
     case_spellings(ext).into_iter().map(|e| path.with_extension(e)).find(|p| p.is_file())
 }
 
-/// As [`find_one`], the first spelling there in any form (following a link): a folder or
-/// another entry that isn't a file too, for a reader to try and say why it couldn't read it.
-pub(crate) fn find_present(path: &Path, ext: &str) -> Option<PathBuf> {
-    case_spellings(ext).into_iter().map(|e| path.with_extension(e)).find(|p| p.metadata().is_ok())
-}
-
 /// One extension's entries beside the file.
 #[derive(Debug, Clone)]
 struct Part {
@@ -358,10 +352,9 @@ pub(crate) mod tests {
         let found = find_one(&dir.path().join("a.tfw"), "prj").unwrap();
         assert_eq!(std::fs::read_to_string(found).unwrap(), "GEOGCS");
         assert_eq!(find_one(&dir.path().join("a.tfw"), "cpg"), None);
-        // A folder at the name is no file, but is there for a reader to say it can't read it.
+        // A folder at the name is no file.
         std::fs::create_dir(dir.path().join("a.cpg")).unwrap();
         assert_eq!(find_one(&dir.path().join("a.tfw"), "cpg"), None);
-        assert_eq!(find_present(&dir.path().join("a.tfw"), "cpg"), Some(dir.path().join("a.cpg")));
     }
 
     /// On a file system that ignores case, a project naming `roads.shp` finds `ROADS.*` and

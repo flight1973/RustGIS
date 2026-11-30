@@ -8,11 +8,12 @@ use rustgis_engine::Session;
 use rustgis_engine::analysis::{ParamKind, tools};
 use rustgis_engine::cmd::layer::hidden_fill_opacity;
 use rustgis_engine::data::GeometryType;
-use rustgis_engine::map::raster::{Normalizer, RasterLegend, RasterStyle, Rock, relief_ambient};
+use rustgis_engine::map::fills::FillLayer;
+use rustgis_engine::map::raster::{Flats, GENERALIZE_MAX, Normalizer, RasterLegend, RasterStyle, Rock, relief_ambient};
 use rustgis_engine::map::symbology::{
-    ClassRef, ClassStyle, Dash, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_EXPRESSION_CLASSES, MAX_LABEL,
-    MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MIN_MARKER_INTERVAL, OTHER_VALUES,
-    Placements, normalize_label,
+    ClassRef, ClassStyle, Dash, LegendEntry, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_EXPRESSION_CLASSES, MAX_LABEL,
+    MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MIN_MARKER_INTERVAL, OPEN_ABOVE,
+    OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label, range_label,
 };
 use rustgis_engine::map::tiles::{TileKind, TileLayer};
 use rustgis_engine::map::{
@@ -32,6 +33,8 @@ const MIN_MAP_WIDTH: f32 = 320.0;
 const RIGHT_PANE_MAX: f32 = 640.0;
 
 pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
+    // Before one is drawn, and so loads or asks its provider anything.
+    crate::extensionsui::close_panes(app);
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.pane).inner_margin(egui::Margin::ZERO);
     app.ui.pane_rects = [None; 2];
@@ -46,7 +49,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                 let rect = ui.available_rect_before_wrap();
                 let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
                 match left {
-                    LeftPane::Contents => contents(app, &mut body, &t),
+                    LeftPane::Contents => {
+                        app.ui.in_use.drawn(crate::inuse::Pane::Layers, body.layer_id(), rect);
+                        contents(app, &mut body, &t);
+                    }
                     LeftPane::Catalog => catalog(app, &mut body, &t),
                     LeftPane::Sources => crate::sourcespane::show(app, &mut body, &t),
                 }
@@ -135,6 +141,7 @@ fn right_title(pane: RightPane) -> (&'static str, &'static str) {
         RightPane::Symbology => ("Symbology", "ui.pane.symbology"),
         RightPane::History => ("History", "ui.pane.history"),
         RightPane::Editing => ("Editing", "ui.pane.editing"),
+        RightPane::Annotation => ("Annotate", "ui.pane.annotation"),
         RightPane::Design => ("Data Design", "ui.pane.design"),
         RightPane::Workflows => ("Workflows", "ui.pane.workflows"),
         RightPane::Script => ("Script", "ui.pane.script"),
@@ -201,6 +208,7 @@ fn right_pane(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens) {
             RightPane::Symbology => symbology(app, ui, t),
             RightPane::History => history(app, ui, t),
             RightPane::Editing => crate::editpanes::editing(app, ui, t),
+            RightPane::Annotation => crate::annotation::panel(app, ui),
             RightPane::Design => crate::editpanes::design(app, ui, t),
             RightPane::Workflows => crate::analysispane::workflows(app, ui, t),
             RightPane::Tasks => crate::workspacepanes::tasks(app, ui, t),
@@ -493,15 +501,67 @@ fn glyph(p: &egui::Painter, at: egui::Pos2, g: Glyph, px: f32, c: egui::Color32)
     p.text(at, Align2::CENTER_CENTER, g.ch, egui::FontId::new(px, family), c);
 }
 
-/// Paints a symbol patch for a layer of geometry type `g`.
-pub fn patch(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType) {
-    patch_sized(p, r, s, g, s.size.clamp(4.0, 14.0), (s.size * 1.4).clamp(8.0, 18.0));
+/// What a patch draws over its symbol, as the map does (#2490): a line's stacked strokes (a
+/// point's marks), whether they are drawn in levels, and a polygon's stacked fills. Empty, the
+/// symbol alone.
+#[derive(Clone, Copy, Default)]
+pub struct Stack<'a> {
+    pub strokes: &'a [LineStroke],
+    pub fills: &'a [FillLayer],
+    pub levels: bool,
 }
 
-/// [`patch`] with a point drawn `size` across and a character marker at `glyph_px`, as given,
-/// for rows whose sizes compare (size legends).
-fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, size: f32, glyph_px: f32) {
+impl<'a> Stack<'a> {
+    /// What layer `l` draws a row with: the row's own `strokes` and `fills` (a class's), else the
+    /// layer's, as the map finds them for a feature. A graphics layer's symbols are plain.
+    pub fn of(l: &'a Layer, strokes: &'a [LineStroke], fills: &'a [FillLayer]) -> Self {
+        if l.graphics {
+            return Stack::default();
+        }
+        Stack {
+            strokes: if strokes.is_empty() { &l.line_strokes } else { strokes },
+            fills: if fills.is_empty() { &l.fill_layers } else { fills },
+            levels: l.stroke_levels,
+        }
+    }
+}
+
+/// Paints a symbol patch for a layer of geometry type `g`, with its stack.
+pub fn patch(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, stack: Stack) {
+    patch_sized(p, r, s, g, None, stack);
+}
+
+/// The one scale layer `l`'s size rows `sized` share, so the largest symbol, or its marks with
+/// their offsets, fills a patch's box (14 points) and the rows keep comparing.
+fn size_rows_scale(l: &Layer, sized: &[LegendEntry]) -> f32 {
+    let across = |e: &LegendEntry| {
+        let marks = Stack::of(l, &e.strokes, &e.fills).strokes;
+        if marks.is_empty() { e.symbol.size } else { 2.0 * marks_reach(marks, &e.symbol) }
+    };
+    let top = sized.iter().map(across).fold(0.0, f32::max);
+    if top > 14.0 { 14.0 / top } else { 1.0 }
+}
+
+/// [`patch`], its point scaled by `k` for rows whose sizes compare (size legends), else drawn
+/// between 4 and 14 points across. A stack is drawn by the editors' previews, shrunk to fit `r`
+/// (a point's marks at the map's size or the size row's `k` when they fit) and cut to it.
+fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Option<f32>, stack: Stack) {
+    let (size, glyph_px) = match k {
+        Some(k) => (s.size * k, s.size * k * 1.4),
+        None => (s.size.clamp(4.0, 14.0), (s.size * 1.4).clamp(8.0, 18.0)),
+    };
+    let half = r.width().min(r.height()) / 2.0;
     match g {
+        GeometryType::Point if !stack.strokes.is_empty() => {
+            // The marks as large as the map draws them (a size row's at its scale), smaller only to fit.
+            let k = k.unwrap_or(1.0).min(half / marks_reach(stack.strokes, s));
+            marks_preview(&p.with_clip_rect(r), r.center(), stack.strokes, s, k);
+        }
+        GeometryType::Polyline if !stack.strokes.is_empty() => {
+            let k = (half / strokes_reach(stack.strokes, s)).min(1.0);
+            strokes_preview(&p.with_clip_rect(r), (r.min.x + 2.0, r.max.x - 2.0), r.center().y, stack.strokes, s, stack.levels, k);
+        }
+        GeometryType::Polygon if !stack.fills.is_empty() => crate::fill_editor::preview(p, r.shrink(2.0), stack.fills, s),
         GeometryType::Point => {
             let rad = size / 2.0;
             let c = r.center();
@@ -640,6 +700,8 @@ fn filter_shows(q: &str, name: &str) -> bool {
     q.is_empty() || name.to_lowercase().contains(q)
 }
 
+/// The Layers pane: the name filter and the view buttons, then the map's entry (right-click for
+/// the map's menu) over the layers and tables as the view picked lists them.
 fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // The name filter (#300), above the list so it stays in view.
     let map_name = app.session.map().name.clone();
@@ -690,7 +752,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         });
     }
     ui.add_space(2.0);
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    let area = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let header = ui
             .horizontal(|ui| {
                 ui.add_space(8.0);
@@ -699,15 +761,15 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 ui.label(egui::RichText::new(&map_name).font(semibold(12.5)));
             })
             .response;
-        // The map's row takes copied layers (#491), at the top: there is one even with no layers.
-        // Across the pane, like the layer rows, not just its name.
+        // The map's row has the map's menu, as its tab does, which pastes copied layers on top
+        // (#491): there is one even with no layers. Across the pane, like the layer rows, not
+        // just its name.
         let row = Rect::from_min_max(header.rect.min, pos2(ui.max_rect().max.x, header.rect.max.y));
         let header = ui.interact(row, egui::Id::unique("layers_map_header"), Sense::click());
-        header.context_menu(|ui| {
-            if paste_layers_button(app, ui) {
-                ui.close();
-            }
-        });
+        // Not named by the map alone, which is its view tab's name.
+        let label = crate::i18n::fmt("Map: {name}", &[("name", &map_name)]);
+        header.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        header.context_menu(|ui| map_menu(app, ui, &map_name));
         let layers: Vec<Layer> = app.session.map().layers.clone();
         let groups = app.session.map().service_groups.clone();
         let layer_groups = app.session.map().groups.clone();
@@ -868,6 +930,10 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             let _ = app.run("ui.gp.open", json!({"tool": "xyTableToPoint", "table": id}));
                             ui.close();
                         }
+                        if ui.button(tl!("Export Table…")).clicked() {
+                            let _ = app.run("ui.exportTable", json!({"table": id}));
+                            ui.close();
+                        }
                         // Names can repeat: the id says which table. A view open on it closes itself.
                         if ui.button(tl!("Remove")).clicked() {
                             let _ = app.run("table.remove", json!({"table": id}));
@@ -882,6 +948,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         }
     });
+    crate::widgets::yield_touch_drag(ui.ctx(), area.id);
 }
 
 /// What pasting the copy adds (#491), translated: the copied group(s), or else the layer(s).
@@ -900,14 +967,57 @@ fn paste_label(app: &RustGisApp) -> &'static str {
     }
 }
 
-/// A button pasting the copied layers (#491) on top of the map in view, off while none are;
-/// returns whether it was clicked.
-fn paste_layers_button(app: &mut RustGisApp, ui: &mut Ui) -> bool {
-    let clicked = ui.add_enabled(app.session.layer_clipboard.is_some(), egui::Button::new(paste_label(app))).clicked();
-    if clicked {
+/// The names a copy of layers goes by on the clipboard: its layers', or its groups' when it has no
+/// layer (an empty group was copied).
+fn copied_names(copy: &rustgis_engine::cmd::layer_copy::LayerClip) -> Vec<&str> {
+    if copy.layers.is_empty() {
+        copy.groups.iter().map(|g| g.name.as_str()).collect()
+    } else {
+        copy.layers.iter().map(|l| l.name.as_str()).collect()
+    }
+}
+
+/// Copies layers (`layer.copy` with `params`) and puts their names on the clipboard as text, one a
+/// line: a paste elsewhere gives the names, and a Paste key in the layer list can tell whether the
+/// layers are still the last thing copied ([`pastes_copied_layers`]). So what the clipboard held
+/// before (features, say) is replaced, as any copy replaces it. A copy refused is said by `run`.
+pub(crate) fn copy_layers(app: &mut RustGisApp, params: Value) {
+    if app.run("layer.copy", params).is_err() {
+        return;
+    }
+    let names = app.session.layer_clipboard.as_ref().map(copied_names).unwrap_or_default().join("\n");
+    if !names.trim().is_empty() {
+        app.ui.copy_out = Some(names);
+    }
+}
+
+/// Whether a Paste key in the layer list, with `text` on the clipboard, pastes the copied layers:
+/// while the clipboard holds the names the copy goes by ([`copied_names`]; line ends aside, which
+/// a clipboard may change). Features or text copied since are the newer copy, and layers a script
+/// copied since aren't the ones the clipboard names.
+pub(crate) fn pastes_copied_layers(app: &RustGisApp, text: &str) -> bool {
+    let lines = |text: &str| text.lines().map(str::trim_end).filter(|line| !line.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    app.session.layer_clipboard.as_ref().is_some_and(|copy| {
+        let names = lines(&copied_names(copy).join("\n"));
+        !names.is_empty() && names == lines(text)
+    })
+}
+
+/// Where `layer.paste` puts the copies when they are pasted on layer `id`: above it, or at the
+/// top of its group.
+pub(crate) fn paste_above(app: &RustGisApp, id: u32) -> Value {
+    let m = app.session.map();
+    match m.group_of(id) {
+        Some(g) => json!({"group": g.id}),
+        None => json!({"to": m.layer_index(id).unwrap_or(0)}),
+    }
+}
+
+/// A button pasting the copied layers (#491) on top of the map in view, off while none are.
+fn paste_layers_button(app: &mut RustGisApp, ui: &mut Ui) {
+    if ui.add_enabled(app.session.layer_clipboard.is_some(), egui::Button::new(paste_label(app))).clicked() {
         let _ = app.run("layer.paste", Value::Null);
     }
-    clicked
 }
 
 /// The Layers pane's filter box: the shared search field (#337) within the pane's 10 px margins,
@@ -1282,10 +1392,10 @@ fn layer_group_row(
     let filtering = !q.is_empty();
     ui.push_id(("layer_group", group.id), |ui| {
         let name = row_name(ui, group.name.clone(), semibold(12.5), ui.available_width() - NAME_X - 8.0);
-        let sense = if reorder { Sense::click_and_drag() } else { Sense::click() };
+        let sense = crate::widgets::reorder_sense(ui, reorder);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), name.row_h), sense);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &group.name));
-        if reorder && resp.drag_started_by(egui::PointerButton::Primary) {
+        if crate::widgets::reorder_drag(ui, &resp, reorder) {
             egui::DragAndDrop::set_payload(ui.ctx(), DraggedLayer(group.id));
         }
         let dragging = egui::DragAndDrop::payload::<DraggedLayer>(ui.ctx()).is_some_and(|d| d.0 == group.id);
@@ -1351,11 +1461,16 @@ fn layer_group_row(
             }
             ui.separator();
             if ui.button(tl!("Copy Group")).clicked() {
-                let _ = app.run("layer.copy", json!({"group": group.id}));
+                copy_layers(app, json!({"group": group.id}));
                 ui.close();
             }
             if ui.add_enabled(app.session.layer_clipboard.is_some(), egui::Button::new(paste_label(app))).clicked() {
                 let _ = app.run("layer.paste", json!({"group": group.id}));
+                ui.close();
+            }
+            // The group, its subgroups and their layers, in one layer file (#2870).
+            if ui.button(tl!("Save Group File…")).clicked() {
+                let _ = app.run("ui.saveItem", json!({"kind": "layer", "group": group.id}));
                 ui.close();
             }
             ui.separator();
@@ -1441,13 +1556,7 @@ fn layer_drop(app: &mut RustGisApp, ui: &Ui, rows: &[DropRow], t: &Tokens) {
     let view = ui.clip_rect();
     let Some(pointer) = ui.ctx().pointer_interact_pos().filter(|p| view.contains(*p)) else { return };
     // Near the top or bottom edge the list scrolls, faster the closer the pointer is.
-    let edge = 28.0;
-    let push = ((view.min.y + edge - pointer.y).max(0.0) - (pointer.y - (view.max.y - edge)).max(0.0)) / edge;
-    if push != 0.0 {
-        let dt = ui.input(|i| i.stable_dt).min(0.1);
-        ui.scroll_with_delta_animation(vec2(0.0, push * 600.0 * dt), egui::style::ScrollAnimation::none());
-        ui.ctx().request_repaint();
-    }
+    crate::mapview::edge_scroll(ui, view, pointer, true);
     // Only the layer rows take a drop: not the map's name above them, the basemap or a table below.
     let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return };
     if pointer.y < first.rect.min.y || pointer.y > last.rect.max.y {
@@ -1609,12 +1718,12 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
         shown = format!("{shown}  {note}");
     }
     let name = row_name(ui, shown.clone(), regular(12.5), ui.available_width() - NAME_X - 8.0);
-    let sense = if reorder { Sense::click_and_drag() } else { Sense::click() };
+    let sense = crate::widgets::reorder_sense(ui, reorder);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), name.row_h), sense);
     // Named for screen readers as a layer's row is.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tile.name));
     // Dragged to another place in the drawing order, as a layer's row is.
-    if reorder && resp.drag_started_by(egui::PointerButton::Primary) {
+    if crate::widgets::reorder_drag(ui, &resp, reorder) {
         egui::DragAndDrop::set_payload(ui.ctx(), DraggedTile(i));
     }
     let dragging = egui::DragAndDrop::payload::<DraggedTile>(ui.ctx()).is_some_and(|d| d.0 == i);
@@ -1715,6 +1824,22 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
             }
         })
         .on_hover_text(tl!("How the layer's colours combine with the tile layers and basemap beneath."));
+        // Picture tiles drawn larger or smaller than their own pixels: blended, or each a block (#2804).
+        // Only for pictures: not vector tiles, a style, or an archive holding vector tiles or not
+        // read yet.
+        if rustgis_engine::render::tile_draws_pictures(tile) == Ok(Some(true)) {
+            use rustgis_engine::map::raster::Resampling;
+            crate::widgets::submenu(ui, &crate::i18n::fmt("Resampling: {how}", &[("how", tl_raw!(tile.resampling.label()))]), |ui| {
+                for r in Resampling::ALL {
+                    if ui.radio(tile.resampling == r, tl!(r.label())).clicked() {
+                        let code = if r == Resampling::Nearest { "nearest" } else { "bilinear" };
+                        action = Some(("map.setTiles", json!({"index": i, "resampling": code})));
+                        ui.close();
+                    }
+                }
+            })
+            .on_hover_text(tl!("How the layer's pictures are drawn when zoomed past or short of their own pixels: each pixel a crisp block, or blended smooth."));
+        }
         // A layer its service draws on request: one picture of the view, or tiles (#1162).
         if tile.on_request() {
             let shown = if tile.single_image {
@@ -1754,9 +1879,11 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
             ui.close();
         }
         // Its raster tiles over the view, as a GeoTIFF placed on the ground.
-        // Not a vector archive (one whose source layers its header names).
+        // Not a vector archive (one whose source layers its header names), and not in the web
+        // app (which downloads), which has no thread to fetch the tiles on.
         if matches!(tile.kind, TileKind::Raster | TileKind::PmTiles | TileKind::MbTiles)
             && sources.is_none()
+            && app.services.download.is_none()
             && ui.button(tl!("Export Raster…")).clicked()
         {
             action = Some(("ui.exportRaster", json!({"tiles": i})));
@@ -1895,9 +2022,16 @@ fn disk_note(app: &RustGisApp, layer: Option<&Layer>, tile: Option<usize>) -> Op
 
 /// The note after a layer's name, its details and tint, as [`disk_note`] gives them. A layer read
 /// whole from a Shapefile or GeoJSON file it publishes to (`source.publish`) also says whether it
-/// holds edits the file lacks (`syncmark`), and its file's changes point to Publish to Source,
-/// which refuses to overwrite them, rather than Reload Data, which can't read it again.
+/// holds edits the file lacks (`syncmark`). A change on disk with no edits points to adding the
+/// file again (and Source File State), not Reload Data, which can't read it again; with edits,
+/// Publish to Source refuses to overwrite the change and Export Features keeps them.
 pub(crate) fn layer_note(app: &mut RustGisApp, l: &Layer, ctx: &egui::Context) -> Option<(String, String, Option<bool>)> {
+    let note = file_note(app, l, ctx);
+    linked_note(l, note)
+}
+
+/// [`layer_note`] before "(linked)": what [`disk_note`] and `syncmark` say.
+fn file_note(app: &mut RustGisApp, l: &Layer, ctx: &egui::Context) -> Option<(String, String, Option<bool>)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use crate::diskwatch::Status;
@@ -1935,6 +2069,32 @@ pub(crate) fn layer_note(app: &mut RustGisApp, l: &Layer, ctx: &egui::Context) -
     }
 }
 
+/// "(linked)" for a layer read in place from a local file (#2350), with the file and what linking
+/// means, joined with `other` (a change on disk): "(linked, changed on disk)". A layer streamed
+/// from a service or a database has no file and says nothing; a raster is always linked, so it
+/// isn't marked either.
+fn linked_note(l: &Layer, other: Option<(String, String, Option<bool>)>) -> Option<(String, String, Option<bool>)> {
+    let Some(path) = l.linked_file().filter(|_| l.is_streamed()) else { return other };
+    let linked = crate::i18n::fmt(
+        "Linked to {path}: read in place, a view at a time. The project keeps where the file is, not its features: to edit it or define its projection, Load All Features first.",
+        &[("path", path)],
+    );
+    Some(match other {
+        Some((note, detail, tint)) if !note.is_empty() => {
+            let inner = note.trim().trim_start_matches('(').trim_end_matches(')');
+            (crate::i18n::fmt("(linked, {note})", &[("note", inner)]), join_lines(&linked, &detail), tint)
+        }
+        Some((_, detail, tint)) => (tl!("(linked)").to_string(), join_lines(&linked, &detail), tint),
+        None => (tl!("(linked)").to_string(), linked, None),
+    })
+}
+
+/// `first` with `second` on the line below it, or `first` alone when `second` is empty (no
+/// trailing line break in a hover text).
+fn join_lines(first: &str, second: &str) -> String {
+    if second.is_empty() { first.to_owned() } else { format!("{first}\n{second}") }
+}
+
 /// A layer's row and, expanded, its legend; returns the rectangle of both. With `reorder` off
 /// (the list is filtered or children are sorted by name) the row can't be dragged.
 fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: bool, t: &Tokens) -> Rect {
@@ -1958,12 +2118,12 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
     let font = regular(12.5);
     let room = ui.available_width() - NAME_X - badge.as_ref().map_or(8.0, |(_, w)| w + 18.0);
     let name = row_name(ui, shown.clone(), font, room);
-    let sense = if reorder { Sense::click_and_drag() } else { Sense::click() };
+    let sense = crate::widgets::reorder_sense(ui, reorder);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), name.row_h), sense);
     // The icons and the badge line up with the name's first line.
     let cy = r.min.y + 13.0;
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &l.name));
-    if reorder && resp.drag_started_by(egui::PointerButton::Primary) {
+    if crate::widgets::reorder_drag(ui, &resp, reorder) {
         egui::DragAndDrop::set_payload(ui.ctx(), DraggedLayer(l.id));
     }
     let dragging = egui::DragAndDrop::payload::<DraggedLayer>(ui.ctx()).is_some_and(|d| d.0 == l.id);
@@ -1980,10 +2140,12 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
     // range, what its definition query keeps, so the pane still shows its symbology.
     let vector_legend = match &raster_legend {
         Some(_) => Vec::new(),
-        None => l
-            .shown_legend(scale)
-            .or_else(|| (!l.in_scale_range(scale)).then(|| l.with_size_legend(l.renderer.legend_for(&l.dataset, &l.visible_rows()))))
-            .unwrap_or_default(),
+        None => interface_legend(
+            &l.renderer,
+            l.shown_legend(scale)
+                .or_else(|| (!l.in_scale_range(scale)).then(|| l.with_size_legend(l.renderer.legend_for(&l.dataset, &l.visible_rows()))))
+                .unwrap_or_default(),
+        ),
     };
     let has_legend = match &raster_legend {
         Some(rl) => !rl.is_empty(),
@@ -2013,7 +2175,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         };
         icons::paint(ui.painter(), pr, icon, t.icon, t.accent);
     } else {
-        patch(ui.painter(), pr, &l.renderer.base_symbol(), l.geometry_type());
+        patch(ui.painter(), pr, &l.renderer.base_symbol(), l.geometry_type(), Stack::of(l, &[], &[]));
     }
     x += 24.0;
     let out_of_range = !app.session.map().in_scale_range(l, scale);
@@ -2058,7 +2220,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
                     ("renderer", tl_raw!(rl.style.renderer.label())),
                 ],
             ),
-            None if rl.error.is_none() && rl.in_place => tl!("Reading in place…").to_string(),
+            None if rl.error.is_none() && rl.reads_in_place() => tl!("Reading in place…").to_string(),
             None => crate::i18n::fmt(
                 "The raster's data couldn't be read: {error}",
                 &[("error", rl.error.as_deref().or(rl.path.as_deref()).unwrap_or(""))],
@@ -2141,17 +2303,12 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         // At most 40 classes, then the size rows the legend ends with.
         let sizes = l.with_size_legend(Vec::new()).len().min(vector_legend.len());
         let (classes, sized) = vector_legend.split_at(vector_legend.len() - sizes);
-        // The size rows share one scale, so the patch's box keeps them apart.
-        let top = sized.iter().map(|e| e.symbol.size).fold(0.0, f32::max);
-        let k = if top > 14.0 { 14.0 / top } else { 1.0 };
+        let k = size_rows_scale(l, sized);
         for (e, scale) in classes.iter().take(40).map(|e| (e, None)).chain(sized.iter().map(|e| (e, Some(k)))) {
             let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
             let pr = Rect::from_center_size(pos2(r.min.x + 84.0, r.center().y), vec2(18.0, 14.0));
-            match scale {
-                Some(k) => patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), e.symbol.size * k, e.symbol.size * k * 1.4),
-                None => patch(ui.painter(), pr, &e.symbol, l.geometry_type()),
-            }
+            patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), scale, Stack::of(l, &e.strokes, &e.fills));
             ui.painter().text(pos2(r.min.x + 100.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
         }
     }
@@ -2471,15 +2628,11 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
     ui.separator();
     // Whole layers (#491): pasted on a layer, the copies go above it, or at the top of its group.
     if ui.button(tl!("Copy Layer")).clicked() {
-        let _ = app.run("layer.copy", json!({"layer": l.id}));
+        copy_layers(app, json!({"layer": l.id}));
         ui.close();
     }
     if ui.add_enabled(app.session.layer_clipboard.is_some(), egui::Button::new(paste_label(app))).clicked() {
-        let m = app.session.map();
-        let at = match m.group_of(l.id) {
-            Some(g) => json!({"group": g.id}),
-            None => json!({"to": m.layer_index(l.id).unwrap_or(0)}),
-        };
+        let at = paste_above(app, l.id);
         let _ = app.run("layer.paste", at);
         ui.close();
     }
@@ -2547,24 +2700,43 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
 // ---------------------------------------------------------------------------------------------
 // Catalog
 
+/// Fills the `row` of a Maps or Layouts entry of the Browser while it is `dragging` (what
+/// `drag_tab` answered), behind its icon and name: `fill` is the shape reserved before it was drawn.
+fn fill_dragged_row(ui: &Ui, fill: egui::layers::ShapeIdx, dragging: bool, row: Rect, t: &Tokens) {
+    if dragging {
+        ui.painter().set(fill, egui::Shape::rect_filled(row, CornerRadius::same(5), t.hover));
+    }
+}
+
 /// Draws the Browser; toolbox identities use source names so translations can share labels.
 fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    let area = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             egui::CollapsingHeader::new(egui::RichText::new(tl!("Maps")).font(semibold(12.5))).default_open(true).show(ui, |ui| {
                 let maps: Vec<String> = app.session.project.maps.iter().map(|m| m.name.clone()).collect();
+                let mut rows = Vec::with_capacity(maps.len());
                 for (i, m) in maps.iter().enumerate() {
-                    ui.horizontal(|ui| {
+                    // The row spans the list, so the drop line (#2829) and the fill do too (#2956); the fill
+                    // is painted once the row's rectangle is known, behind its icon and name.
+                    let fill = ui.painter().add(egui::Shape::Noop);
+                    let row = ui.horizontal(|ui| {
+                        ui.set_min_width(ui.available_width());
                         let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                         icons::paint(ui.painter(), r, "map", t.icon, t.accent);
                         let active = i == app.session.project.active_map;
-                        let resp = ui.selectable_label(active, m);
+                        // Dragged to another place among the maps, as its tab is (#2829).
+                        let resp = ui.selectable_label(active, m).interact(crate::widgets::reorder_sense(ui, true));
+                        let dragging = crate::mapview::drag_tab(ui, &resp, false, m);
                         if resp.clicked() {
                             let _ = app.run("map.activate", json!({"name": m}));
                         }
                         resp.context_menu(|ui| map_menu(app, ui, m));
+                        dragging
                     });
+                    fill_dragged_row(ui, fill, row.inner, row.response.rect, t);
+                    rows.push(row.response.rect);
                 }
+                crate::mapview::tab_drop(app, ui, t, &rows, &maps, false, true);
             });
             let toolboxes =
                 egui::CollapsingHeader::new(egui::RichText::new(tl!("Toolboxes")).font(semibold(12.5))).id_salt("browser_toolboxes");
@@ -2588,7 +2760,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         // A large toolbox (the GeoLibre suite) opens one level at a time:
                         // `GeoLibre › Raster › General`.
                         if in_box.len() > 40 {
-                            toolbox_levels(app, ui, &in_box, 1, &link);
+                            toolbox_levels(app, ui, &in_box, 1, false, &link);
                         } else {
                             for tool in in_box {
                                 link(app, ui, tool);
@@ -2600,25 +2772,35 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let layouts: Vec<String> = app.session.project.layouts.iter().map(|l| l.name.clone()).collect();
             if !layouts.is_empty() {
                 egui::CollapsingHeader::new(egui::RichText::new(tl!("Layouts")).font(semibold(12.5))).default_open(true).show(ui, |ui| {
-                    for n in layouts {
-                        ui.horizontal(|ui| {
+                    let mut rows = Vec::with_capacity(layouts.len());
+                    for n in &layouts {
+                        let fill = ui.painter().add(egui::Shape::Noop);
+                        let row = ui.horizontal(|ui| {
+                            ui.set_min_width(ui.available_width());
                             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                             icons::paint(ui.painter(), r, "new_layout", t.icon, t.accent);
-                            let resp = ui.selectable_label(
-                                app.session
-                                    .project
-                                    .layouts
-                                    .get(app.session.active_layout.unwrap_or(usize::MAX))
-                                    .is_some_and(|l| l.name == n),
-                                &n,
-                            );
+                            let resp = ui
+                                .selectable_label(
+                                    app.session
+                                        .project
+                                        .layouts
+                                        .get(app.session.active_layout.unwrap_or(usize::MAX))
+                                        .is_some_and(|l| l.name == *n),
+                                    n,
+                                )
+                                .interact(crate::widgets::reorder_sense(ui, true));
+                            let dragging = crate::mapview::drag_tab(ui, &resp, true, n);
                             if resp.clicked() {
                                 let _ = app.run("layout.activate", json!({"name": n}));
                                 app.ui.tab = "Publish".into();
                             }
-                            resp.context_menu(|ui| layout_menu(app, ui, &n));
+                            resp.context_menu(|ui| layout_menu(app, ui, n));
+                            dragging
                         });
+                        fill_dragged_row(ui, fill, row.inner, row.response.rect, t);
+                        rows.push(row.response.rect);
                     }
+                    crate::mapview::tab_drop(app, ui, t, &rows, &layouts, true, true);
                 });
             }
             let styles: Vec<String> = app.session.project.styles.iter().map(|st| st.name.clone()).collect();
@@ -2743,6 +2925,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         });
     });
+    crate::widgets::yield_touch_drag(ui.ctx(), area.id);
 }
 
 fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
@@ -2790,6 +2973,10 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "tif",
                         "tiff",
                         "asc",
+                        "grb",
+                        "grib",
+                        "grb2",
+                        "grib2",
                         // A File Geodatabase's folder, listed as data above.
                         "gdb",
                         // Databases holding several layers, which ask which to add (#934).
@@ -2806,6 +2993,8 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "rgislayout",
                     ]
                     .iter()
+                    // SRTM height tiles and DTED.
+                    .chain(rustgis_engine::data::raster::ELEVATION_EXTENSIONS.iter())
                     .any(|x| n.to_lowercase().ends_with(&format!(".{x}"))))
         })
         .collect();
@@ -2842,27 +3031,41 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+/// The deepest toolbox level drawn as a group: a toolbox may hold up to 2,000 bytes of ` › `, and
+/// every level filters its tools again. Tools below it are listed in their last group.
+const MAX_TOOLBOX_LEVELS: usize = 8;
+
+/// The parts of a tool's toolbox (`Plugins › 1. Grid › Variograms`), trimmed and without empty
+/// ones, down to [`MAX_TOOLBOX_LEVELS`].
+fn toolbox_parts(toolbox: &str) -> impl Iterator<Item = &str> {
+    toolbox.split(" › ").map(str::trim).filter(|s| !s.is_empty()).take(MAX_TOOLBOX_LEVELS)
+}
+
 /// `tools` grouped by the `depth`-th part of their toolbox (`GeoLibre › Raster › General`), one
-/// closed header per group and nested again below it; tools whose toolbox stops here are listed.
+/// header per group (open at first when `open`) and nested again below it; tools whose toolbox
+/// stops here are listed. `open` is in the headers' identity, so the groups drawn while browsing
+/// (closed) and while searching (open) keep their own state: a header only reads `default_open`
+/// the first time it is drawn.
 fn toolbox_levels(
     app: &mut RustGisApp,
     ui: &mut Ui,
     tools: &[&'static rustgis_engine::analysis::ToolSpec],
     depth: usize,
-    link: &dyn Fn(&mut RustGisApp, &mut Ui, &rustgis_engine::analysis::ToolSpec),
+    open: bool,
+    link: &dyn Fn(&mut RustGisApp, &mut Ui, &'static rustgis_engine::analysis::ToolSpec),
 ) {
-    let part = |x: &rustgis_engine::analysis::ToolSpec| x.toolbox.split(" › ").nth(depth);
+    let part = |x: &rustgis_engine::analysis::ToolSpec| toolbox_parts(x.toolbox).nth(depth);
     let mut groups: Vec<&str> = tools.iter().filter_map(|x| part(x)).collect();
     groups.sort();
     groups.dedup();
     for g in groups {
         let inside: Vec<_> = tools.iter().copied().filter(|x| part(x) == Some(g)).collect();
-        let path: Vec<&str> = inside.first().map(|x| x.toolbox.split(" › ").take(depth + 1).collect()).unwrap_or_default();
-        egui::CollapsingHeader::new(crate::i18n::location(g)).id_salt(("toolbox", path)).default_open(false).show(ui, |ui| {
-            toolbox_levels(app, ui, &inside, depth + 1, link);
+        let path: Vec<&str> = inside.first().map(|x| toolbox_parts(x.toolbox).take(depth + 1).collect()).unwrap_or_default();
+        egui::CollapsingHeader::new(crate::i18n::location(g)).id_salt(("toolbox", path, open)).default_open(open).show(ui, |ui| {
+            toolbox_levels(app, ui, &inside, depth + 1, open, link);
         });
     }
-    for tool in tools.iter().filter(|x| part(x).is_none()) {
+    for tool in tools.iter().copied().filter(|x| part(x).is_none()) {
         link(app, ui, tool);
     }
 }
@@ -2885,6 +3088,8 @@ pub struct GpForm {
     pub coordinate_fields: Option<((u64, String, Option<u32>), Vec<String>)>,
     /// A GeoLibre runner install in progress (it runs on a background thread).
     pub install: Option<std::sync::Arc<std::sync::Mutex<Install>>>,
+    /// Why installing or loading the GeoLibre runner failed, independent of tool-run feedback.
+    pub install_error: Option<String>,
     /// The browser's GeoLibre tools loading.
     pub web_load: Option<crate::Slot<Result<String, String>>>,
     /// A tool running in the browser's GeoLibre runner: its run id, and where the result lands.
@@ -3070,6 +3275,7 @@ pub fn start_geolibre_load(app: &mut RustGisApp) {
         return;
     }
     let Some(load) = &app.services.geolibre_manifests else { return };
+    app.gp.install_error = None;
     let slot = crate::Slot::default();
     load(slot.clone());
     app.gp.web_load = Some(slot);
@@ -3086,11 +3292,16 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
         app.gp.web_load = None;
         match r.and_then(|json| rustgis_engine::cmd::gp::external_load_manifests(&json)) {
             Ok(_) => {
+                app.gp.install_error = None;
                 if let Some(save) = &app.services.save_pref {
                     save("geolibre_web", "on");
                 }
             }
-            Err(e) => app.gp.last = Some((false, vec![e])),
+            Err(e) => {
+                let error = Session::redacted(&e);
+                app.gp.install_error = Some(error.as_str().to_string());
+                app.session.notify_redacted(error, true);
+            }
         }
     }
     if let Some((id, tool, out)) = app.gp.web_run.as_ref().and_then(|(id, tool, slot)| take(slot).map(|o| (*id, *tool, o))) {
@@ -3106,6 +3317,7 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
 /// Progress of a one-click GeoLibre runner install.
 #[derive(Default)]
 pub struct Install {
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub done: u64,
     pub total: Option<u64>,
     /// The installed program, or why it failed; set when the install ends.
@@ -3193,8 +3405,8 @@ fn layer_list(form: &mut GpForm, ui: &mut Ui, param: &'static str, cur: &str, of
 /// Whether a layer parameter's picker offers no layer (`—`), to leave it out again once one is
 /// picked: when it is optional and names no layer as its default. One that does would run with
 /// that layer when left empty (its default is filled in then), so `—` would show one layer and
-/// run with another (#1517). A built-in tool's `layer` picker offers none (A5 Grid's follows the
-/// active layer).
+/// run with another (#1517). A built-in tool's `layer` picker offers none (Generate Tessellation's
+/// follows the active layer).
 fn no_layer_offered(p: &rustgis_engine::analysis::ParamSpec) -> bool {
     !p.required && serde_json::from_str::<String>(p.default).map_or(true, |n| n.is_empty())
 }
@@ -3202,8 +3414,8 @@ fn no_layer_offered(p: &rustgis_engine::analysis::ParamSpec) -> bool {
 impl GpForm {
     /// Opens a tool, pre-filling layer parameters from the active layer. An external tool's
     /// optional input stays empty until it's picked: it changes what the tool does, as a weight
-    /// or a mask would (#1517). A built-in tool's is filled as before; the form shows A5 Grid's,
-    /// the only one, when its options ask for it (`applies`).
+    /// or a mask would (#1517). A built-in tool's is filled as before; the form shows Generate
+    /// Tessellation's, the only one, when its options ask for it (`applies`).
     pub fn open(&mut self, tool: Option<&'static str>, s: &Session) {
         self.tool = tool;
         self.values.clear();
@@ -3305,6 +3517,64 @@ fn no_geolibre_here(ui: &mut Ui, t: &Tokens) {
     );
 }
 
+/// Collects an install even when the Tools pane is closed. Preferences belong to the
+/// application, so completion is independent of which project is currently open.
+/// Installer feedback never replaces the result of a tool run.
+pub(crate) fn poll_geolibre_install(app: &mut RustGisApp, ctx: &egui::Context) {
+    // An install that just finished: use the runner, and remember it.
+    let finished = app.gp.install.as_ref().and_then(|st| {
+        let mut st = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.result.take()
+    });
+    if let Some(result) = finished {
+        app.gp.install = None;
+        // The worker's cancellation result is distinct from a failure followed by a late click.
+        if result.as_ref().is_err_and(|error| error == "GeoLibre installation cancelled") {
+            app.session.notify(tl!("GeoLibre installation cancelled"), false);
+            app.gp.install_error = None;
+            return;
+        }
+        let mark = app.session.notice_mark();
+        match result.and_then(|path| app.run("gp.setGeolibre", json!({"path": path})).map(|_| path)) {
+            Ok(path) => {
+                if let Some(save) = &app.services.save_pref {
+                    save("geolibre_runner", &path);
+                }
+                app.gp.install_error = None;
+                let count = rustgis_engine::cmd::gp::geolibre_status()["tools"].as_u64().unwrap_or(0);
+                let key = if count == 1 { "GeoLibre tool installed: {count} tool" } else { "GeoLibre tools installed: {count} tools" };
+                app.session.notify(crate::i18n::fmt(key, &[("count", &count.to_string())]), false);
+            }
+            Err(e) => {
+                app.command_failed("gp.installGeolibre", &e, mark);
+                app.gp.install_error = Some(Session::redacted(&e).as_str().to_string());
+            }
+        }
+    }
+    if app.gp.install.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Draws the running install's received bytes and acknowledges Cancel while a read unwinds.
+fn geolibre_install_progress(ui: &mut Ui, install: &std::sync::Mutex<Install>) {
+    let (done, total, cancel) = {
+        let st = install.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (st.done, st.total, st.cancel.clone())
+    };
+    let cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let text = crate::i18n::fmt(
+        if cancelled { "Cancelling… {size}" } else { "Downloading… {size}" },
+        &[("size", &rustgis_engine::grids::size_text(done))],
+    );
+    let bar = egui::ProgressBar::new(total.map(|t| done as f32 / t.max(1) as f32).unwrap_or(0.0)).text(text);
+    ui.add(if total.is_some() { bar } else { bar.animate(true) });
+    if ui.add_enabled(!cancelled, egui::Button::new(tl!("Cancel"))).clicked() {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+}
+
 /// Where to get the GeoLibre tools when the runner isn't installed (desktop and CLI builds only).
 fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Read directly, not through Session::run: a command each frame would bump the session's
@@ -3315,21 +3585,6 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // can't start): said where the card would be, so the tools aren't simply missing (#1902).
         if !rustgis_engine::data::RUNS_PROGRAMS && !cfg!(target_arch = "wasm32") {
             no_geolibre_here(ui, t);
-        }
-        return;
-    }
-    // An install that just finished: use the runner, and remember it.
-    let finished = app.gp.install.as_ref().and_then(|st| st.lock().ok().and_then(|mut s| s.result.take()));
-    if let Some(result) = finished {
-        app.gp.install = None;
-        match result.and_then(|path| app.run("gp.setGeolibre", json!({"path": path})).map(|_| path)) {
-            Ok(path) => {
-                if let Some(save) = &app.services.save_pref {
-                    save("geolibre_runner", &path);
-                }
-                app.gp.last = None;
-            }
-            Err(e) => app.gp.last = Some((false, vec![e])),
         }
         return;
     }
@@ -3348,7 +3603,9 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             ui.label(egui::RichText::new(e).size(11.0).color(t.red));
         }
     }
-    let download = status["download"].as_str().unwrap_or("https://github.com/opengeos/geolibre-rust/releases/latest").to_string();
+    // The pinned release's page, as `gp::geolibre_status` gives it; none, no link (never the latest
+    // release, which may be one this version can't run).
+    let download = status["download"].as_str().map(str::to_string);
     ui.add_space(6.0);
     egui::Frame::NONE.stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(10)).show(
         ui,
@@ -3364,30 +3621,26 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             );
             geolibre_passed_over(app, ui, t, true);
             ui.add_space(6.0);
-            let progress = app.gp.install.as_ref().and_then(|st| st.lock().ok().map(|s| (s.done, s.total)));
-            match progress {
-                Some((done, total)) => {
-                    let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
-                    let text = crate::i18n::fmt("Downloading… {mb} MB", &[("mb", &mb(done))]);
-                    let bar = egui::ProgressBar::new(total.map(|t| done as f32 / t.max(1) as f32).unwrap_or(0.0)).text(text);
-                    ui.add(if total.is_some() { bar } else { bar.animate(true) });
-                    // Keep drawing while the download runs on its thread.
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                }
+            match &app.gp.install {
+                Some(install) => geolibre_install_progress(ui, install),
                 None => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if crate::widgets::primary_button(ui, tl!("Install Whitebox and GeoLibre tools"), true, vec2(0.0, 28.0)).clicked() {
                         let st = std::sync::Arc::new(std::sync::Mutex::new(Install::default()));
                         app.gp.install = Some(st.clone());
-                        app.gp.last = None;
+                        app.gp.install_error = None;
                         let ctx = ui.ctx().clone();
+                        let cancel = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
                         let spawned = std::thread::Builder::new().name("geolibre-install".into()).spawn(move || {
-                            let result = rustgis_engine::cmd::gp::install_geolibre(&|done, total| {
-                                if let Ok(mut s) = st.lock() {
-                                    s.done = done;
-                                    s.total = total;
-                                }
-                            });
+                            let result = rustgis_engine::cmd::gp::install_geolibre_cancellable(
+                                &|done, total| {
+                                    if let Ok(mut s) = st.lock() {
+                                        s.done = done;
+                                        s.total = total;
+                                    }
+                                },
+                                &cancel,
+                            );
                             if let Ok(mut s) = st.lock() {
                                 s.result = Some(result);
                             }
@@ -3395,13 +3648,23 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         });
                         if let Err(e) = spawned {
                             app.gp.install = None;
-                            app.gp.last = Some((false, vec![e.to_string()]));
+                            let error = Session::redacted(&e.to_string());
+                            app.gp.install_error = Some(error.as_str().to_string());
+                            app.session.notify_redacted(error, true);
                         }
                     }
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(tl!("Or")).size(11.0).color(t.text_dim));
-                        ui.add(egui::Hyperlink::from_label_and_url(tl!("Download the GeoLibre runner"), download).open_in_new_tab(true));
+                        // "Or" only when something follows it: the browser has no download link
+                        // and no Locate….
+                        if download.is_some() || cfg!(not(target_arch = "wasm32")) {
+                            ui.label(egui::RichText::new(tl!("Or")).size(11.0).color(t.text_dim));
+                        }
+                        if let Some(download) = &download {
+                            ui.add(
+                                egui::Hyperlink::from_label_and_url(tl!("Download the GeoLibre runner"), download).open_in_new_tab(true),
+                            );
+                        }
                         #[cfg(not(target_arch = "wasm32"))]
                         if ui.small_button(tl!("Locate…")).clicked()
                             && let Some(path) =
@@ -3413,18 +3676,16 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                                     if let Some(save) = &app.services.save_pref {
                                         save("geolibre_runner", &path);
                                     }
-                                    app.gp.last = None;
+                                    app.gp.install_error = None;
                                 }
-                                Err(e) => app.gp.last = Some((false, vec![e])),
+                                Err(e) => app.gp.install_error = Some(Session::redacted(&e).as_str().to_string()),
                             }
                         }
                     });
                 }
             }
-            if let Some((false, msgs)) = &app.gp.last {
-                for m in msgs {
-                    ui.label(egui::RichText::new(m).size(11.0).color(t.red));
-                }
+            if let Some(error) = &app.gp.install_error {
+                ui.label(egui::RichText::new(error).size(11.0).color(t.red));
             }
         },
     );
@@ -3436,7 +3697,7 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// (`shown_below`), not when the Locate… error drawn below it already says it.
 fn geolibre_passed_over(app: &RustGisApp, ui: &mut Ui, t: &Tokens, shown_below: bool) {
     let Some(note) = rustgis_engine::cmd::gp::geolibre_passed_over() else { return };
-    if shown_below && matches!(&app.gp.last, Some((false, msgs)) if msgs.contains(&note)) {
+    if shown_below && app.gp.install_error.as_deref() == Some(note.as_str()) {
         return;
     }
     ui.add_space(4.0);
@@ -3487,6 +3748,7 @@ fn geolibre_uninstall(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
             }
             app.gp.uninstall_error = None;
+            app.gp.install_error = None;
         }
         Err(e) => app.gp.uninstall_error = Some(e),
     }
@@ -3501,7 +3763,7 @@ fn geolibre_language(app: &mut RustGisApp, ui: &mut Ui) {
     // One download at a time, whatever the language now: a second one would take the first's
     // place, and the first's result (or failure) would never be shown.
     if let Some((_, slot)) = &app.gp.language_download {
-        let done = slot.lock().ok().and_then(|mut r| r.take());
+        let done = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         match done {
             // A pack that names none of these tools (made for another runner version) would leave
             // them in English under Remove translations, without a word.
@@ -3584,13 +3846,11 @@ fn geolibre_web_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.label(egui::RichText::new(tl!("Loading the GeoLibre tools…")).size(11.5));
                 });
             } else if crate::widgets::primary_button(ui, tl!("Load Whitebox and GeoLibre tools"), true, vec2(0.0, 28.0)).clicked() {
-                app.gp.last = None;
+                app.gp.install_error = None;
                 start_geolibre_load(app);
             }
-            if let Some((false, msgs)) = &app.gp.last {
-                for m in msgs {
-                    ui.label(egui::RichText::new(m).size(11.0).color(t.red));
-                }
+            if let Some(error) = &app.gp.install_error {
+                ui.label(egui::RichText::new(error).size(11.0).color(t.red));
             }
         });
 }
@@ -3703,7 +3963,9 @@ pub(crate) fn field_suggestions<'a>(
             value.clear();
             value.push_str(field);
             response.mark_changed();
-        } else if !value.split([',', ';']).any(|part| part.trim() == field) {
+        } else if !value.split([',', ';']).any(|part| part.trim().eq_ignore_ascii_case(field)) {
+            // Tools find a field regardless of ASCII case (`Dataset::field_index`), so `Name` after
+            // `name` is the same field.
             let separator = if value.contains(';') { ';' } else { ',' };
             if !value.trim_end().ends_with([',', ';']) {
                 value.push(separator);
@@ -3858,24 +4120,28 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
             }
         };
-        // Plugin tools, by toolbox ("Plugins › Vector Toolkit"): first when browsing (a user
-        // who just installed a plugin looks for it), with the matches when searching.
+        // Plugin tools, by toolbox ("Plugins › 1. Grid › Variograms"): first when browsing (a user
+        // who just installed a plugin looks for it), with the matches when searching. One group
+        // per toolbox name below "Plugins", nested by the ` › ` in it; the groups below the first
+        // open when searching, so the matches show.
         let plugin_tools: Vec<&'static rustgis_engine::analysis::ToolSpec> =
             rustgis_engine::analysis::external_tools_of(rustgis_engine::plugins::tools::SOURCE).iter().filter(|x| matches(x)).collect();
         if !plugin_tools.is_empty() {
             ui.label(egui::RichText::new(tl!("Plugins")).size(11.0).color(t.text_dim));
-            let mut boxes: Vec<&str> = plugin_tools.iter().map(|t| t.toolbox).collect();
-            boxes.dedup();
-            for b in boxes {
-                let in_box: Vec<_> = plugin_tools.iter().filter(|x| x.toolbox == b).collect();
-                egui::CollapsingHeader::new(format!("{} ({})", b.rsplit(" › ").next().unwrap_or(b), in_box.len()))
+            let top = |x: &rustgis_engine::analysis::ToolSpec| toolbox_parts(x.toolbox).nth(1);
+            let mut tops: Vec<&str> = plugin_tools.iter().filter_map(|x| top(x)).collect();
+            tops.sort();
+            tops.dedup();
+            for b in tops {
+                let in_box: Vec<_> = plugin_tools.iter().copied().filter(|x| top(x) == Some(b)).collect();
+                egui::CollapsingHeader::new(format!("{} ({})", crate::i18n::location(b), in_box.len()))
                     .id_salt(("gp-plugin", b))
                     .default_open(true)
-                    .show(ui, |ui| {
-                        for tool in in_box {
-                            row(app, ui, tool);
-                        }
-                    });
+                    .show(ui, |ui| toolbox_levels(app, ui, &in_box, 2, !q.is_empty(), &row));
+            }
+            // A toolbox of only separators names no group: its tools sit under "Plugins".
+            for tool in plugin_tools.iter().copied().filter(|x| top(x).is_none()) {
+                row(app, ui, tool);
             }
             ui.add_space(6.0);
         }
@@ -4603,6 +4869,15 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 app.ui.symbology_pending = Some(pending);
             }
         });
+        // Or by an expression's values, as under the field once applied (the same box, so what is
+        // typed here stays in it): classing by it ends the field choice.
+        let id = egui::Id::unique(("unique_expression", crate::labelpane::layer_key(app, &l)));
+        if let Some(text) = expression_box(ui, id, tl!("Expression"), None, &l.dataset, t) {
+            match app.run("layer.symbology", json!({"type": "unique", "expression": text})) {
+                Ok(_) => app.ui.symbology_pending = None,
+                Err(error) => app.session.notify(error, true),
+            }
+        }
         ui.add_space(6.0);
     }
     if l.has_geometry(GeometryType::Polygon) && !l.graphics {
@@ -4648,7 +4923,11 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.add_space(6.0);
     }
     match &l.renderer {
-        Renderer::Single(s) => symbol_editor(app, ui, *s, hidden_fill_opacity(&l, None), g, t),
+        Renderer::Single(s) => {
+            if symbol_editor(app, ui, *s, hidden_fill_opacity(&l, None), Stack::of(&l, &[], &[]), g, t) {
+                crate::markerpick::pick(app, crate::MarkerImage::symbol(l.id));
+            }
+        }
         Renderer::Unique { field, classes, ramp, expression, .. } => {
             field_combo(app, ui, "Field", if expression.is_some() { tl!("(expression)") } else { field.as_str() }, &all, "unique");
             // Or by an expression's values: blank goes back to the field.
@@ -4659,9 +4938,14 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
             ramp_picker_with(app, ui, ramp, t, !l.graphics);
             ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(crate::i18n::fmt("{n} classes", &[("n", &classes.len().to_string())])).size(11.5).color(t.text_dim),
-            );
+            // The count, and on its line the order the list keeps (#3319), so the list starts
+            // where it did.
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(crate::i18n::fmt("{n} classes", &[("n", &classes.len().to_string())])).size(11.5).color(t.text_dim),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| class_order_choice(app, ui, &l, t));
+            });
             legend_list(app, ui, &l, t);
         }
         Renderer::Graduated { field, breaks, ramp, method, min, .. } => {
@@ -4700,7 +4984,9 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         Renderer::Proportional { field, base, .. } => {
             field_combo(app, ui, "Field", field, &numeric, "proportional");
-            symbol_editor(app, ui, *base, hidden_fill_opacity(&l, None), g, t);
+            if symbol_editor(app, ui, *base, hidden_fill_opacity(&l, None), Stack::of(&l, &[], &[]), g, t) {
+                crate::markerpick::pick(app, crate::MarkerImage::symbol(l.id));
+            }
             legend_list(app, ui, &l, t);
         }
     }
@@ -5275,6 +5561,43 @@ fn apply_class_color_drag(app: &mut RustGisApp, drag: ClassColorDrag) {
     run_class_style(app, drag.params);
 }
 
+/// Unique Values' values in the order the class list shows them, each once (#3319).
+fn listed_values(r: &Renderer) -> Vec<String> {
+    let Renderer::Unique { classes, .. } = r else { return Vec::new() };
+    let mut once = std::collections::HashSet::new();
+    r.class_order().into_iter().filter_map(|i| classes.get(i)).map(|(k, _)| k.clone()).filter(|k| once.insert(k.clone())).collect()
+}
+
+/// Unique Values classes listed by name (or number), or kept in the order given, which ▲/▼ in the
+/// class list then change (#3319). Drawn right to left; nothing for fewer than two classes.
+fn class_order_choice(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
+    let listed = listed_values(&l.renderer);
+    if listed.len() < 2 {
+        return;
+    }
+    let kept = matches!(&l.renderer, Renderer::Unique { keep_order: true, .. });
+    // As tall as the count beside it, so the pane below keeps its place.
+    ui.spacing_mut().button_padding.y = 0.0;
+    ui.spacing_mut().interact_size.y = 0.0;
+    let text = |s: &str| egui::RichText::new(s).size(11.5);
+    let as_listed = ui.selectable_label(kept, text(tl!("As listed")));
+    if as_listed.on_hover_text(tl!("Kept in the order you give them, with ▲ and ▼")).clicked() && !kept {
+        run_order_classes(app, json!({"layer": l.id, "values": listed}));
+    }
+    let by_name = ui.selectable_label(!kept, text(tl!("By name")));
+    if by_name.on_hover_text(tl!("Sorted by name, or by number when the values are numbers")).clicked() && kept {
+        run_order_classes(app, json!({"layer": l.id, "by": "name"}));
+    }
+    ui.label(egui::RichText::new(tl!("Order")).size(11.5).color(t.text));
+}
+
+/// Runs a layer.orderClasses from the pane (#3319); a refusal shows as a notice.
+fn run_order_classes(app: &mut RustGisApp, params: Value) {
+    if let Err(e) = app.run("layer.orderClasses", params) {
+        app.session.notify(e, true);
+    }
+}
+
 /// Runs a layer.classStyle from the pane; a refusal (the class is gone, say) shows as a notice.
 fn run_class_style(app: &mut RustGisApp, params: Value) {
     if let Err(e) = app.run("layer.classStyle", params) {
@@ -5284,7 +5607,9 @@ fn run_class_style(app: &mut RustGisApp, params: Value) {
 
 /// The renderer's legend rows. A Unique Values or Graduated Colors class can be edited in place
 /// (#314): its colour button and its legend label, which applies when the field loses focus and
-/// goes back to the value or range when cleared.
+/// goes back to the value or range when cleared. Unique Values classes can also be ticked and,
+/// two or more of them, grouped into one legend entry (#3308), and, kept as listed, moved with
+/// ▲/▼ ([`class_order_choice`], #3319).
 fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     // Each row's class, as layer.classStyle names it (and as the renderer does); none for
     // renderers without classes.
@@ -5301,10 +5626,23 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         ui,
         |ui| {
             ui.set_width(ui.available_width());
-            let legend = l.renderer.legend();
+            // A row for each class: values that a legend lists as one are edited each on its own.
+            let legend = interface_legend(&l.renderer, l.renderer.class_entries());
             // Unique Values legends sort their classes (by value or by label): row i shows class `order[i]`,
             // and the rows past them (`<all other values>`) keep their place.
             let order = l.renderer.class_order();
+            // Unique Values classes sorted by name (or number), or kept in the order given (#3319):
+            // the values as shown, each once, are what a move sends.
+            let kept = matches!(&l.renderer, Renderer::Unique { keep_order: true, .. });
+            let listed = listed_values(&l.renderer);
+            // The values the rows drawn show, each once: a value listed twice takes two rows.
+            let drawn_values = match &l.renderer {
+                Renderer::Unique { classes, .. } => {
+                    let shown = order.iter().take(MAX_EXPRESSION_CLASSES).filter_map(|&i| classes.get(i)).map(|(k, _)| k.as_str());
+                    shown.collect::<std::collections::HashSet<_>>().len()
+                }
+                _ => 0,
+            };
             // As many classes as can be drawn from an expression or a QGIS rule style
             // (MAX_EXPRESSION_CLASSES), then Unique Values' `<all other values>`, the legend's
             // last row, whatever their number. A categorized style import can bring more: how
@@ -5318,6 +5656,12 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 _ => ((0..legend.len()).take(MAX_EXPRESSION_CLASSES).collect(), legend.len().saturating_sub(MAX_EXPRESSION_CLASSES)),
             };
             let mut seen = std::collections::HashSet::new();
+            // The classes ticked to be grouped, by value (not by row, which another can take).
+            // By the live layer: layer ids and map names repeat across maps and projects.
+            let ticks_key = egui::Id::unique(("group_classes", l.instance_id(), l.renderer.field().unwrap_or_default()));
+            let ticks: Vec<String> = ui.data(|d| d.get_temp(ticks_key)).unwrap_or_default();
+            // Those still listed, in the list's order.
+            let mut ticked = Vec::new();
             for i in rows {
                 let Some(e) = legend.get(i) else { continue };
                 // A value listed twice is drawn with its first class (`symbol_for`): the repeat
@@ -5333,6 +5677,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(18.0, 14.0)),
                         &e.symbol,
                         l.geometry_type(),
+                        Stack::of(l, &e.strokes, &e.fills),
                     );
                     ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
                     continue;
@@ -5346,6 +5691,36 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     p
                 };
                 ui.horizontal(|ui| {
+                    if let ClassRef::Value(v) = class_ref {
+                        let mut on = ticks.contains(v);
+                        let tick = ui.checkbox(&mut on, "");
+                        // Named for screen readers by the class it ticks.
+                        tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &e.label));
+                        tick.on_hover_text(tl!("Tick two or more classes to group them"));
+                        if on {
+                            ticked.push(v.clone());
+                        }
+                        // As listed, a class moves one place up or down: one command, one undo step.
+                        if kept && let Some(at) = listed.iter().position(|k| k == v) {
+                            let mut moved = None;
+                            if ui.add_enabled(at > 0, egui::Button::new("▲").small()).on_hover_text(tl!("Move up")).clicked() {
+                                moved = Some(at - 1);
+                            }
+                            // Not past the last class drawn, which would move out of sight.
+                            if ui
+                                .add_enabled(at + 1 < drawn_values, egui::Button::new("▼").small())
+                                .on_hover_text(tl!("Move down"))
+                                .clicked()
+                            {
+                                moved = Some(at + 1);
+                            }
+                            if let Some(to) = moved {
+                                let mut values = listed.clone();
+                                values.swap(at, to);
+                                run_order_classes(app, json!({"layer": l.id, "values": values}));
+                            }
+                        }
+                    }
                     // A fill No Fill hides shows the opacity Restore Fill gives back, so a colour
                     // picked here is drawn (#2308).
                     let fill = e.symbol.fill;
@@ -5427,6 +5802,45 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 };
                 ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
             }
+            let label_key = ticks_key.with("label");
+            // A label typed for other ticks doesn't name these; the same ones moved in the list do.
+            if ticked.len() != ticks.len() || ticked.iter().any(|v| !ticks.contains(v)) {
+                ui.data_mut(|d| d.remove::<String>(label_key));
+            }
+            if ticked.len() > 1 {
+                // The label typed, or the values joined while none is.
+                let typed: Option<String> = ui.data(|d| d.get_temp(label_key));
+                // Sent whole: the command cuts a long one and says so.
+                let joined = ticked.join(", ");
+                let mut label = typed.unwrap_or_else(|| joined.clone());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tl!("Group as")).size(11.5).color(t.text));
+                    // The button at the right, the label in the room left of it.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(tl!("Group")).clicked() {
+                            let params = json!({"layer": l.id, "values": ticked, "label": label});
+                            match app.run("layer.groupClasses", params) {
+                                Ok(_) => {
+                                    ticked.clear();
+                                    ui.data_mut(|d| d.remove::<String>(label_key));
+                                }
+                                // The ticks and the label typed stay, to try again.
+                                Err(e) => app.session.notify(e, true),
+                            }
+                        }
+                        // Emptied, the command labels the group with the values joined: shown as
+                        // the hint, so the box and the legend agree.
+                        let edit = egui::TextEdit::singleline(&mut label)
+                            .char_limit(MAX_LABEL)
+                            .hint_text(joined.as_str())
+                            .desired_width(ui.available_width());
+                        if ui.add(edit).on_hover_text(tl!("Legend label of the group (blank: the values joined)")).changed() {
+                            ui.data_mut(|d| d.insert_temp(label_key, label));
+                        }
+                    });
+                });
+            }
+            ui.data_mut(|d| d.insert_temp(ticks_key, ticked));
         },
     );
 }
@@ -5435,12 +5849,24 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
 /// a bound out, and one to split the widest class in two. A bound being dragged or typed is held
 /// here and applied once, when the drag stops or the field is left, so a drag is one undo step.
 fn manual_breaks(app: &mut RustGisApp, ui: &mut Ui, field: &str, breaks: &[f64], min: f64, ramp: &Ramp) {
+    // On a layer read in place the first class takes every value up to its bound and a last class
+    // every value past the bound before it. That last class has no bound to type.
+    let open_top = breaks.last().is_some_and(|v| *v >= OPEN_ABOVE);
     let mut b = breaks.to_vec();
-    let speed = ((b.last().copied().unwrap_or(min) - min).abs() / 200.0).max(1e-9);
+    let typed = b.len().saturating_sub(usize::from(open_top));
+    let lowest = if min <= OPEN_BELOW { b.first().copied().unwrap_or(0.0) } else { min };
+    let highest = typed.checked_sub(1).and_then(|i| b.get(i)).copied().unwrap_or(lowest);
+    // With one bound left there is no span to drag over: its own size sets the pace.
+    let span = match (highest > lowest, lowest == 0.0) {
+        (true, _) => highest - lowest,
+        (false, false) => lowest.abs(),
+        (false, true) => 1.0,
+    };
+    let speed = (span / 200.0).max(1e-9);
     let mut apply = false;
     let mut remove = None;
     let (layer, last) = (app.session.active_layer, b.len().saturating_sub(1));
-    for (i, v) in b.iter_mut().enumerate() {
+    for (i, v) in b.iter_mut().take(typed).enumerate() {
         ui.horizontal(|ui| {
             let id = egui::Id::unique(("manual-break", layer, field, i));
             if let Some(held) = ui.data(|d| d.get_temp::<f64>(id)) {
@@ -5456,22 +5882,34 @@ fn manual_breaks(app: &mut RustGisApp, ui: &mut Ui, field: &str, breaks: &[f64],
                 apply = true;
             }
             // The last bound closes the classes at the field's largest value: taking it out would
-            // only bring it back.
-            if i < last && ui.small_button("×").on_hover_text(tl!("Take this bound out")).clicked() {
+            // only bring it back. Before an open last class, any bound can go while one is left.
+            let removable = if open_top { typed > 1 } else { i < last };
+            if removable && ui.small_button("×").on_hover_text(tl!("Take this bound out")).clicked() {
                 remove = Some(i);
             }
         });
+    }
+    // (After the bounds, so a bound being dragged shows here as it moves.)
+    if let Some(top) = typed.checked_sub(1).and_then(|i| b.get(i)).filter(|_| open_top) {
+        let n = (typed + 1).to_string();
+        ui.label(crate::i18n::fmt("Class {n} more than {bound}", &[("n", &n), ("bound", &fmt_num(*top))]));
     }
     if let Some(i) = remove {
         b.remove(i);
         apply = true;
     }
-    if b.len() < 12 && ui.button(tl!("Split the widest class")).clicked() {
-        let lower = |i: usize| if i == 0 { min } else { b[i - 1] };
-        if let Some(i) = (0..b.len()).max_by(|&x, &y| (b[x] - lower(x)).total_cmp(&(b[y] - lower(y)))) {
-            b.insert(i, (lower(i) + b[i]) / 2.0);
-            apply = true;
-        }
+    let lower = |i: usize| i.checked_sub(1).and_then(|j| b.get(j)).copied().unwrap_or(min);
+    // An open class has no width to halve.
+    let widest = (0..b.len())
+        .filter_map(|i| Some((i, lower(i), *b.get(i)?)))
+        .filter(|&(_, lo, hi)| lo > OPEN_BELOW && hi < OPEN_ABOVE)
+        .max_by(|x, y| (x.2 - x.1).total_cmp(&(y.2 - y.1)));
+    if b.len() < 12
+        && let Some((i, lo, hi)) = widest
+        && ui.button(tl!("Split the widest class")).clicked()
+    {
+        b.insert(i, lo.midpoint(hi));
+        apply = true;
     }
     if apply
         && let Err(e) =
@@ -5482,13 +5920,15 @@ fn manual_breaks(app: &mut RustGisApp, ui: &mut Ui, field: &str, breaks: &[f64],
 }
 
 /// `hidden`: the opacity of a fill No Fill hides, which its swatch shows ([`hidden_fill_opacity`]).
-fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8>, g: GeometryType, t: &Tokens) {
+/// Whether Shape's «Image…» was clicked, for the caller to pick the image for its layer.
+fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8>, stack: Stack, g: GeometryType, t: &Tokens) -> bool {
+    let mut image = false;
     egui::Frame::NONE.fill(t.pane_header).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(44.0, 36.0), Sense::hover());
             ui.painter().rect_filled(r, CornerRadius::same(4), t.ribbon);
-            patch(ui.painter(), r.shrink(6.0), &s, g);
+            patch(ui.painter(), r.shrink(6.0), &s, g, stack);
             ui.label(egui::RichText::new(tl!("Symbol")).font(semibold(12.5)));
         });
         egui::Grid::new("symbol_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
@@ -5545,6 +5985,7 @@ fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8
                         if ui.selectable_label(on, tl!("Character")).clicked() && !on {
                             let _ = app.run("layer.marker", json!({"char": DEFAULT_CHAR.to_string()}));
                         }
+                        image |= crate::markerpick::entry(ui, matches!(s.marker, Marker::Picture(_)));
                     })
                     .response
                     .labelled_by(input_label.id);
@@ -5557,6 +5998,7 @@ fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8
             }
         });
     });
+    image
 }
 
 /// The dash patterns the stroke editor offers, in stroke widths (dash, gap, …).
@@ -5690,6 +6132,15 @@ fn marker_places() -> [(&'static str, Placements); 7] {
 
 /// Sets the layer's stacked strokes, or `class`'s own.
 fn set_strokes(app: &mut RustGisApp, class: Option<&ClassRef>, strokes: &[LineStroke]) {
+    let (p, replaced) = strokes_params(class, strokes);
+    if app.run("layer.lineStrokes", p).is_ok() {
+        notify_image_replaced(app, replaced);
+    }
+}
+
+/// `layer.lineStrokes`' parameters for `strokes`, the layer's or `class`'s own, with images that
+/// can't be drawn sent as circles ([`drawn_marker`]), and how many were.
+fn strokes_params(class: Option<&ClassRef>, strokes: &[LineStroke]) -> (Value, usize) {
     let mut replaced = 0;
     let strokes: Vec<LineStroke> = strokes
         .iter()
@@ -5712,17 +6163,29 @@ fn set_strokes(app: &mut RustGisApp, class: Option<&ClassRef>, strokes: &[LineSt
         Some(ClassRef::Other) => p["other"] = json!(true),
         None => {}
     }
-    if app.run("layer.lineStrokes", p).is_ok() {
-        notify_image_replaced(app, replaced);
+    (p, replaced)
+}
+
+/// Stroke `i`'s markers as an image, waiting for its file: the strokes as they are, the layer's
+/// (`layer`) or `class`'s own, for `layer.lineStrokes`.
+pub(crate) fn stroke_image(layer: u32, class: Option<&ClassRef>, strokes: &[LineStroke], i: usize) -> crate::MarkerImage {
+    let mut strokes = strokes.to_vec();
+    // The mark the image replaces isn't counted as an image replaced by a circle.
+    if let Some(m) = strokes.get_mut(i).and_then(|st| st.markers.as_mut()) {
+        m.mark = LineMark::Marker(Marker::Circle);
     }
+    let (p, replaced) = strokes_params(class, &strokes);
+    crate::MarkerImage::in_list("layer.lineStrokes", p, layer, "strokes", i, replaced)
 }
 
 /// A marker as an editor sends it back: an image that can't be drawn (one a file gave that wasn't
-/// kept, or that doesn't decode) becomes the circle it is drawn as, which the command takes where
-/// it refuses the image. Whether it was replaced.
+/// kept, that doesn't decode or that has too many pixels) becomes the circle it is drawn as, which
+/// the command takes where it refuses the image. One drawn as a circle only for what the run has
+/// spent is sent as it is, to draw after a restart. Whether it was replaced.
 pub(crate) fn drawn_marker(m: Marker) -> (Marker, bool) {
+    let lost = |p| rustgis_engine::render::picture_marker_kept_refusal(p).is_some();
     match m {
-        Marker::Picture(p) if !rustgis_engine::render::picture_marker_draws(p) => (Marker::Circle, true),
+        Marker::Picture(p) if lost(p) => (Marker::Circle, true),
         m => (m, false),
     }
 }
@@ -5741,6 +6204,41 @@ pub(crate) fn notify_image_replaced(app: &mut RustGisApp, count: usize) {
     app.session.notify(text, false);
 }
 
+/// Legend rows as the panes show them: a Graduated Colors class open at an end, which the
+/// renderer names in English for layouts and exports, is named in the interface language. The
+/// rows can be a part of the classes, so they are matched by label: not where a label set by hand
+/// reads the same.
+fn interface_legend(r: &Renderer, mut rows: Vec<LegendEntry>) -> Vec<LegendEntry> {
+    let Renderer::Graduated { breaks, min, class_labels, .. } = r else { return rows };
+    let mut lo = *min;
+    let mut open = Vec::new();
+    for (i, &hi) in breaks.iter().enumerate() {
+        if class_labels.contains_key(&i) {
+            lo = hi;
+            continue;
+        }
+        let said = match (lo <= OPEN_BELOW, hi >= OPEN_ABOVE) {
+            (true, true) => Some(tl!("every value").to_string()),
+            (true, false) => Some(crate::i18n::fmt("up to {bound}", &[("bound", &fmt_num(hi))])),
+            (false, true) => Some(crate::i18n::fmt("more than {bound}", &[("bound", &fmt_num(lo))])),
+            (false, false) => None,
+        };
+        let english = range_label(lo, hi);
+        if let Some(said) = said
+            && !class_labels.values().any(|own| *own == english)
+        {
+            open.push((english, said));
+        }
+        lo = hi;
+    }
+    for row in &mut rows {
+        if let Some((_, said)) = open.iter().find(|(english, _)| *english == row.label) {
+            row.label = said.clone();
+        }
+    }
+    rows
+}
+
 /// The classes a line layer's strokes can be set for, with their legend labels and symbols.
 pub(crate) fn stroke_classes(r: &Renderer) -> Vec<(ClassRef, String, Symbol)> {
     match r {
@@ -5755,7 +6253,7 @@ pub(crate) fn stroke_classes(r: &Renderer) -> Vec<(ClassRef, String, Symbol)> {
                 .collect()
         }
         Renderer::Graduated { symbols, .. } => {
-            let legend = r.legend();
+            let legend = interface_legend(r, r.legend());
             symbols
                 .iter()
                 .enumerate()
@@ -5767,10 +6265,10 @@ pub(crate) fn stroke_classes(r: &Renderer) -> Vec<(ClassRef, String, Symbol)> {
 }
 
 /// A stroke's markers along the editor's preview line, from `x.0` to `x.1` at `y`, scaled by `k`:
-/// markers as dots (squares as squares, images as themselves, unturned), hash marks as ticks, `w`
-/// wide. A sketch, not the map's drawing: other shapes and outlines aren't shown, and inner
-/// placements are marked at the middle.
-fn marker_preview(ui: &Ui, m: &LineMarkers, x: (f32, f32), y: f32, k: f32, c: egui::Color32, w: f32) {
+/// markers as dots (squares as squares, images as themselves, unturned) with their outlines `w`
+/// wide, as on the map, hash marks as ticks (at least half a point). A sketch, not the map's
+/// drawing: other shapes aren't shown, and inner placements are marked at the middle.
+fn marker_preview(p: &egui::Painter, m: &LineMarkers, x: (f32, f32), y: f32, k: f32, c: egui::Color32, w: f32) {
     let mut xs = Vec::new();
     if m.at.has(Placements::INTERVAL) {
         let step = (m.interval * k).max(4.0);
@@ -5791,31 +6289,48 @@ fn marker_preview(ui: &Ui, m: &LineMarkers, x: (f32, f32), y: f32, k: f32, c: eg
     }
     let half = (m.size * k).max(1.0) / 2.0;
     // An image, looked up once for all its places.
-    let image = if let LineMark::Marker(mark) = m.mark { crate::markerimages::image(ui.ctx(), mark) } else { None };
+    let image = if let LineMark::Marker(mark) = m.mark { crate::markerimages::image(p.ctx(), mark) } else { None };
+    // (An outline the map draws: a colour to show and a width.)
+    let outline = m.outline.filter(|o| o.a() > 0 && w > 0.0).map(|o| Stroke::new(w.max(0.5), c32(o)));
     for at in xs {
         if let Some(image) = &image {
-            image.paint(ui.painter(), pos2(at, y), 2.0 * half);
+            image.paint(p, pos2(at, y), 2.0 * half);
             continue;
         }
         match m.mark {
             LineMark::Hash => {
                 let (sin, cos) = m.angle.to_radians().sin_cos();
                 let (dx, dy) = (half * sin, half * cos);
-                ui.painter().line_segment([pos2(at - dx, y + dy), pos2(at + dx, y - dy)], Stroke::new(w, c));
+                p.line_segment([pos2(at - dx, y + dy), pos2(at + dx, y - dy)], Stroke::new(w.max(0.5), c));
             }
             LineMark::Marker(Marker::Square) => {
-                ui.painter().rect_filled(Rect::from_center_size(pos2(at, y), vec2(half * 1.8, half * 1.8)), CornerRadius::ZERO, c);
+                let r = Rect::from_center_size(pos2(at, y), vec2(half * 1.8, half * 1.8));
+                p.rect_filled(r, CornerRadius::ZERO, c);
+                if let Some(o) = outline {
+                    p.rect_stroke(r, CornerRadius::ZERO, o, egui::StrokeKind::Middle);
+                }
             }
-            LineMark::Marker(Marker::Char(g)) => glyph(ui.painter(), pos2(at, y), g, (2.0 * half).max(6.0), c),
+            // An outline-only character shows in its outline's colour, as a plain patch's does.
+            LineMark::Marker(Marker::Char(g)) => {
+                let col = match outline {
+                    Some(o) if c.a() == 0 => o.color,
+                    _ => c,
+                };
+                glyph(p, pos2(at, y), g, (2.0 * half).max(6.0), col);
+            }
             LineMark::Marker(_) => {
-                ui.painter().circle_filled(pos2(at, y), half, c);
+                p.circle_filled(pos2(at, y), half, c);
+                if let Some(o) = outline {
+                    p.circle_stroke(pos2(at, y), half, o);
+                }
             }
         }
     }
 }
 
 /// The stroke editor's rows for a stroke of markers or hash marks (`st`, its markers `m`): the
-/// shape, its size, where it goes and how far apart, and whether it turns with the line.
+/// shape, its size, where it goes and how far apart, and whether it turns with the line. Whether
+/// Shape's «Image…» was clicked, for the caller to pick the image for that stroke.
 fn marker_rows(
     app: &mut RustGisApp,
     ui: &mut Ui,
@@ -5824,7 +6339,8 @@ fn marker_rows(
     m: LineMarkers,
     points: bool,
     set: &impl Fn(&mut RustGisApp, LineStroke),
-) {
+) -> bool {
+    let mut image = false;
     let with = |m: LineMarkers| LineStroke { markers: Some(m), ..st };
     if let LineMark::Marker(shape) = m.mark {
         let input_label = ui.label(tl!("Shape"));
@@ -5840,6 +6356,7 @@ fn marker_rows(
                 if ui.selectable_label(on, tl!("Character")).clicked() && !on {
                     set(app, with(LineMarkers { mark: LineMark::Marker(Marker::Char(Glyph::new(DEFAULT_CHAR, ""))), ..m }));
                 }
+                image |= crate::markerpick::entry(ui, matches!(shape, Marker::Picture(_)));
             })
             .response
             .labelled_by(input_label.id);
@@ -5930,6 +6447,7 @@ fn marker_rows(
         }
     });
     ui.end_row();
+    image
 }
 
 /// A point symbol's marker as a mark (the first of a point layer's marks): its shape, size, fill and
@@ -5940,22 +6458,93 @@ fn symbol_mark(s: &Symbol) -> LineStroke {
     LineStroke { markers: Some(m), ..LineStroke::default() }
 }
 
-/// A point layer's marks at the middle of `r`, bottom first, shifted as they are on the map (their
-/// offsets turned with their angles).
-fn marks_preview(ui: &Ui, r: Rect, strokes: &[LineStroke], base: &Symbol) {
-    let shown: Vec<LineStroke> = if strokes.is_empty() { vec![symbol_mark(base)] } else { strokes.to_vec() };
-    let reach = shown.iter().filter_map(|st| st.markers.map(|m| m.offset_along.hypot(st.offset) + m.size / 2.0)).fold(1.0_f32, f32::max);
-    let k = (18.0 / reach).min(1.0);
-    for st in &shown {
+/// How far stroke `st`'s marker reaches from its middle, in points: its half size, and half its
+/// outline's width when it draws one (the stroke's width, else `base`'s).
+fn mark_reach(st: &LineStroke, m: &LineMarkers, base: &Symbol) -> f32 {
+    let outline = if m.outline.is_some_and(|o| o.a() > 0) { st.resolve(base).1.max(0.0) } else { 0.0 };
+    (m.size + outline) / 2.0
+}
+
+/// How far a point's marks reach from it, in points (at least 1): their offsets and
+/// [`mark_reach`]es.
+fn marks_reach(marks: &[LineStroke], base: &Symbol) -> f32 {
+    marks.iter().filter_map(|st| st.markers.map(|m| m.offset_along.hypot(st.offset) + mark_reach(st, &m, base))).fold(1.0_f32, f32::max)
+}
+
+/// A point layer's `marks` round `centre`, bottom first, scaled by `k`, shifted as they are on the
+/// map (their offsets turned with their angles).
+fn marks_preview(p: &egui::Painter, centre: egui::Pos2, marks: &[LineStroke], base: &Symbol, k: f32) {
+    for st in marks {
         let Some(m) = st.markers else { continue };
         let (c, w) = st.resolve(base);
         // A mark of no colour of its own takes the symbol's fill.
         let c = if st.color.is_none() { base.fill } else { c };
         let (sin, cos) = m.angle.to_radians().sin_cos();
         let (ox, oy) = (m.offset_along * k, st.offset * k);
-        let at = r.center() + vec2(ox * cos - oy * sin, ox * sin + oy * cos);
+        let at = centre + vec2(ox * cos - oy * sin, ox * sin + oy * cos);
         let one = LineMarkers { at: Placements::FIRST, ..m };
-        marker_preview(ui, &one, (at.x, at.x), at.y, k, c32(c), (w * k).max(0.5));
+        marker_preview(p, &one, (at.x, at.x), at.y, k, c32(c), w * k);
+    }
+}
+
+/// How far a line's stacked `strokes` reach either side of it, in points (at least 1): their
+/// offsets and half widths (a marker's [`mark_reach`]).
+fn strokes_reach(strokes: &[LineStroke], base: &Symbol) -> f32 {
+    let reach = |st: &LineStroke| (st.resolve(base).1 / 2.0).max(st.markers.map_or(0.0, |m| mark_reach(st, &m, base)));
+    strokes.iter().map(|st| st.offset.abs() + reach(st)).fold(1.0_f32, f32::max)
+}
+
+/// A line's stacked `strokes` along a straight line from `x.0` to `x.1` at `y`, bottom first,
+/// scaled by `k`: a positive offset shows below it. In `levels`, a stroke shows over the lower
+/// levels' (ties keep their stack order), as the map has it.
+fn strokes_preview(p: &egui::Painter, (x0, x1): (f32, f32), y: f32, strokes: &[LineStroke], base: &Symbol, levels: bool, k: f32) {
+    let mut ordered: Vec<(u8, LineStroke)> =
+        strokes.iter().enumerate().map(|(i, st)| (if levels { st.level_at(i) } else { 0 }, *st)).collect();
+    ordered.sort_by_key(|(level, _)| *level);
+    let cap_pad = |st: &LineStroke, w: f32| if st.cap == LineCap::Butt { 0.0 } else { w / 2.0 };
+    for (_, st) in &ordered {
+        let (c, w) = st.resolve(base);
+        let y = y + st.offset * k;
+        if let Some(m) = &st.markers {
+            // (Along a line, as on the map, hash marks of no width aren't drawn.)
+            if !matches!(m.mark, LineMark::Hash) || w > 0.0 {
+                marker_preview(p, m, (x0, x1), y, k, c32(c), w * k);
+            }
+            continue;
+        }
+        // A line of no width isn't drawn on the map; one under half a point shows at half.
+        if w.is_nan() || w <= 0.0 {
+            continue;
+        }
+        let w = (w * k).max(0.5);
+        let pad = cap_pad(st, w);
+        // The dashes along the preview, scaled as the strokes are. Solid when the map draws the
+        // pattern solid: under a pixel a round on this screen, at the pattern's own size.
+        let steps: Vec<f32> = st.dash.map(|d| d.even_steps().iter().map(|v| v * k).collect()).unwrap_or_default();
+        let mut runs = Vec::new();
+        if st.dash.is_some_and(|d| d.period() * p.ctx().pixels_per_point() >= 1.0) && steps.iter().sum::<f32>() > 0.0 {
+            let (mut x, mut on) = (x0, true);
+            for step in steps.iter().cycle().take(4096) {
+                if x >= x1 {
+                    break;
+                }
+                let end = (x + step).min(x1);
+                if on {
+                    runs.push((x, end));
+                }
+                (x, on) = (end, !on);
+            }
+        } else {
+            runs.push((x0, x1));
+        }
+        for (from, to) in runs {
+            if st.cap == LineCap::Round {
+                p.circle_filled(pos2(from, y), w / 2.0, c32(c));
+                p.circle_filled(pos2(to, y), w / 2.0, c32(c));
+            }
+            let (a, b) = if st.cap == LineCap::Square { (from - pad, to + pad) } else { (from, to) };
+            p.line_segment([pos2(a, y), pos2(b, y)], Stroke::new(w, c32(c)));
+        }
     }
 }
 
@@ -6185,10 +6774,10 @@ fn symbol_by_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::
     });
 }
 
-/// One By Expression box: `label`, then the expression set (`cur`), checked against `ds` as it is
-/// typed. Gives the text to apply (blank: none) when the box loses focus with one that reads and
-/// differs from `cur`; one that doesn't read shows why, and stays in its box unapplied until it is
-/// fixed or Escape drops it.
+/// One By Expression box: `label`, then the expression set (`cur`), with the suggestions of
+/// [`crate::exprcomplete::expr_edit`] and checked against `ds` as it is typed. Gives the text to
+/// apply (blank: none) when the box loses focus with one that reads and differs from `cur`; one
+/// that doesn't read shows why, and stays in its box unapplied until it is fixed or Escape drops it.
 pub(crate) fn expression_box(
     ui: &mut Ui,
     id: egui::Id,
@@ -6227,14 +6816,13 @@ pub(crate) fn expression_box(
                     ui.label(label)
                 })
                 .inner;
-            ui.add(
-                egui::TextEdit::singleline(&mut buf)
-                    .id(id)
-                    .hint_text(tl!("None"))
+            // Suggestions as it's typed: the fields, functions, variables and keywords (#1240).
+            crate::exprcomplete::expr_edit(ui, id, &mut buf, Some(ds), |e| {
+                e.hint_text(tl!("None"))
                     .char_limit(rustgis_engine::data::query::MAX_LEN)
                     .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY),
-            )
+                    .desired_width(f32::INFINITY)
+            })
             .labelled_by(input_label.id)
         })
         .inner;
@@ -6257,7 +6845,9 @@ pub(crate) fn expression_box(
     } else if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(typing, (cur.clone(), buf.clone())));
     }
-    if let Some(e) = error.filter(|_| focused || r.lost_focus() || kept.is_some()) {
+    // Not while a word is still being chosen from the list (`pop_`, with `pop_est` offered).
+    let shown = (focused || r.lost_focus() || kept.is_some()) && !crate::exprcomplete::offering(ui, id);
+    if let Some(e) = error.filter(|_| shown) {
         ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
     }
     apply
@@ -6343,58 +6933,12 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
         ui.painter().rect_filled(r, CornerRadius::same(4), t.ribbon);
         if points {
-            marks_preview(ui, r, &strokes, &base);
-        }
-        let mut preview: Vec<LineStroke> = if strokes.is_empty() { vec![LineStroke::default()] } else { strokes.clone() };
-        // In levels, a stroke shows over the lower levels' (ties keep their stack order), as the map has it.
-        if l.stroke_levels {
-            let mut levelled: Vec<(u8, LineStroke)> = preview.iter().enumerate().map(|(i, st)| (st.level_at(i), *st)).collect();
-            levelled.sort_by_key(|(level, _)| *level);
-            preview = levelled.into_iter().map(|(_, st)| st).collect();
-        }
-        let reach = preview
-            .iter()
-            .map(|st| st.offset.abs() + st.resolve(&base).1.max(st.markers.map_or(0.0, |m| m.size)) / 2.0)
-            .fold(1.0_f32, f32::max);
-        let k = (18.0 / reach).min(1.0);
-        let (x0, x1) = (r.min.x + 14.0, r.max.x - 14.0);
-        let cap_pad = |st: &LineStroke, w: f32| if st.cap == LineCap::Butt { 0.0 } else { w / 2.0 };
-        for st in preview.iter().filter(|_| !points) {
-            let (c, w) = st.resolve(&base);
-            let w = (w * k).max(0.5);
-            let y = r.center().y + st.offset * k;
-            if let Some(m) = &st.markers {
-                marker_preview(ui, m, (x0, x1), y, k, c32(c), w);
-                continue;
-            }
-            let pad = cap_pad(st, w);
-            // The dashes along the preview, scaled as the strokes are. Solid when the map draws the
-            // pattern solid: under a pixel a round on this screen, at the pattern's own size.
-            let steps: Vec<f32> = st.dash.map(|d| d.even_steps().iter().map(|v| v * k).collect()).unwrap_or_default();
-            let mut runs = Vec::new();
-            if st.dash.is_some_and(|d| d.period() * ui.ctx().pixels_per_point() >= 1.0) && steps.iter().sum::<f32>() > 0.0 {
-                let (mut x, mut on) = (x0, true);
-                for step in steps.iter().cycle().take(4096) {
-                    if x >= x1 {
-                        break;
-                    }
-                    let end = (x + step).min(x1);
-                    if on {
-                        runs.push((x, end));
-                    }
-                    (x, on) = (end, !on);
-                }
-            } else {
-                runs.push((x0, x1));
-            }
-            for (from, to) in runs {
-                if st.cap == LineCap::Round {
-                    ui.painter().circle_filled(pos2(from, y), w / 2.0, c32(c));
-                    ui.painter().circle_filled(pos2(to, y), w / 2.0, c32(c));
-                }
-                let (a, b) = if st.cap == LineCap::Square { (from - pad, to + pad) } else { (from, to) };
-                ui.painter().line_segment([pos2(a, y), pos2(b, y)], Stroke::new(w, c32(c)));
-            }
+            let marks = if strokes.is_empty() { vec![symbol_mark(&base)] } else { strokes.clone() };
+            marks_preview(ui.painter(), r.center(), &marks, &base, (18.0 / marks_reach(&marks, &base)).min(1.0));
+        } else {
+            let line = if strokes.is_empty() { vec![LineStroke::default()] } else { strokes.clone() };
+            let k = (18.0 / strokes_reach(&line, &base)).min(1.0);
+            strokes_preview(ui.painter(), (r.min.x + 14.0, r.max.x - 14.0), r.center().y, &line, &base, l.stroke_levels, k);
         }
         // The line's direction.
         let (ay, ax) = (r.max.y - 6.0, r.max.x - 8.0);
@@ -6541,7 +7085,9 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                 }
                 ui.end_row();
                 if let Some(m) = st.markers {
-                    marker_rows(app, ui, i, st, m, points, &set);
+                    if marker_rows(app, ui, i, st, m, points, &set) {
+                        crate::markerpick::pick(app, stroke_image(l.id, class, &strokes, i));
+                    }
                 } else {
                     let input_label = ui.label(tl!("Cap"));
                     egui::ComboBox::from_id_salt(("stroke_cap", i))
@@ -6781,7 +7327,28 @@ fn save_history_script(app: &mut RustGisApp) {
 /// What the Layer Properties pane's Source tab (#1803) shows of a layer: its geometry, counts,
 /// source, coordinate system, extent and fields, or a raster's own details.
 pub(crate) fn source_details(ui: &mut Ui, l: &Layer, t: &Tokens) {
-    let e = l.extent();
+    // A layer held in a projected system shows its extent there, as its coordinates are: no
+    // conversion of every place on the interface thread, which this pane is drawn on each frame.
+    // One held in a geographic system (NAD83, ETRS89, or one in grads or latitude first) shows
+    // its own box converted to longitude/latitude (its edges' places, not every place), in
+    // degrees. A streamed layer's is its source's whole extent, in longitude/latitude, read once.
+    // A box with no place that converts shows none.
+    use rustgis_engine::data::raster::Crs;
+    let held = l.dataset.coord_crs();
+    let degrees = held.is_geographic() || l.source.is_some();
+    let e = if l.source.is_some() || held == Crs::LonLat {
+        l.extent()
+    } else if degrees {
+        l.dataset.lonlat_conversion().map_or(rustgis_engine::geom::Extent::EMPTY, |to| to.extent(&l.dataset.extent()))
+    } else {
+        l.dataset.extent()
+    };
+    let extent_in = if degrees { Crs::LonLat } else { held };
+    let edge = |v: f64| match (v.is_finite(), degrees) {
+        (false, _) => "—".to_string(),
+        (true, true) => format!("{v:.4}°"),
+        (true, false) => format!("{v:.2}"),
+    };
     if let Some(rl) = &l.raster {
         raster_details(ui, rl, t);
         return;
@@ -6789,17 +7356,20 @@ pub(crate) fn source_details(ui: &mut Ui, l: &Layer, t: &Tokens) {
     egui::Grid::new("details").num_columns(2).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
         let rows = [
             ("Geometry", tl!(l.geometry_type().label()).to_string()),
-            ("Features", l.dataset.features.len().to_string()),
+            // A layer read in place has its source's total, "?" when the source doesn't say.
+            ("Features", l.feature_count().map_or_else(|| "?".to_string(), |n| n.to_string())),
             ("Fields", l.dataset.fields.len().to_string()),
             ("Selected", l.selection.len().to_string()),
             ("Symbology", tl!(l.renderer.kind_label()).to_string()),
             // A web or database address without its keys, tokens or password.
             ("Source", l.dataset.source.as_deref().map_or_else(|| tl!("In project").into(), rustgis_engine::sources::redact)),
             ("Source coordinate system", l.dataset.crs.map(|c| c.label()).unwrap_or_else(|| "EPSG:4326".into())),
-            ("West", format!("{:.4}°", e.min_x)),
-            ("East", format!("{:.4}°", e.max_x)),
-            ("South", format!("{:.4}°", e.min_y)),
-            ("North", format!("{:.4}°", e.max_y)),
+            ("Held in", held.label()),
+            ("Extent in", extent_in.label()),
+            (if degrees { "West" } else { "Min X" }, edge(e.min_x)),
+            (if degrees { "East" } else { "Max X" }, edge(e.max_x)),
+            (if degrees { "South" } else { "Min Y" }, edge(e.min_y)),
+            (if degrees { "North" } else { "Max Y" }, edge(e.max_y)),
             ("Definition query", l.definition_query.clone().unwrap_or_else(|| "—".into())),
         ];
         for (k, v) in rows {
@@ -6879,7 +7449,7 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
     let Some(d) = &rl.data else {
         // Read in place, its overview is on its way until it lands, or fails (said why).
         match &rl.error {
-            None if rl.in_place => {
+            None if rl.reads_in_place() => {
                 ui.label(egui::RichText::new(tl!("Reading in place…")).color(t.text_dim));
             }
             error => {
@@ -6897,7 +7467,7 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
     let e = d.extent();
     let unit = if d.crs.is_geographic() { "°" } else { " m" };
     // Read in place, the map draws the full image: its size and cell size, not the overview's.
-    let full = d.overview.filter(|_| rl.in_place);
+    let full = d.overview.filter(|_| rl.reads_in_place());
     let (w, h) = full.unwrap_or((d.width, d.height));
     let (cx, cy) = d.cell_size();
     let (cx, cy) = (cx * f64::from(d.width) / f64::from(w.max(1)), cy * f64::from(d.height) / f64::from(h.max(1)));
@@ -6919,7 +7489,7 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
     ];
     match d.overview {
         // Read in place: the overview is what the layer holds.
-        Some(_) if rl.in_place => {
+        Some(_) if rl.reads_in_place() => {
             rows.insert(
                 1,
                 (
@@ -6932,7 +7502,7 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
             );
         }
         Some((fw, fh)) => rows.insert(1, ("Full size", format!("{fw} × {fh}"))),
-        None if rl.in_place => rows.insert(1, ("Read", tl!("In place").to_string())),
+        None if rl.reads_in_place() => rows.insert(1, ("Read", tl!("In place").to_string())),
         None => {}
     }
     let value_w = (ui.available_width() - 140.0).max(80.0);
@@ -7013,7 +7583,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     let Some(rl) = l.raster.clone() else { return };
     let Some(d) = rl.data.clone() else {
         // Read in place, its overview is on its way until it lands, or fails (as Details says).
-        if rl.error.is_none() && rl.in_place {
+        if rl.error.is_none() && rl.reads_in_place() {
             ui.label(egui::RichText::new(tl!("Reading in place…")).color(t.text_dim));
         } else {
             ui.label(egui::RichText::new(tl!("The raster's data couldn't be read.")).color(t.red));
@@ -7154,9 +7724,31 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         RasterRenderer::Colormap => {
             ui.label(egui::RichText::new(tl!("Colors from the raster's own color table.")).size(11.5).color(t.text_dim));
         }
-        RasterRenderer::ShadedRelief { band, ramp, azimuth, altitude, z_factor, shadow, sky, fill, rock, ambient, balanced } => {
+        RasterRenderer::ShadedRelief {
+            band,
+            ramp,
+            azimuth,
+            altitude,
+            z_factor,
+            shadow,
+            sky,
+            fill,
+            rock,
+            ambient,
+            balanced,
+            shadow_softness,
+            aerial,
+            terrain_type,
+            flats,
+            generalize,
+        } => {
+            use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
+            let ss = soft_edge(*shadow_softness);
             let am = relief_ambient(*ambient, *balanced);
+            let ae = *aerial;
+            let tt = *terrain_type;
+            let flats = *flats;
             let rp = ramp.as_ref().map(|r| r.name().to_string());
             let relief = move |band: usize, az: f64, alt: f64, zf: f64, sh: f64| {
                 let mut p = json!({
@@ -7170,21 +7762,31 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             };
             band_combo(app, ui, "Band", *band, &|i| ("raster.symbology".into(), relief(i, az, alt, zf, sh)));
             egui::Grid::new("relief").num_columns(2).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
-                for (label, v, range, speed, which) in [
+                let mut rows = vec![
                     ("Azimuth", az, 0.0..=360.0, 1.0, 0),
                     ("Altitude", alt, 0.0..=90.0, 0.5, 1),
                     ("Z factor", zf, 0.001..=1000.0, 0.01, 2),
                     ("Cast shadows", sh, 0.0..=1.0, 0.01, 3),
+                    ("Shadow softness", ss, SOFT_EDGE_MIN..=SOFT_EDGE_MAX, 0.1, 7),
                     ("Sky visibility", sk, 0.0..=1.0, 0.01, 4),
                     ("Fill light", fl, 0.0..=1.0, 0.01, 5),
                     ("Ambient", am, 0.0..=1.0, 0.01, 6),
-                ] {
+                    ("Aerial perspective", ae, 0.0..=1.0, 0.01, 8),
+                    ("Terrain type", tt, -1.0..=1.0, 0.01, 9),
+                    ("Flat-area detail", flats.map_or(0.0, |f| f.amount), 0.0..=1.0, 0.01, 10),
+                ];
+                // Its neighbourhood, once it is on, right below it.
+                if let Some(f) = flats {
+                    rows.push(("Flat-area size", f64::from(f.size), 1.0..=f64::from(Flats::MAX_SIZE), 1.0, 11));
+                }
+                rows.push(("Generalise", *generalize, 0.0..=GENERALIZE_MAX, 1.0, 12));
+                for (label, v, range, speed, which) in rows {
                     let input_label = ui.label(tl!(label));
                     let mut x = v;
                     // Kept across a drag until it is let go (#607).
                     let drag = Dragged::lend(ui, egui::Id::unique(("relief_drag", l.id, which)), &mut x);
                     let r = ui
-                        .add(egui::DragValue::new(&mut x).update_while_editing(false).range(range).speed(speed).max_decimals(3))
+                        .add(egui::DragValue::new(&mut x).update_while_editing(false).range(range.clone()).speed(speed).max_decimals(3))
                         .labelled_by(input_label.id);
                     let r = match which {
                         3 => r.on_hover_text(tl!("How dark the shadows the terrain casts are, from 0 (none) to 1, for the sun set above")),
@@ -7195,9 +7797,29 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             "A light from the side opposite the sun that lightens the slopes turned toward it, from 0 (none) to 1"
                         )),
                         6 => r.on_hover_text(tl!("The share of the colour a slope turned fully from the sun keeps, from 0 to 1")),
+                        7 => r.on_hover_text(tl!(
+                            "How soft the edges of the cast shadows are: half the sun's apparent size, from 0.5° (crisp) to 15°"
+                        )),
+                        8 => r.on_hover_text(tl!(
+                            "Low ground, by its height on the stretch, lit with less contrast and hazed, so the high ground stands out, from 0 (none) to 1"
+                        )),
+                        9 => r.on_hover_text(tl!(
+                            "How the sun lights slopes gentler or steeper than 30°: above 0 brings out low hills, below 0 stresses steep ground, from -1 to 1"
+                        )),
+                        10 => r.on_hover_text(tl!(
+                            "Levees, terraces and shallow channels on ground flatter than 4°, lit by their height above the ground around them, from 0 (none) to 1"
+                        )),
+                        11 => r.on_hover_text(tl!("How many cells around each cell its height is compared with, from 1 to 32")),
+                        12 => r.on_hover_text(tl!(
+                            "Lights the relief from its heights smoothed over this many metres, so gullies fade and valleys and ranges stay; the colours keep each cell's height. 0 (none) to 10 000"
+                        )),
                         _ => r,
                     };
-                    if drag.settled(ui, &r, &mut x) && x != v {
+                    let settled = drag.settled(ui, &r, &mut x);
+                    // egui adds an arrow key's step after it clamps to the range: kept in it here,
+                    // so a step past an end sends the end, not a value the command refuses.
+                    let x = x.clamp(*range.start(), *range.end());
+                    if settled && x != v {
                         let (a, b, c, d) = match which {
                             0 => (x, alt, zf, sh),
                             1 => (az, x, zf, sh),
@@ -7210,6 +7832,12 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             4 => p["sky"] = json!(x),
                             5 => p["fill"] = json!(x),
                             6 => p["ambient"] = json!(x),
+                            7 => p["shadowSoftness"] = json!(x),
+                            8 => p["aerial"] = json!(x),
+                            9 => p["terrain"] = json!(x),
+                            10 => p["flats"] = if x > 0.0 { json!({"amount": x}) } else { json!(false) },
+                            11 => p["flats"] = json!({"size": x.round()}),
+                            12 => p["generalize"] = json!(x),
                             _ => {}
                         }
                         let _ = app.run("raster.symbology", p);
@@ -7538,7 +8166,8 @@ fn raster_masking(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engi
         });
 }
 
-/// A map's menu, in the Browser and on its view tab: rename, duplicate, paste layers, delete.
+/// A map's menu, in the Browser, on its view tab and on its entry in the layer list: rename,
+/// duplicate, paste layers, coordinate system, move, delete.
 pub(crate) fn map_menu(app: &mut RustGisApp, ui: &mut Ui, m: &str) {
     if ui.button(tl!("Rename…")).clicked() {
         let _ = app.run("ui.dialog", json!({"name": "renameMap", "target": m}));
@@ -7557,6 +8186,14 @@ pub(crate) fn map_menu(app: &mut RustGisApp, ui: &mut Ui, m: &str) {
         let _ = app.run("layer.paste", json!({"map": m}));
         ui.close();
     }
+    // The dialog changes the map in view only, so another map's row is off, and says why.
+    let crs = ui.add_enabled(app.session.map().name == m, egui::Button::new(tl!("Coordinate System…")));
+    if crs.on_disabled_hover_text(tl!("Open this map to change its coordinate system")).clicked() {
+        let _ = app.run("ui.dialog", json!({"name": "coordinateSystem"}));
+        ui.close();
+    }
+    let at = app.session.project.maps.iter().position(|x| x.name == m);
+    move_buttons(app, ui, "map.move", m, at, app.session.project.maps.len());
     // A project keeps at least one map (`map.remove` refuses the last).
     let delete = ui.add_enabled(app.session.project.maps.len() > 1, egui::Button::new(tl!("Delete")));
     if delete.on_disabled_hover_text(tl!("A project keeps at least one map")).clicked() {
@@ -7565,7 +8202,22 @@ pub(crate) fn map_menu(app: &mut RustGisApp, ui: &mut Ui, m: &str) {
     }
 }
 
-/// A layout's menu, in the Browser and on its view tab: rename, duplicate, delete.
+/// Move Up and Move Down, between separators, for the map or layout `name` at `at` of `count`:
+/// one place in the project's order (`cmd`, `map.move` or `layout.move`), as its tabs and the
+/// Browser show it (#2802).
+fn move_buttons(app: &mut RustGisApp, ui: &mut Ui, cmd: &str, name: &str, at: Option<usize>, count: usize) {
+    let Some(at) = at else { return };
+    ui.separator();
+    for (label, to, can) in [(tl!("Move Up"), at.saturating_sub(1), at > 0), (tl!("Move Down"), at + 1, at + 1 < count)] {
+        if ui.add_enabled(can, egui::Button::new(label)).clicked() {
+            let _ = app.run(cmd, json!({"name": name, "to": to}));
+            ui.close();
+        }
+    }
+    ui.separator();
+}
+
+/// A layout's menu, in the Browser and on its view tab: rename, duplicate, move, delete.
 pub(crate) fn layout_menu(app: &mut RustGisApp, ui: &mut Ui, n: &str) {
     if ui.button(tl!("Rename…")).clicked() {
         let _ = app.run("ui.dialog", json!({"name": "renameLayout", "target": n}));
@@ -7578,15 +8230,129 @@ pub(crate) fn layout_menu(app: &mut RustGisApp, ui: &mut Ui, n: &str) {
         }
         ui.close();
     }
+    let at = app.session.project.layouts.iter().position(|x| x.name == n);
+    move_buttons(app, ui, "layout.move", n, at, app.session.project.layouts.len());
     if ui.button(tl!("Delete")).clicked() {
         app.map.deleting = Some(crate::mapview::Deletion::Layout(n.to_string()));
         ui.close();
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A toolbox's parts skip the empty ones and stop at the deepest level drawn, so a hostile
+    /// manifest's `toolbox` neither adds blank groups nor nests a thousand deep (#3022).
+    #[test]
+    fn toolbox_parts_skip_empty_ones_and_stop_at_the_deepest_level() {
+        fn parts(t: &str) -> Vec<&str> {
+            toolbox_parts(t).collect()
+        }
+        assert_eq!(parts("Plugins › 1. Grid › Variograms"), ["Plugins", "1. Grid", "Variograms"]);
+        assert_eq!(parts("Plugins ›  › Grid ›  › Examples › "), ["Plugins", "Grid", "Examples"]);
+        assert_eq!(parts("Plugins › A › B"), parts("Plugins › A  ›  B "), "a part's own spaces are not part of its name");
+        assert!(parts("").is_empty() && parts(" ›  › ").is_empty());
+        let deep = vec!["a"; 300].join(" › ");
+        assert!(deep.len() < 2_000);
+        assert_eq!(toolbox_parts(&deep).count(), MAX_TOOLBOX_LEVELS);
+    }
+
+    /// A layer linked to its file says so after its name, with the file and what linking means
+    /// (#2350); a copy, and the same layer once Load All Features copies it, don't. Another note
+    /// (a change on disk) goes with it.
+    #[test]
+    fn a_layer_linked_to_its_file_says_so() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let dir = tempfile::tempdir().unwrap();
+        let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![V::Text("a".into())]);
+        let path = dir.path().join("points.fgb");
+        rustgis_engine::data::io::write_path(&ds, &path).unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let ctx = egui::Context::default();
+        let add = |app: &mut RustGisApp, stream: bool| {
+            app.session.run("layer.addData", &serde_json::json!({"path": path, "stream": stream})).unwrap()["layer"].as_u64().unwrap()
+                as u32
+        };
+        let note = |app: &mut RustGisApp, id: u32| {
+            let l = app.session.map().layer(id).unwrap().clone();
+            layer_note(app, &l, &ctx)
+        };
+        let linked = add(&mut app, true);
+        let (shown, detail, _) = note(&mut app, linked).unwrap();
+        assert_eq!(shown, "(linked)");
+        assert!(detail.contains(&*path.display().to_string()) && detail.contains("Load All Features"), "{detail}");
+        let copied = add(&mut app, false);
+        assert_eq!(note(&mut app, copied), None);
+        app.session.run("layer.loadAll", &serde_json::json!({"layer": linked})).unwrap();
+        assert_eq!(note(&mut app, linked), None, "Load All Features makes it a copy");
+        // With another note: one parenthesis, both details.
+        let again = add(&mut app, true);
+        let l = app.session.map().layer(again).unwrap().clone();
+        let other = Some(("(changed on disk)".to_string(), "Changed on disk.".to_string(), Some(false)));
+        let (shown, detail, tint) = linked_note(&l, other).unwrap();
+        assert_eq!(shown, "(linked, changed on disk)");
+        assert!(detail.ends_with("\nChanged on disk."), "{detail}");
+        assert_eq!(tint, Some(false));
+    }
+
+    /// A right-click on the map's entry at the top of the layer list opens the map's menu, whose
+    /// Coordinate System… opens that dialog. The menu of a map not in view greys the row, as the
+    /// dialog changes only the map in view.
+    #[test]
+    fn right_clicking_the_map_entry_offers_its_coordinate_system() {
+        use egui::{Event, Modifiers, PointerButton, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let app = RustGisApp::with_sample();
+        let name = app.session.map().name.clone();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 700.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                contents(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let at = h.get_by_role_and_label(Role::Button, &format!("Map: {name}")).rect().center();
+        h.event(Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(2);
+        h.get_by_label("Coordinate System…").click();
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.open, Some("coordinateSystem"));
+        assert!(h.query_by_label("Coordinate System…").is_none(), "choosing the row closes the menu");
+
+        // The new map comes into view, so the first one's menu is another map's.
+        h.state_mut().run("map.new", json!({"name": "Second"})).unwrap();
+        let app = h.into_state();
+        let mut h = egui_kittest::Harness::builder().build_ui_state(move |ui, app: &mut RustGisApp| map_menu(app, ui, &name), app);
+        h.run_steps(2);
+        assert!(h.get_by_label("Coordinate System…").accesskit_node().is_disabled());
+    }
+
+    /// An editor sends back an image that draws as it is, and one refused for itself (not an
+    /// image) as the circle it is drawn as, counted. The rule is render's
+    /// `picture_marker_kept_refusal`, whose tests cover one refused only until a restart.
+    #[test]
+    fn an_editor_sends_an_image_that_cant_draw_as_its_circle() {
+        let png =
+            "iVBORw0KGgoAAAANSUhEUgAAABgAAAAMCAYAAAB4MH11AAAAIElEQVR4nGO4ICPznxQsE3OBJMwwasGoBaMWjFpAGAMALk9r//PjorkAAAAASUVORK5CYII=";
+        let fine = Marker::Picture(rustgis_engine::map::Picture::new(png));
+        assert_eq!(drawn_marker(fine), (fine, false));
+        let broken = Marker::Picture(rustgis_engine::map::Picture::new("bm90IGFuIGltYWdl"));
+        assert_eq!(drawn_marker(broken), (Marker::Circle, true));
+    }
 
     /// A point layer given an image by `layer.marker` shows it in its patch (the Layers row and the
     /// symbol editor's swatch), and a stroke's image marker shows on the stroke editor's line, not
@@ -7601,7 +8367,7 @@ mod tests {
         let (s, g) = (l.renderer.base_symbol(), l.geometry_type());
         let ctx = egui::Context::default();
         let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(18.0, 14.0));
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| patch(ui.painter(), r, &s, g));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| patch(ui.painter(), r, &s, g, Stack::default()));
         // The image alone: one mesh on its own texture (not the font atlas's), and no circle.
         let image = |c: &egui::epaint::ClippedShape| matches!(&c.shape, egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default());
         assert_eq!(out.shapes.len(), 1);
@@ -7610,12 +8376,119 @@ mod tests {
         let one = LineMarkers { mark: LineMark::Marker(s.marker), size: 12.0, at: Placements::MIDDLE, ..LineMarkers::default() };
         let ends = LineMarkers { at: Placements::VERTICES, ..one };
         for (m, n) in [(one, 1), (ends, 2)] {
-            let line = |ui: &mut Ui| marker_preview(ui, &m, (0.0, 80.0), 7.0, 1.0, egui::Color32::RED, 1.0);
+            let line = |ui: &mut Ui| marker_preview(ui.painter(), &m, (0.0, 80.0), 7.0, 1.0, egui::Color32::RED, 1.0);
             let shapes = ctx.run_ui(egui::RawInput::default(), line).shapes;
             assert_eq!((shapes.len(), shapes.iter().all(image)), (n, true), "{:?}", m.at);
         }
         // (Its texture's upload isn't handed to a renderer here.)
         out.textures_delta.clear();
+    }
+
+    /// The shapes a patch paints in an 18×14 box for layer `name`'s symbol, with its stack or
+    /// without, its point scaled by `k` as a size row's.
+    fn patch_shapes(app: &RustGisApp, name: &str, stacked: bool, k: Option<f32>) -> Vec<egui::epaint::ClippedShape> {
+        let l = app.session.map().layer_by_name(name).unwrap();
+        let stack = if stacked { Stack::of(l, &[], &[]) } else { Stack::default() };
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(18.0, 14.0));
+        let draw = |ui: &mut Ui| patch_sized(ui.painter(), r, &l.renderer.base_symbol(), l.geometry_type(), k, stack);
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), draw);
+        // (The font atlas's upload isn't handed to a renderer here.)
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    /// The colours `shapes` paint with, in order: fills, then outlines.
+    fn inks(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Color32> {
+        use egui::Shape;
+        shapes
+            .iter()
+            .flat_map(|c| match &c.shape {
+                Shape::LineSegment { stroke, .. } => vec![stroke.color],
+                Shape::Rect(r) => vec![r.fill, r.stroke.color],
+                Shape::Circle(c) => vec![c.fill, c.stroke.color],
+                Shape::Path(p) => vec![p.fill],
+                _ => Vec::new(),
+            })
+            .filter(|c| c.a() > 0)
+            .collect()
+    }
+
+    /// A row's patch shows the stack the map draws its features with, cut to its box (#2490): a
+    /// line's casing and dashed core, a polygon's fills under its outline, a point's marks (a size
+    /// row's at its scale). A layer with none keeps the patch it had.
+    #[test]
+    fn a_patch_shows_its_layers_stack() {
+        let (black, red, green) = (egui::Color32::BLACK, egui::Color32::from_rgb(255, 0, 0), egui::Color32::from_rgb(0, 200, 0));
+        let mut app = RustGisApp::with_sample();
+        for name in ["Rivers", "Lakes", "Cities"] {
+            assert_eq!(patch_shapes(&app, name, true, None), patch_shapes(&app, name, false, None), "{name} has no stack");
+        }
+        let strokes = json!([{"color": "#000000", "width": 6}, {"color": "#FF0000", "width": 2, "dash": [2, 2], "cap": "flat"}]);
+        app.run("layer.lineStrokes", json!({"layer": "Rivers", "strokes": strokes})).unwrap();
+        let fills = json!([{"color": "#00C800"}, {"color": "#000000", "pattern": "hatch", "spacing": 3}]);
+        app.run("layer.fillLayers", json!({"layer": "Lakes", "fills": fills})).unwrap();
+        app.run(
+            "layer.lineStrokes",
+            json!({"layer": "Cities", "strokes": [{"color": "#FF0000", "markers": {"mark": "circle", "size": 10}}]}),
+        )
+        .unwrap();
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(18.0, 14.0));
+        let map = app.session.map();
+        let symbol = |name: &str| map.layer_by_name(name).unwrap().renderer.base_symbol();
+
+        let line = patch_shapes(&app, "Rivers", true, None);
+        let ink = inks(&line);
+        assert_eq!(ink.first(), Some(&black), "the casing first");
+        assert!(ink.iter().filter(|c| **c == red).count() > 2, "the core's dashes over it");
+        assert!(!ink.contains(&c32(symbol("Rivers").stroke)), "not the symbol's single line");
+        assert!(line.iter().all(|c| r.contains_rect(c.clip_rect)), "cut to the box");
+
+        let polygon = inks(&patch_shapes(&app, "Lakes", true, None));
+        assert_eq!(polygon.first(), Some(&green), "the fill");
+        assert!(polygon.contains(&black), "the hatch over it");
+        assert_eq!(polygon.last(), Some(&c32(symbol("Lakes").stroke)), "the outline over both");
+
+        let across = |k| {
+            let shapes = patch_shapes(&app, "Cities", true, k);
+            assert!(!inks(&shapes).contains(&c32(symbol("Cities").fill)), "the mark, not the symbol's marker");
+            shapes.iter().find_map(|c| {
+                matches!(&c.shape, egui::Shape::Circle(dot) if dot.fill == red).then(|| c.shape.visual_bounding_rect().width())
+            })
+        };
+        assert_eq!(across(None), Some(10.0), "the mark as large as the map draws it");
+        assert_eq!(across(Some(0.5)), Some(5.0), "a size row's at its scale");
+
+        // Size rows share the scale that fits the largest: its symbol, or its marks when larger.
+        let cities = map.layer_by_name("Cities").unwrap();
+        let row = |size: f32, mark: f32| LegendEntry {
+            label: String::new(),
+            symbol: Symbol { size, ..symbol("Cities") },
+            strokes: vec![LineStroke { markers: Some(LineMarkers { size: mark, ..LineMarkers::default() }), ..LineStroke::default() }],
+            fills: Vec::new(),
+            fallback: false,
+            count: None,
+            sized: false,
+        };
+        assert_eq!(size_rows_scale(cities, &[row(10.0, 4.0), row(20.0, 7.0)]), 1.0, "marks that fit as drawn");
+        assert_eq!(size_rows_scale(cities, &[row(10.0, 14.0), row(20.0, 28.0)]), 0.5, "the largest marks, not the symbol");
+
+        // As the map: an outline-only mark shows its outline, and a line of no width isn't drawn.
+        let blue = egui::Color32::from_rgb(0, 0, 255);
+        let hollow = json!([{"color": "#00000000", "width": 2, "markers": {"mark": "square", "size": 10, "outline": "#0000FF"}}]);
+        app.run("layer.lineStrokes", json!({"layer": "Cities", "strokes": hollow})).unwrap();
+        assert!(inks(&patch_shapes(&app, "Cities", true, None)).contains(&blue), "the hollow square's outline");
+        let unseen = json!([{"color": "#000000", "width": 6}, {"color": "#0000FF", "width": 0}]);
+        app.run("layer.lineStrokes", json!({"layer": "Rivers", "strokes": unseen})).unwrap();
+        assert!(!inks(&patch_shapes(&app, "Rivers", true, None)).contains(&blue), "no line of no width");
+        let ticks = json!([{"color": "#0000FF", "width": 0, "markers": {"mark": "hash", "size": 6}}]);
+        app.run("layer.lineStrokes", json!({"layer": "Rivers", "strokes": ticks})).unwrap();
+        assert!(!inks(&patch_shapes(&app, "Rivers", true, None)).contains(&blue), "no hash marks of no width along a line");
+        // A wide outline counts in the fit: the whole mark stays in the box.
+        let ringed = json!([{"color": "#FF0000", "width": 8, "markers": {"mark": "circle", "size": 10, "outline": "#0000FF"}}]);
+        app.run("layer.lineStrokes", json!({"layer": "Cities", "strokes": ringed})).unwrap();
+        let shapes = patch_shapes(&app, "Cities", true, None);
+        assert!(inks(&shapes).contains(&blue), "the outline");
+        assert!(shapes.iter().all(|c| r.expand(0.01).contains_rect(c.shape.visual_bounding_rect())), "inside the box, outline and all");
     }
 
     /// The stroke and fill editors send an image back with every change, so it is kept; one that
@@ -7934,6 +8807,38 @@ mod tests {
         assert_eq!(h.state(), "new_column,population,typed_column");
     }
 
+    /// The Flat-area hovers say "flatter than 4°" and "from 1 to 32" in words, as `tl!` looks
+    /// the text up by them: a change to `Flats::SLOPE` or `Flats::MAX_SIZE` changes those two
+    /// hover texts and `docs/user-guide/data.md` with it.
+    #[test]
+    fn the_flat_area_hovers_name_the_flats_constants() {
+        assert_eq!(Flats::SLOPE, 4.0);
+        assert_eq!(Flats::MAX_SIZE, 32);
+    }
+
+    #[test]
+    fn a_linked_note_with_no_other_detail_has_no_trailing_line() {
+        assert_eq!(join_lines("Linked", ""), "Linked");
+        assert_eq!(join_lines("Linked", "Read only"), "Linked\nRead only");
+    }
+
+    #[test]
+    fn field_suggestions_skip_a_name_already_typed_in_another_case() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 150.0)).build_ui_state(
+            |ui, value: &mut String| {
+                field_suggestions(ui, egui::Id::unique("fields"), value, "Fields", "", ["name", "population"].into_iter(), true);
+            },
+            String::from("Population"),
+        );
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::ComboBox).click();
+        h.run_steps(3);
+        h.get_by_label("population").click();
+        h.run_steps(3);
+        assert_eq!(h.state(), "Population");
+    }
+
     /// A run opened again from the History pane (#539) fills its tool's form as the form would
     /// have it: a standalone table, given by its id, by its name and picked by its id; numbers
     /// and choices as text; what wasn't given left alone.
@@ -8001,6 +8906,7 @@ mod tests {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
         let listed = stroke_classes(&r);
         let refs: Vec<&ClassRef> = listed.iter().map(|(c, ..)| c).collect();
@@ -8012,7 +8918,7 @@ mod tests {
         app.session.map().layer_by_name(name).map(|l| l.id).unwrap_or_default()
     }
 
-    fn drag_layer(h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2) {
+    pub(crate) fn drag_layer(h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2) {
         use egui::{Event, Modifiers, PointerButton};
         let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         h.event(Event::PointerMoved(from));
@@ -8025,6 +8931,201 @@ mod tests {
         h.step();
         h.event(button(to, false));
         h.step();
+    }
+
+    /// A finger on `from` that moves through `to` in steps, as winit reports a touch (touch event
+    /// and pointer events together), `held` frames before it starts moving and let go at the end.
+    pub(crate) fn touch_drag(h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2, held: usize) {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let touch = |phase, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: None };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(Event::PointerMoved(from));
+        h.step();
+        // As winit sends a first contact: the touch and its press in one frame.
+        h.input_mut().events.extend([touch(TouchPhase::Start, from), button(from, true)]);
+        h.step();
+        for _ in 0..held {
+            h.step();
+        }
+        for step in 1..=8 {
+            let pos = from + (to - from) * (step as f32 / 8.0);
+            h.event(touch(TouchPhase::Move, pos));
+            h.event(Event::PointerMoved(pos));
+            h.step();
+        }
+        h.event(touch(TouchPhase::End, to));
+        h.event(button(to, false));
+        h.event(Event::PointerGone);
+        h.step();
+    }
+
+    /// #2958: a swipe of a finger over the web tile rows scrolls the list; it does not take the row
+    /// under the finger to another place, as the mouse does.
+    #[test]
+    fn a_swipe_over_the_tile_rows_scrolls_and_does_not_reorder_them() {
+        use egui_kittest::kittest::Queryable;
+        let _turn = crate::fetching::turn();
+        let mut app = RustGisApp::with_sample();
+        for i in 0..30 {
+            app.run("map.addTiles", json!({"url": format!("https://wms.example.org/{i}/{{z}}/{{x}}/{{y}}.png"), "name": format!("Depths {i}"), "overlay": true}))
+                .unwrap();
+        }
+        let original: Vec<_> = app.session.map().layers.iter().map(|l| l.id).collect();
+        let tiles: Vec<_> = app.session.map().tiles.iter().map(|t| t.name.clone()).collect();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 700.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        let row = h.get_by_label("Depths 29").rect();
+        assert!(row.max.y < 650.0, "the row is on screen: {row:?}");
+        let from = row.center();
+        touch_drag(&mut h, from, from - vec2(0.0, 3.0 * row.height()), 0);
+        h.run_steps(3);
+        let state = h.state().session.map();
+        assert_eq!(state.layers.iter().map(|l| l.id).collect::<Vec<_>>(), original);
+        assert_eq!(state.tiles.iter().map(|t| t.name.clone()).collect::<Vec<_>>(), tiles);
+        assert_eq!(h.state().session.undo_depth(), 30);
+        assert!(h.get_by_label("Depths 29").rect().center().y < from.y - 1.0, "the swipe did not scroll the list");
+    }
+
+    /// #2958: a finger held on a layer row and then moved takes the row to another place, as the
+    /// mouse does at once, and the menu the long press opened is gone.
+    #[test]
+    fn a_long_press_then_a_move_reorders_a_layer() {
+        use egui_kittest::kittest::Queryable;
+        let app = RustGisApp::with_sample();
+        let original: Vec<_> = app.session.map().layers.iter().map(|l| l.id).collect();
+        let moved = layer(&app, "Countries");
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        let from = h.get_by_label("Countries").rect().center();
+        let first = h.get_by_label("Cities").rect();
+        touch_drag(&mut h, from, pos2(first.center().x, first.min.y + first.height() * 0.125), 6);
+        h.run_steps(3);
+        let order: Vec<_> = h.state().session.map().layers.iter().map(|l| l.id).collect();
+        assert_eq!(order.first(), Some(&moved), "{order:?} from {original:?}");
+        assert_eq!(h.state().session.undo_depth(), 1);
+        assert!(h.query_by_label("Labeling Properties…").is_none(), "the menu of the long press is still open");
+    }
+
+    /// #2958: a tap of a finger on a layer row still picks the layer.
+    #[test]
+    fn a_tap_on_a_layer_still_picks_it() {
+        use egui_kittest::kittest::Queryable;
+        let app = RustGisApp::with_sample();
+        let picked = layer(&app, "Rivers");
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        assert_ne!(h.state().session.active_layer, Some(picked));
+        let at = h.get_by_label("Rivers").rect().center();
+        // Down and up at once: no long press, whose menu would pick the row itself.
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase, pos: at, force: None };
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.input_mut().events.extend([Event::PointerMoved(at), touch(TouchPhase::Start), button(true)]);
+        h.step();
+        h.input_mut().events.extend([touch(TouchPhase::End), button(false), Event::PointerGone]);
+        h.step();
+        h.run_steps(3);
+        assert!(h.query_by_label("Labeling Properties…").is_none(), "a tap opened the menu");
+        assert_eq!(h.state().session.active_layer, Some(picked));
+    }
+
+    /// #2958: a finger held on a row of a long list and then moved drags the row; the list under
+    /// it stays where it was.
+    #[test]
+    fn a_long_press_then_a_move_does_not_scroll_the_list() {
+        use egui_kittest::kittest::Queryable;
+        let _turn = crate::fetching::turn();
+        let mut app = RustGisApp::with_sample();
+        for i in 0..30 {
+            app.run("map.addTiles", json!({"url": format!("https://wms.example.org/{i}/{{z}}/{{x}}/{{y}}.png"), "name": format!("Depths {i}"), "overlay": true}))
+                .unwrap();
+        }
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 700.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        let from = h.get_by_label("Depths 25").rect().center();
+        // A row the drag does not pass, so only a scroll would move it.
+        let still = h.get_by_label("Depths 15").rect().center();
+        touch_drag(&mut h, from, from - vec2(0.0, 80.0), 6);
+        h.run_steps(10);
+        let now = h.get_by_label("Depths 15").rect().center();
+        assert!((now.y - still.y).abs() < 0.5, "the list scrolled: {still:?} to {now:?}");
+    }
+
+    /// #2958: a swipe over the view tabs scrolls the strip and leaves the maps in their order.
+    #[test]
+    fn a_swipe_over_the_view_tabs_scrolls_and_does_not_reorder_them() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        for i in 0..20 {
+            app.run("map.new", json!({"name": format!("Sheet {i}")})).unwrap();
+        }
+        app.run("map.activate", json!({"name": "Sheet 0"})).unwrap();
+        let names = |app: &RustGisApp| app.session.project.maps.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        let original = names(&app);
+        // The Browser, which lists the maps by the same names, closed.
+        app.ui.left = None;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 700.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(8);
+        let from = h.get_by_label("Sheet 1").rect().center();
+        touch_drag(&mut h, from, from - vec2(120.0, 0.0), 0);
+        h.run_steps(3);
+        assert_eq!(names(h.state()), original);
+        assert!(h.get_by_label("Sheet 1").rect().center().x < from.x - 1.0, "the swipe did not scroll the tabs");
+    }
+
+    /// #2958: a finger held on a layer row without moving opens the row's menu, as today.
+    #[test]
+    fn a_long_press_on_a_layer_still_opens_its_menu() {
+        use egui_kittest::kittest::Queryable;
+        let app = RustGisApp::with_sample();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        let from = h.get_by_label("Countries").rect().center();
+        touch_drag(&mut h, from, from, 6);
+        h.run_steps(2);
+        assert!(h.query_by_label("Labeling Properties…").is_some(), "no menu after the long press");
     }
 
     /// #1321: double-clicking a layer opens its Symbology pane even at 4 frames a second (CPU
@@ -8086,6 +9187,63 @@ mod tests {
         crate::click_in_one_frame(&mut h, at, 0.7);
         h.run_steps(3);
         assert_eq!(h.state().ui.right, Some(RightPane::Symbology));
+    }
+
+    /// A standalone table's menu opens Export Table on it, which offers the formats that hold a
+    /// table without geometry and writes the one picked on the export thread.
+    #[test]
+    fn a_standalone_tables_menu_exports_it() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value as Cell};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("totals.csv");
+        let mut app = RustGisApp::with_sample();
+        let mut ds = Dataset::new("zone_totals", GeometryType::None, vec![Field::new("total", FieldType::Integer)]);
+        ds.push(None, vec![Cell::Int(42)]);
+        let table = app.session.project.add_table(ds);
+        // Added later: the menu's table is the one written, not the last.
+        app.session.project.add_table(Dataset::new("other", GeometryType::None, vec![]));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        h.get_by_label("zone_totals").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Export Table…").click();
+        h.run_steps(4);
+        assert_eq!(h.state().dialogs.open, Some("exportTable"));
+        assert_eq!(h.state().dialogs.export_table.map(|(id, _)| id), Some(table));
+        h.get_by_label("Format").click();
+        h.run_steps(4);
+        for (label, offered) in [
+            ("GeoJSON", true),
+            ("GeoPackage", true),
+            ("GeoParquet", true),
+            ("Shapefile", false),
+            ("FlatGeobuf", false),
+            ("KML", false),
+            ("KMZ", false),
+            ("GPX", false),
+        ] {
+            assert_eq!(h.query_all_by_label(label).count() > 0, offered, "{label}");
+        }
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.display().to_string()));
+        h.get_by_label("Export…").click();
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.open, None);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while crate::exportjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "the export never landed");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polls for the export thread's file
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "total\n42\n");
     }
 
     /// #808: a web tile layer is listed at its place among the map's layers, moves past them
@@ -8715,6 +9873,106 @@ mod tests {
         assert!(h.query_all_by_role(Role::ComboBox).any(|n| n.value().as_deref() == Some("(expression)")));
     }
 
+    /// Choosing Unique Values shows its Expression box at once, under the field still to apply
+    /// (#2784): an expression typed there classes by it in one step, and the field choice goes; a
+    /// blank box or one that doesn't read applies nothing and leaves the choice open.
+    #[test]
+    fn unique_values_offer_their_expression_before_a_field_is_applied() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = symbology_retry_harness();
+        let id = layer(h.state(), "retry");
+        let steps = h.state().session.undo_depth();
+        h.get_by_role_and_label(Role::Button, "Unique Values").click();
+        h.run_steps(3);
+        assert!(h.state().ui.symbology_pending.is_some(), "the field still to apply");
+        let enter = |h: &mut egui_kittest::Harness<'static, RustGisApp>, text: &str| {
+            h.get_by_role_and_label(Role::TextInput, "Expression").focus();
+            h.run();
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            if !text.is_empty() {
+                h.get_by_role_and_label(Role::TextInput, "Expression").type_text(text);
+                h.run();
+            }
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+        };
+        let unique = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+            matches!(h.state().session.map().layer(id).unwrap().renderer, Renderer::Unique { .. })
+        };
+        let open = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+            (unique(h), h.state().session.undo_depth(), h.state().ui.symbology_pending.is_some())
+        };
+        enter(&mut h, "");
+        assert_eq!(open(&h), (false, steps, true), "blank");
+        enter(&mut h, "nosuch + 1");
+        assert!(h.query_by_label_contains("Invalid:").is_some(), "says why");
+        assert_eq!(open(&h), (false, steps, true), "doesn't read");
+        h.get_by_role_and_label(Role::TextInput, "Expression").focus();
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        enter(&mut h, "if(c_valid > 15, 'high', 'low')");
+        let Renderer::Unique { expression, .. } = h.state().session.map().layer(id).unwrap().renderer.clone() else { panic!() };
+        assert_eq!(expression.as_deref(), Some("if(c_valid > 15, 'high', 'low')"));
+        assert_eq!((h.state().session.undo_depth(), h.state().ui.symbology_pending.is_some()), (steps + 1, false));
+        assert!(h.query_all_by_role(Role::ComboBox).any(|n| n.value().as_deref() == Some("(expression)")));
+        // Undone, the renderer before comes back, without the field choice.
+        h.state_mut().run("edit.undo", json!(null)).unwrap();
+        h.run_steps(3);
+        assert_eq!(open(&h), (false, steps, false), "undone");
+    }
+
+    /// A By Expression box (symbols, Unique Values, labels) offers the fields as it's typed (#1240):
+    /// a word still being chosen isn't said to be invalid, a click in the list writes the field and
+    /// keeps the focus, so nothing half typed is applied, and leaving the box applies what's
+    /// written.
+    #[test]
+    fn an_expression_box_completes_before_it_applies() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::{Dataset, Field, FieldType};
+        let ds = Dataset::new("t", GeometryType::Polygon, vec![Field::new("pop_est", FieldType::Integer)]);
+        let id = egui::Id::unique("expression_box_test");
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(480.0, 360.0)).allow_missing_glyphs().build_ui_state(
+            move |ui, applied: &mut Vec<String>| {
+                let t = Tokens::get(ui.ctx());
+                if let Some(text) = expression_box(ui, id, "Size", None, &ds, &t) {
+                    applied.push(text);
+                }
+                // Somewhere else to click.
+                let _ = ui.button("Elsewhere");
+            },
+            Vec::new(),
+        );
+        h.run();
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        h.run();
+        h.event(egui::Event::Text("pop_".into()));
+        h.run();
+        assert!(h.query_by_label_contains("Invalid:").is_none(), "a word being chosen isn't an error yet");
+        let at = h.get_by_role_and_label(Role::Button, "pop_est").rect().center();
+        h.event(egui::Event::PointerMoved(at));
+        h.step();
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        h.step();
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        h.run();
+        assert!(h.ctx.memory(|m| m.has_focus(id)), "the box keeps the focus");
+        assert!(h.state().is_empty(), "nothing applied while the field is picked");
+        h.event(egui::Event::Text(" / 1000".into()));
+        h.run();
+        h.get_by_label("Elsewhere").click();
+        h.run();
+        assert_eq!(h.state(), &["pop_est / 1000".to_string()], "applied on leaving the box");
+    }
+
     /// A different populated field fixes classification without changing the query or styling on failure.
     #[test]
     fn failed_symbology_switch_retries_another_numeric_field() {
@@ -8747,6 +10005,71 @@ mod tests {
         assert_eq!(breaks.last(), Some(&20.0), "only the rows kept by the query are classified");
         assert_eq!(h.state().session.undo_depth(), undo + 1);
         assert!(h.query_all_by_label("Choose a field to apply this renderer:").next().is_none());
+    }
+
+    /// Manual classes on a layer read in place end in an open class (#2497): it has no bound to
+    /// edit, and Split the widest class halves only a class with two bounds.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_open_manual_class_has_no_bound_to_edit_or_split() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V, raster::Crs, source::gpkg};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buildings.gpkg");
+        let mut data = Dataset::new("buildings", GeometryType::Point, vec![Field::new("height", FieldType::Double)]);
+        for h in [2.0, 12.0, 40.0] {
+            data.push(Some(Geometry::Point(Coord::new(h, 0.0))), vec![V::Float(h)]);
+        }
+        gpkg::write_in(&data, &path, Crs::LonLat).unwrap();
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let id = app.run("layer.addData", json!({"path": &path, "stream": true})).unwrap()["layer"].as_u64().unwrap() as u32;
+        app.run("layer.symbology", json!({"type": "graduated", "field": "height", "breaks": [4, 25]})).unwrap();
+        app.ui.open_right(RightPane::Symbology);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        let breaks = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.map().layer(id).unwrap().renderer {
+            Renderer::Graduated { breaks, .. } => breaks.clone(),
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(breaks(&h), [4.0, 25.0, OPEN_ABOVE]);
+        for shown in ["Class 1 up to", "Class 2 up to", "Class 3 more than 25"] {
+            assert!(h.query_by_label(shown).is_some(), "no {shown}");
+        }
+        assert!(h.query_by_label("Class 3 up to").is_none(), "the open class has a bound to edit");
+        h.get_by_label("Split the widest class").click();
+        h.run_steps(3);
+        assert_eq!(breaks(&h), [4.0, 14.5, 25.0, OPEN_ABOVE]);
+    }
+
+    /// The panes name open classes through the catalog; closed classes and other renderers keep
+    /// the renderer's labels.
+    #[test]
+    fn open_classes_are_named_in_the_interface_language() {
+        use rustgis_engine::data::{Dataset, Field, FieldType};
+        let g = GeometryType::Polygon;
+        let d = Dataset::new("t", g, vec![Field::new("height", FieldType::Double)]);
+        let r = Renderer::graduated_manual_open(&d, "height", &[4.0, 25.0], Ramp::Ember, Symbol::default_for(g, 0)).unwrap();
+        let labels = |rows: Vec<LegendEntry>| rows.into_iter().map(|e| e.label).collect::<Vec<_>>();
+        let up_to = crate::i18n::fmt("up to {bound}", &[("bound", "4")]);
+        let more_than = crate::i18n::fmt("more than {bound}", &[("bound", "25")]);
+        let want = [up_to.as_str(), "4 – 25", more_than.as_str()];
+        assert_eq!(labels(interface_legend(&r, r.legend())), want);
+        let strokes: Vec<String> = stroke_classes(&r).into_iter().map(|(_, label, _)| label).collect();
+        assert_eq!(strokes, want);
+        // A class named by hand like an open class keeps its name, and so does the open class.
+        let mut named = r.clone();
+        named.set_class_style(&ClassRef::Index(1), &ClassStyle { label: Some("up to 4".into()), ..Default::default() }, g).unwrap();
+        assert_eq!(labels(interface_legend(&named, named.legend())), ["up to 4", "up to 4", more_than.as_str()]);
+        // Another renderer's row named like an open class is left alone.
+        let row = LegendEntry::plain("up to 4".into(), Symbol::default_for(g, 0));
+        assert_eq!(labels(interface_legend(&Renderer::Single(Symbol::default_for(g, 0)), vec![row])), ["up to 4"]);
     }
 
     /// No numeric candidates means an explanation, not an empty field selector.
@@ -8981,6 +10304,273 @@ mod tests {
         assert!(h.query_by_label_contains("1 more class isn't listed").is_some());
     }
 
+    /// Values a legend lists as one entry keep a row each in the class editor (#3298).
+    #[test]
+    fn the_class_editor_lists_each_value_of_a_merged_legend_row() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let id = layer(&app, "Countries");
+        let mut classes_len = 0;
+        if let Some(l) = app.session.map_mut().layer_mut(id)
+            && let Renderer::Unique { classes, class_labels, .. } = &mut l.renderer
+        {
+            let first = classes[0].1;
+            for (value, symbol) in classes.iter_mut() {
+                *symbol = first;
+                class_labels.insert(value.clone(), "Land".into());
+            }
+            classes_len = classes.len();
+        }
+        assert!(classes_len > 1);
+        assert_eq!(app.session.map().layer(id).unwrap().renderer.legend().len(), 2, "one legend row and the other values");
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 600.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                let layer = app.session.map().layer(id).unwrap().clone();
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        assert_eq!(h.query_all_by_role(Role::TextInput).count(), classes_len + 1);
+    }
+
+    /// Two classes ticked in the Symbology pane's list can be grouped there: one command, one undo
+    /// step (#3308).
+    #[test]
+    fn the_class_list_groups_the_classes_ticked() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let id = layer(&app, "Countries");
+        let renderer = app.session.map().layer(id).unwrap().renderer.clone();
+        let (before, listed) = (renderer.legend().len(), renderer.class_entries());
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                let layer = app.session.map().layer(id).unwrap().clone();
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        // A box on each class, none on `<all other values>`.
+        assert_eq!(h.query_all_by_role(Role::CheckBox).count(), listed.len() - 1);
+        // The later one first: the label still names them as the list does.
+        h.query_all_by_role(Role::CheckBox).nth(1).unwrap().click();
+        h.run_steps(2);
+        assert!(h.query_by_label("Group").is_none(), "one class is no group");
+        h.get_by_role_and_label(Role::CheckBox, &listed[0].label).click();
+        h.run_steps(2);
+        // A label typed for these two doesn't stay for another set.
+        let group_label = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.query_all_by_role(Role::TextInput).last().unwrap().accesskit_node().value().unwrap_or_default()
+        };
+        h.query_all_by_role(Role::TextInput).last().unwrap().focus();
+        h.run_steps(2);
+        h.query_all_by_role(Role::TextInput).last().unwrap().type_text("x");
+        h.run_steps(2);
+        assert!(group_label(&h).contains('x'), "{}", group_label(&h));
+        h.get_by_role_and_label(Role::CheckBox, &listed[2].label).click();
+        h.run_steps(2);
+        let three = format!("{}, {}, {}", listed[0].label, listed[1].label, listed[2].label);
+        assert_eq!(group_label(&h), three);
+        h.get_by_role_and_label(Role::CheckBox, &listed[2].label).click();
+        h.run_steps(2);
+        let depth = h.state().session.undo_depth();
+        h.get_by_label("Group").click();
+        h.run_steps(2);
+        let legend = h.state().session.map().layer(id).unwrap().renderer.legend();
+        assert_eq!(legend.len(), before - 1);
+        assert_eq!(legend[0].label, format!("{}, {}", listed[0].label, listed[1].label));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        assert!(h.query_by_label("Group").is_none(), "the ticks are cleared");
+    }
+
+    /// The class list keeps Unique Values classes as listed, moves one with ▲/▼, and sorts them by
+    /// name again: one command and one undo step each (#3319).
+    #[test]
+    fn the_class_list_keeps_and_moves_the_classes_as_listed() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let id = layer(&app, "Countries");
+        let labels =
+            |app: &RustGisApp| app.session.map().layer(id).unwrap().renderer.legend().into_iter().map(|e| e.label).collect::<Vec<_>>();
+        let kept = |app: &RustGisApp| matches!(app.session.map().layer(id).unwrap().renderer, Renderer::Unique { keep_order: true, .. });
+        let sorted = labels(&app);
+        // The app's fonts draw ▲ and ▼.
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                ui.horizontal(|ui| class_order_choice(app, ui, &layer, &Tokens::light()));
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        assert!(h.query_by_label("▲").is_none(), "sorted by name: nothing to move");
+        let depth = h.state().session.undo_depth();
+        h.get_by_label("As listed").click();
+        h.run_steps(2);
+        assert!(kept(h.state()));
+        assert_eq!(labels(h.state()), sorted, "the order shown is the one kept");
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        // One ▲ and one ▼ on each class; the first can't go up, the last can't go down.
+        let classes = sorted.len() - 1;
+        assert_eq!(h.query_all_by_label("▼").count(), classes);
+        h.query_all_by_label("▼").next().unwrap().click();
+        h.run_steps(2);
+        let mut moved = sorted.clone();
+        moved.swap(0, 1);
+        assert_eq!(labels(h.state()), moved);
+        assert_eq!(h.state().session.undo_depth(), depth + 2);
+        h.query_all_by_label("▲").nth(1).unwrap().click();
+        h.run_steps(2);
+        assert_eq!(labels(h.state()), sorted, "moved back up");
+        h.get_by_label("By name").click();
+        h.run_steps(2);
+        assert!(!kept(h.state()));
+        assert!(h.query_by_label("▲").is_none());
+        assert_eq!(labels(h.state()), sorted);
+    }
+
+    /// Past the list's limit, the last class drawn can't move down out of sight (#3385 review),
+    /// with a value listed twice among those drawn too (#3410 review).
+    #[test]
+    fn the_last_class_drawn_does_not_move_out_of_the_list() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let distinct: Vec<String> = (0..MAX_EXPRESSION_CLASSES + 5).map(|i| format!("v{i:03}")).collect();
+        let mut repeated = distinct.clone();
+        repeated.insert(1, distinct[0].clone());
+        for values in [distinct, repeated] {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+            let id = layer(&app, "Countries");
+            let twice = values.len() - MAX_EXPRESSION_CLASSES - 5;
+            if let Some(l) = app.session.map_mut().layer_mut(id)
+                && let Renderer::Unique { classes, keep_order, .. } = &mut l.renderer
+            {
+                let symbol = classes[0].1;
+                *classes = values.iter().map(|v| (v.clone(), symbol)).collect();
+                *keep_order = true;
+            }
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    let layer = app.session.map().layer(id).unwrap().clone();
+                    egui::ScrollArea::vertical().show(ui, |ui| legend_list(app, ui, &layer, &Tokens::light()));
+                },
+                app,
+            );
+            h.run_steps(2);
+            // A value's repeat is shown but not editable: it has no ▼ of its own.
+            let downs: Vec<bool> = h.query_all_by_label("▼").map(|n| n.accesskit_node().is_disabled()).collect();
+            let drawn = MAX_EXPRESSION_CLASSES - twice;
+            assert_eq!(downs.len(), drawn, "one ▼ on each class drawn ({twice} repeated)");
+            assert!(!downs[drawn - 2]);
+            assert!(downs[drawn - 1], "the last class drawn can't go down ({twice} repeated)");
+        }
+    }
+
+    /// A group label typed for the classes ticked stays when one of them moves (#3385 review).
+    #[test]
+    fn a_typed_group_label_stays_when_a_ticked_class_moves() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        app.run("layer.orderClasses", json!({"layer": "Countries", "values": ["Africa"]})).unwrap();
+        let id = layer(&app, "Countries");
+        let listed = app.session.map().layer(id).unwrap().renderer.class_entries();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::CheckBox, &listed[0].label).click();
+        h.get_by_role_and_label(Role::CheckBox, &listed[1].label).click();
+        h.run_steps(2);
+        let group_label = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.query_all_by_role(Role::TextInput).last().unwrap().accesskit_node().value().unwrap_or_default()
+        };
+        h.query_all_by_role(Role::TextInput).last().unwrap().focus();
+        h.run_steps(2);
+        h.query_all_by_role(Role::TextInput).last().unwrap().type_text("Regions");
+        h.run_steps(2);
+        assert!(group_label(&h).contains("Regions"), "{}", group_label(&h));
+        // The first ticked class moves below the second: the same two are ticked.
+        h.query_all_by_label("▼").next().unwrap().click();
+        h.run_steps(2);
+        assert_eq!(h.state().session.map().layer(id).unwrap().renderer.class_entries()[1].label, listed[0].label);
+        assert!(group_label(&h).contains("Regions"), "{}", group_label(&h));
+    }
+
+    /// Layer ids repeat across maps and projects: the ticks made on one layer aren't another's.
+    #[test]
+    fn class_ticks_stay_with_their_map() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let id = layer(&app, "Countries");
+        let map = app.session.map().name.clone();
+        app.run("map.duplicate", json!({"name": "Other map"})).unwrap();
+        app.run("map.activate", json!({"name": map})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                let layer = app.session.map().layer(id).unwrap().clone();
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        for i in 0..2 {
+            h.query_all_by_role(Role::CheckBox).nth(i).unwrap().click();
+            h.run_steps(2);
+        }
+        assert!(h.query_by_label("Group").is_some());
+        h.state_mut().run("map.activate", json!({"name": "Other map"})).unwrap();
+        h.run_steps(2);
+        assert!(h.query_by_label("Group").is_none(), "the other map's layer has no ticks");
+        h.state_mut().run("map.activate", json!({"name": map})).unwrap();
+        h.run_steps(2);
+        assert!(h.query_by_label("Group").is_some(), "its own are still there");
+        // Another project, with the same map names, layer ids and field.
+        let mut other = RustGisApp::with_sample();
+        other.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        h.state_mut().session.project = other.session.project.clone();
+        h.run_steps(2);
+        assert!(h.query_by_label("Group").is_none(), "another project's layer has no ticks");
+    }
+
     /// Editing opacity must not turn a transparent red or a near-transparent colour into black.
     /// Exercise the real class picker and command, including one-step undo after the edit.
     #[test]
@@ -9173,5 +10763,232 @@ mod tests {
         h.run_steps(2);
         assert_eq!(h.state().dialogs.open, Some("renameLayer"));
         assert_eq!(h.state().dialogs.text, "Rivers");
+    }
+
+    /// A Shaded Relief's style pane sets its generalisation (#3145), in metres: a size smooths the
+    /// heights its light reads, 0 turns it off again, and the field goes no further than the
+    /// command takes. It comes after flat ground's detail and its size, which stay together.
+    #[test]
+    fn the_relief_pane_sets_its_generalisation() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        app.session.active_layer = Some(id);
+        app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief"})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 900.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                raster_symbology(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let generalize = |h: &egui_kittest::Harness<'_, RustGisApp>| match h.state().session.map().layer(id).and_then(|l| l.raster.as_ref())
+        {
+            Some(rl) => match rl.style.renderer {
+                RasterRenderer::ShadedRelief { generalize, .. } => generalize,
+                ref other => panic!("{other:?}"),
+            },
+            None => panic!("no raster"),
+        };
+        let set_field = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, value: f64| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: tree,
+                target_node: node,
+                data: Some(ActionData::NumericValue(value)),
+            }));
+            h.run_steps(3);
+        };
+        let set = |h: &mut egui_kittest::Harness<'_, RustGisApp>, value: f64| set_field(h, "Generalise", value);
+        assert_eq!(generalize(&h), 0.0);
+        set(&mut h, 120.0);
+        assert_eq!(generalize(&h), 120.0);
+        set(&mut h, 25_000.0);
+        assert_eq!(generalize(&h), rustgis_engine::map::raster::GENERALIZE_MAX, "no further than the command takes");
+        set(&mut h, 0.0);
+        assert_eq!(generalize(&h), 0.0);
+        // A step of the arrow keys stays in the range: egui clamps before it adds the step (and
+        // rounds to it), so 0.2 less a metre would ask for -1, which the command refuses.
+        let step = |h: &mut egui_kittest::Harness<'_, RustGisApp>, action: Action| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Generalise").accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: tree, target_node: node, data: None }));
+            h.run_steps(3);
+        };
+        for (from, action, to) in [
+            (0.2, Action::Decrement, 0.0),
+            (rustgis_engine::map::raster::GENERALIZE_MAX - 0.4, Action::Increment, rustgis_engine::map::raster::GENERALIZE_MAX),
+        ] {
+            set(&mut h, from);
+            assert_eq!(generalize(&h), from);
+            step(&mut h, action);
+            assert_eq!(generalize(&h), to, "{action:?} from {from}");
+        }
+        set(&mut h, 0.0);
+        // Flat ground's detail turned on shows its size right below it, then Generalise.
+        set_field(&mut h, "Flat-area detail", 0.5);
+        let top = |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| h.get_by_role_and_label(Role::SpinButton, label).rect().min.y;
+        let (detail, size, generalise) = (top(&h, "Flat-area detail"), top(&h, "Flat-area size"), top(&h, "Generalise"));
+        assert!(detail < size && size < generalise, "{detail} {size} {generalise}");
+    }
+
+    /// A Shaded Relief's style pane sets its flat-area detail (#3143): an amount turns it on, with
+    /// the default size, and shows its size, which is set in whole cells; 0 turns it off again.
+    #[test]
+    fn the_relief_pane_sets_its_flat_area_detail() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        // The pane styles the layer selected.
+        app.session.active_layer = Some(id);
+        app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief"})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 900.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                raster_symbology(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let flats = |h: &egui_kittest::Harness<'_, RustGisApp>| match h.state().session.map().layer(id).and_then(|l| l.raster.as_ref()) {
+            Some(rl) => match rl.style.renderer {
+                RasterRenderer::ShadedRelief { flats, .. } => flats,
+                ref other => panic!("{other:?}"),
+            },
+            None => panic!("no raster"),
+        };
+        let set = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, value: f64| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: tree,
+                target_node: node,
+                data: Some(ActionData::NumericValue(value)),
+            }));
+            h.run_steps(3);
+        };
+        assert!(h.query_by_role_and_label(Role::SpinButton, "Flat-area size").is_none(), "no size while it is off");
+        set(&mut h, "Flat-area detail", 0.7);
+        assert_eq!(flats(&h), Some(Flats { amount: 0.7, size: Flats::DEFAULT.size }));
+        set(&mut h, "Flat-area size", 9.6);
+        assert_eq!(flats(&h), Some(Flats { amount: 0.7, size: 10 }), "a whole number of cells");
+        set(&mut h, "Flat-area detail", 0.0);
+        assert_eq!(flats(&h), None);
+        assert!(h.query_by_role_and_label(Role::SpinButton, "Flat-area size").is_none(), "off again, no size");
+    }
+}
+
+#[cfg(test)]
+mod install_completion_tests {
+    use super::*;
+
+    /// The card's real progress control acknowledges a click before the worker finishes a read.
+    #[test]
+    fn install_cancel_shows_pending_state() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let install = std::sync::Arc::new(std::sync::Mutex::new(Install { done: 13_442, total: Some(20_000_000), ..Default::default() }));
+        let mut h = egui_kittest::Harness::builder()
+            .build_ui_state(|ui, st: &mut std::sync::Arc<std::sync::Mutex<Install>>| geolibre_install_progress(ui, st), install);
+        h.run();
+        assert!(h.query_by_label("Downloading… 14 KB").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert!(h.state().lock().unwrap().cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(h.query_by_label("Cancelling… 14 KB").is_some());
+        assert!(h.get_by_label("Cancel").accesskit_node().is_disabled());
+    }
+
+    /// An install completing in the frame loop cannot replace an open tool form's feedback.
+    #[test]
+    fn install_completion_preserves_open_tool_failure() {
+        use egui_kittest::kittest::Queryable;
+        for (text, error, web) in [
+            ("fixture: install failed", true, false),
+            ("GeoLibre installation cancelled", false, false),
+            ("fixture: manifest failed", true, true),
+        ] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            app.gp.open(Some("buffer"), &app.session);
+            app.ui.right = Some(RightPane::Geoprocessing);
+            let tool_error = "fixture: buffer tool failed";
+            app.gp.last = Some((false, vec![tool_error.into()]));
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run();
+            assert!(h.query_by_label(tool_error).is_some(), "the open form shows its tool error");
+            let mark = h.state().session.notice_mark();
+            if web {
+                let slot = crate::Slot::default();
+                *slot.lock().unwrap() = Some(Err(text.into()));
+                h.state_mut().gp.web_load = Some(slot);
+            } else {
+                h.state_mut().gp.install =
+                    Some(std::sync::Arc::new(std::sync::Mutex::new(Install { result: Some(Err(text.into())), ..Default::default() })));
+            }
+            h.step();
+            assert!(h.state().gp.install.is_none() && h.state().gp.web_load.is_none(), "the normal frame collects install completion");
+            assert_eq!(h.state().gp.last, Some((false, vec![tool_error.into()])), "install completion preserves the tool result");
+            assert!(h.query_by_label(tool_error).is_some(), "the tool error remains visible");
+            let notices = h.state().session.notices_since(mark);
+            assert_eq!(notices.iter().map(|n| (n.text.as_str(), n.error)).collect::<Vec<_>>(), [(text, error)]);
+        }
+    }
+
+    /// The normal frame, with Tools closed, preserves a worker failure after a late Cancel
+    /// request and reports genuine cancellation as information, each exactly once.
+    #[test]
+    fn closed_tools_pane_still_reports_install_failure() {
+        for (text, error) in [("fixture: truncated runner", true), ("GeoLibre installation cancelled", false)] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            app.ui.right = None;
+            app.gp.install = Some(std::sync::Arc::new(std::sync::Mutex::new(Install {
+                result: Some(Err(text.into())),
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                ..Default::default()
+            })));
+            let mark = app.session.notice_mark();
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 800.0)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.step();
+            assert!(h.state().gp.install.is_none());
+            assert_eq!(h.state().ui.right, None);
+            assert!(h.state().gp.last.is_none(), "install feedback belongs to the install card");
+            assert_eq!(h.state().gp.install_error.is_some(), error, "the worker result determines whether a failure is retained");
+            let notices = h.state().session.notices_since(mark);
+            assert_eq!(notices.iter().map(|n| (n.text.as_str(), n.error)).collect::<Vec<_>>(), [(text, error)]);
+            h.step();
+            assert_eq!(h.state().session.notices_since(mark).len(), 1);
+        }
     }
 }

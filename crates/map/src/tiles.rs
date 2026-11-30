@@ -134,6 +134,10 @@ pub struct TileLayer {
     /// hillshade).
     #[serde(default, skip_serializing_if = "is_normal")]
     pub blend: crate::effects::Blend,
+    /// How its pictures are drawn at a size other than their own: smooth (bilinear), as every
+    /// tile layer was before, or crisp, each of the picture's pixels a block (#2804).
+    #[serde(default = "smooth", skip_serializing_if = "is_smooth")]
+    pub resampling: crate::raster::Resampling,
     /// The catalog entry it came from (`osm`, `esri-imagery`), when it came from one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
@@ -171,6 +175,10 @@ pub struct TileLayer {
     /// can be saved, should projects keep it.
     #[serde(skip)]
     pub feature_info: Option<rustgis_data::ogc::FeatureInfo>,
+    /// `feature_info` was learned from a document read from the internet: the request it makes is
+    /// asked only there, whatever the addresses' records say later. For the session only, as it is.
+    #[serde(skip)]
+    pub feature_info_public: bool,
     /// Its legend pictures (a WMS or WMTS layer's, from its service's default style, or given to
     /// `map.addTiles`): the Layers pane shows the one for the map's scale under it, as ArcGIS
     /// Pro's Contents pane does. Web addresses only, at most [`MAX_LEGENDS`](rustgis_data::ogc::MAX_LEGENDS).
@@ -331,6 +339,14 @@ fn one() -> f32 {
 fn is_false(b: &bool) -> bool {
     !*b
 }
+fn smooth() -> crate::raster::Resampling {
+    crate::raster::Resampling::Bilinear
+}
+
+fn is_smooth(r: &crate::raster::Resampling) -> bool {
+    *r == smooth()
+}
+
 fn is_normal(b: &crate::effects::Blend) -> bool {
     *b == crate::effects::Blend::Normal
 }
@@ -403,6 +419,7 @@ impl TileLayer {
             overlay: false,
             over: None,
             blend: crate::effects::Blend::Normal,
+            resampling: smooth(),
             id: String::new(),
             layers: Vec::new(),
             style_layers: String::new(),
@@ -413,6 +430,7 @@ impl TileLayer {
             time_hidden: false,
             error: None,
             feature_info: None,
+            feature_info_public: false,
             legends: Vec::new(),
             connection: String::new(),
             anonymous: false,
@@ -521,7 +539,8 @@ impl TileLayer {
     /// Applies the same checks, returning losses for a reader or command to report on success.
     pub fn repair_counted(&mut self) -> Result<TileRepairs, String> {
         let mut repairs = TileRepairs::default();
-        repairs.text += usize::from(self.url.trim().len() != self.url.len());
+        // Spaces round the address or the name are trimmed without a word: only text cut short
+        // is counted.
         let dated = self.time_urls.len() + usize::from(self.time_url.is_some());
         self.url = self.url.trim().to_string();
         // A dated address is a web address whose date is filled in after the scheme and host.
@@ -547,7 +566,7 @@ impl TileLayer {
         } else {
             check_url(&self.url)?;
         }
-        repairs.text += usize::from(self.name.trim().len() != self.name.len() || self.name.chars().nth(120).is_some());
+        repairs.text += usize::from(self.name.trim().chars().nth(120).is_some());
         self.name = self.name.trim().chars().take(120).collect();
         if self.name.is_empty() {
             let file = || {
@@ -615,17 +634,28 @@ pub fn is_local_archive(url: &str) -> bool {
 }
 
 /// Whether an archive's file path may be read: absolute, a `.<ext>` file (`pmtiles`,
-/// `mbtiles`), no longer than 4096 bytes.
+/// `mbtiles`), no longer than 4096 bytes. The same rules as the tile reader's
+/// (`rustgis_tiles::pmtiles::check_local_prefix`, a crate this one can't depend on), so a layer
+/// accepted here isn't refused when it draws.
 pub fn check_path(path: &str, ext: &str) -> Result<(), String> {
-    let p = path.strip_prefix("file://").unwrap_or(path);
+    let (file_url, p) = match path.strip_prefix("file://") {
+        Some(p) => (true, p),
+        None => (false, path),
+    };
     if p.len() > 4096 || p.chars().any(char::is_control) {
         return Err("the path is too long or has control characters".into());
     }
-    let windows_drive = p.as_bytes().get(1) == Some(&b':') && p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
-    // Not a network share (\\server\share, or file://server/…), which a project could use to
-    // make Windows connect to another machine.
-    let share = p.starts_with("\\\\") || p.starts_with("//") || (path.starts_with("file://") && !p.starts_with('/'));
-    if share || !(p.starts_with('/') || windows_drive) {
+    let sep = |b: Option<&u8>| matches!(b, Some(b'/' | b'\\'));
+    let double_sep = |q: &str| sep(q.as_bytes().first()) && sep(q.as_bytes().get(1));
+    let drive = |q: &str| q.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && q.as_bytes().get(1) == Some(&b':');
+    let drive_abs = drive(p) && sep(p.as_bytes().get(2));
+    // Not a network share (`\\server\share`, `//server/share`, `/\server\share`, `\/server/share`,
+    // or `file://server/…`), which a project could use to make Windows connect to another machine,
+    // nor a drive's working folder (`C:map.pmtiles`, `file:///C:map.pmtiles`).
+    let share = double_sep(p)
+        || (file_url
+            && (!p.starts_with('/') || p.strip_prefix('/').is_some_and(|r| double_sep(r) || (drive(r) && !sep(r.as_bytes().get(2))))));
+    if share || !(p.starts_with('/') || drive_abs) {
         return Err(format!("'{p}': give the full path of the archive on this computer"));
     }
     if !p.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
@@ -696,6 +726,7 @@ impl TileLayer {
             overlay: _,
             over: _,
             blend: _,
+            resampling: _,
             id: _,
             layers: _,
             style_layers: _,
@@ -706,6 +737,7 @@ impl TileLayer {
             time_hidden: _,
             error: _,
             feature_info: _,
+            feature_info_public: _,
             legends,
             connection: _,
             anonymous: _,
@@ -742,6 +774,29 @@ impl TileLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_paths_refuse_shares_and_drive_relative_paths() {
+        for refused in [
+            "C:map.pmtiles",
+            r"/\server\share\a.pmtiles",
+            r"\/server/share/a.pmtiles",
+            r"\\server\share\a.pmtiles",
+            "//server/share/a.pmtiles",
+            r"file:///\\server\share\a.pmtiles",
+            "file:////server/share/a.pmtiles",
+            "file://server/share/a.pmtiles",
+            "file:///C:map.pmtiles",
+            "relative/a.pmtiles",
+        ] {
+            assert!(check_path(refused, "pmtiles").is_err(), "{refused} was accepted");
+        }
+        for accepted in
+            ["/data/a.pmtiles", r"C:\data\a.pmtiles", "C:/data/a.pmtiles", "file:///data/a.pmtiles", "file:///C:/data/a.pmtiles"]
+        {
+            assert_eq!(check_path(accepted, "pmtiles"), Ok(()), "{accepted}");
+        }
+    }
 
     #[test]
     fn invalid_secret_tile_addresses_keep_the_validation_reason() {
@@ -861,6 +916,18 @@ mod tests {
         for bad in ["file:///etc/passwd", "ftp://x/{z}", "https://", "https:// x.com/{z}", "javascript:alert(1)"] {
             assert!(TileLayer::new("x", TileKind::Raster, bad).repair().is_err(), "{bad}");
         }
+    }
+
+    /// Spaces round a name or an address are trimmed without counting as text shortened; a name
+    /// cut to its limit is counted.
+    #[test]
+    fn trimming_isnt_counted_as_shortening() {
+        let mut padded = TileLayer::new("  Streets  ", TileKind::Raster, "  https://a.tile.example.com/{z}/{x}/{y}.png ");
+        assert_eq!(padded.repair_counted().map(|r| r.text), Ok(0));
+        assert_eq!((padded.name.as_str(), padded.url.as_str()), ("Streets", "https://a.tile.example.com/{z}/{x}/{y}.png"));
+        let mut long = TileLayer::new(format!(" {} ", "n".repeat(121)), TileKind::Raster, "https://a.tile.example.com/{z}/{x}/{y}.png");
+        assert_eq!(long.repair_counted().map(|r| r.text), Ok(1));
+        assert_eq!(long.name.chars().count(), 120);
     }
 
     #[test]

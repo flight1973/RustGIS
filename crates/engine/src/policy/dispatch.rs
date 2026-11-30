@@ -123,15 +123,22 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone archive, column-statistics, shape-conversion or size-by-field commands can prepare a scoped read".into()
+                "only standalone archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         };
         if !matches!(
             id.as_str(),
-            "map.reloadTiles" | "map.repairTiles" | "table.statistics" | "edit.previewShapeConversion" | "layer.sizeBy"
+            "map.reloadTiles"
+                | "map.repairTiles"
+                | "table.statistics"
+                | "data.similar"
+                | "topology.validate"
+                | "edit.previewShapeConversion"
+                | "raster.imageGrid"
+                | "layer.sizeBy"
         ) {
             return Err(
-                "only standalone archive, column-statistics, shape-conversion or size-by-field commands can prepare a scoped read".into()
+                "only standalone archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -147,27 +154,8 @@ impl Session {
     }
     /// Private pre-handler capture shared by native reads and the exact scoped archive entry.
     fn capture_read(&mut self, command: &str, params: &Value) -> Result<crate::cmd::reads::ReadAhead, String> {
-        if !matches!(
-            command,
-            "layer.addData"
-                | "layer.loadAll"
-                | "layer.reloadData"
-                | "layer.repairSource"
-                | "labels.convert"
-                | "model.run"
-                | "script.run"
-                | "map.reloadTiles"
-                | "map.repairTiles"
-                | "topology.validate"
-                | "service.layers"
-                | "service.add"
-                | "source.syncState"
-                | "table.statistics"
-                | "edit.previewShapeConversion"
-                | "layer.sizeBy"
-        ) && crate::cmd::edit::table_edit_in_background(command).is_none()
-        {
-            return Err("only Add Data, Load All, Repair/Reload Data, Convert To Annotation, models, scripts, tile archives, service reads, topology, Source File State, Column Statistics and Size by Field prepare background work".into());
+        if crate::cmd::reads::in_background(command).is_none() {
+            return Err(crate::cmd::reads::not_in_background(command));
         }
         let mut params = params.as_object().cloned().ok_or("read parameters must be an object")?;
         // Scoped previews retain the raw invocation that was approved. Their admitted owner
@@ -180,34 +168,58 @@ impl Session {
                 | "labels.convert"
                 | "source.syncState"
                 | "table.statistics"
+                | "data.similar"
+                | "raster.imageGrid"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
-        ) && (command != "edit.previewShapeConversion" || self.policy_user())
+                | "style.importQgis"
+        ) && (!matches!(command, "edit.previewShapeConversion" | "raster.imageGrid") || self.policy_user())
             || (command == "edit.convertField" && params.get("table").is_none_or(Value::is_null))
         {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
         }
-        let mut op = self.authorize(command, &Value::Object(params))?;
-        self.check_read_command(&op)?;
-        let copy_command = matches!(command, "model.run" | "script.run") && self.policy_user();
-        if copy_command {
-            // A model's or script's native copy may read through several tools. Bind the original
-            // session's runtime stores, including web logins, before that copy exists.
-            let mut node = (*op.node).clone();
-            node.auth = Some(Arc::new(super::scope::RuntimeAccounts::capture(self)?));
-            op.node = Arc::new(node);
+        // A QGIS project's import runs on a copy that borrows the logins its services need: they
+        // are opened here, before its approval and its read record the accounts they are checked
+        // against (#2476).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.import_opened = None;
+            if command == "project.importQgis" && self.policy_user() {
+                self.import_opened = crate::cmd::qgis::open_import_logins(self, &Value::Object(params.clone()));
+            }
         }
-        let node = op.node.clone();
-        let mut owner = self.continuation_for(node.clone())?;
-        if copy_command {
-            owner.accounts = self.policy_accounts();
-            owner.s3 = Some(vec![crate::render::rustgis_tiles::s3::account_identity()?]);
+        // The opened import is let go on every way out, refused or prepared: logins it opened end
+        // again unless the import holding them lands (`service_logins::reclaim_held`).
+        let prepared = (|s: &mut Self| -> Result<crate::cmd::reads::ReadAhead, String> {
+            let mut op = s.authorize(command, &Value::Object(params))?;
+            s.check_read_command(&op)?;
+            let copy_command = matches!(command, "model.run" | "script.run") && s.policy_user();
+            if copy_command {
+                // A model's or script's native copy may read through several tools. Bind the original
+                // session's runtime stores, including web logins, before that copy exists.
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::service_logins::adopt_held(s);
+                let mut node = (*op.node).clone();
+                node.auth = Some(Arc::new(super::scope::RuntimeAccounts::capture(s)?));
+                op.node = Arc::new(node);
+            }
+            let node = op.node.clone();
+            let mut owner = s.continuation_for(node.clone())?;
+            if copy_command {
+                owner.accounts = s.policy_accounts();
+                owner.s3 = Some(vec![crate::render::rustgis_tiles::s3::account_identity()?]);
+            }
+            owner.check()?;
+            let current = owner.clone();
+            let still = Arc::new(move || current.check().is_ok());
+            s.with_node(node, |s| crate::render::rustgis_tiles::cache::with_still(still, || crate::cmd::reads::prepare(s, op, owner)))
+        })(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.import_opened = None;
         }
-        owner.check()?;
-        let current = owner.clone();
-        let still = Arc::new(move || current.check().is_ok());
-        self.with_node(node, |s| crate::render::rustgis_tiles::cache::with_still(still, || crate::cmd::reads::prepare(s, op, owner)))
+        prepared
     }
     /// Lands only the original read invocation; no result can be claimed by another command.
     pub(crate) fn finish_read(&mut self, read: crate::cmd::reads::Read) -> CmdResult {
@@ -219,18 +231,26 @@ impl Session {
             CommandOp::Registered { spec, params } => (spec.id, params.clone()),
             _ => return Err("not a registered read command".into()),
         };
+        // A project's import makes a map of its own: the user's own lands whichever map is shown by
+        // then, as a tool's project-wide output does, with every other check of its owner (#3120).
+        let project_wide = command == "project.importQgis" && owner.native_tool_owner();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.with_deferred_downloads(|s| {
                 s.command_epilogue(command, &params, |s| {
                     rustgis_data::provenance::record(inputs);
-                    s.check_delivery(&owner)?;
+                    if project_wide {
+                        s.check_delivery_owner(&owner)?;
+                        s.check_continuation_origin(&owner)?;
+                    } else {
+                        s.check_delivery(&owner)?;
+                    }
                     if let Some(source) = &source {
                         let layer = s.map().layer(s.layer_id(&params)?).ok_or("no such layer")?;
                         if !layer.source.as_ref().is_some_and(|current| current.same_opening(source)) {
                             return Err("the live source changed since this read started".into());
                         }
                     }
-                    s.resume(&owner, |s| {
+                    let land = |s: &mut Session| {
                         if !owner.native_tool_owner() && *op.node != s.command_node(command, &params)? {
                             return Err("the read command changed since it was authorized".into());
                         }
@@ -247,7 +267,8 @@ impl Session {
                             s.note_source(source);
                         }
                         result
-                    })?
+                    };
+                    if project_wide { s.resume_checked(&owner, land) } else { s.resume(&owner, land) }?
                 })
             })
         }));
@@ -345,6 +366,19 @@ impl Session {
     pub(crate) fn policy_user(&self) -> bool {
         self.policy.scopes.last().is_none_or(|s| matches!(s.kind, Kind::User))
     }
+    /// Whether a plugin's authority is in the active scope: one of its commands, or what its
+    /// session program asks between them, through any item it runs.
+    pub(crate) fn policy_plugin(&self) -> bool {
+        /// Looks through item narrowing for a plugin.
+        fn plugin(kind: &Kind) -> bool {
+            match kind {
+                Kind::Plugin { .. } => true,
+                Kind::Item { within, .. } => plugin(within),
+                _ => false,
+            }
+        }
+        self.policy.scopes.last().is_some_and(|s| plugin(&s.kind))
+    }
     /// Whether the active scope may exercise reserved connection/account authority.
     pub(crate) fn policy_allows_reserved(&self) -> bool {
         match &self.scope().kind {
@@ -411,16 +445,19 @@ impl Session {
             let plan = self.plan(scope, call)?;
             let decision = plan.decision(self, scope)?;
             /// Finds imports whose operations cannot be enumerated before external content is read.
-            fn generated(n: &Node) -> bool {
-                n.generated || n.children.iter().any(generated)
+            fn generated(n: &Node) -> Option<&str> {
+                if n.generated {
+                    return Some(n.id());
+                }
+                n.children.iter().find_map(generated)
             }
-            if generated(&plan.root) {
+            if let Some(id) = generated(&plan.root) {
                 return Err(format!(
                     "{}; RustGIS can't show its operations before reading it; import it yourself",
-                    if plan.root.id() == "project.importQgis" {
-                        "it adds the files and web addresses a QGIS project names"
-                    } else {
-                        "it adds the files and web addresses a GeoLibre project names"
+                    match id {
+                        "project.importQgis" => "it adds the files and web addresses a QGIS project names",
+                        "map.import" => "it adds the files and web addresses a map file names",
+                        _ => "it adds the files and web addresses a GeoLibre project names",
                     }
                 ));
             }
@@ -526,11 +563,18 @@ impl Session {
                 }
                 let node = self.admit(node)?;
                 // Its lines run nested: what they couldn't read as true or false is said here (#1600).
-                self.with_unread_bools(Some("script.run"), |s| {
+                let result = self.with_unread_bools(Some("script.run"), |s| {
                     s.with_node(node, |s| {
                         s.guarded("Run Script", true, |s| crate::cmd::workflows::run_script(s, &json!({"script":script})))
                     })
-                })
+                });
+                // Not a command, so no `command_epilogue`: its lines' declaration check is raised here.
+                #[cfg(any(test, feature = "declaration-check"))]
+                if self.depth == 0 {
+                    let broken = self.declaration_broken.take();
+                    assert!(broken.is_none(), "{}", broken.unwrap_or_default());
+                }
+                result
             }
             CallKind::Adapter { .. } => {
                 let node = self.call_node(&self.scope(), call)?;
@@ -700,6 +744,10 @@ impl Session {
         } else if decision != Decision::Allow {
             return Err("this operation needs your approval".into());
         }
+        // Plugins reach only the internet: so does every command one runs that connects.
+        if node.effects.contains(super::Effect::Network) {
+            self.hold_plugin_addresses(&node.params)?;
+        }
         Ok(Arc::new(node))
     }
     /// Keeps the admitted node and synchronous request predicate through nested execution; restores both on panic.
@@ -714,7 +762,12 @@ impl Session {
         }
         let still = continuation.map(|c| Arc::new(move || c.check().is_ok()) as crate::render::rustgis_tiles::cache::Still);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::render::rustgis_tiles::cache::with_optional_still(still, || f(self))
+            // Plugins reach only the internet: so does every request a command one runs makes,
+            // whether it declares Network directly or reads a file that names web addresses.
+            let held = self.plugin_held();
+            crate::render::rustgis_tiles::cache::with_optional_still(still, || {
+                crate::render::rustgis_tiles::cache::held_to_public(held, || f(self))
+            })
         }));
         let complete =
             if let Some(cursor) = &mut self.policy.cursor { cursor.frames.pop().is_none_or(|(n, at)| n.len() == at) } else { true };
@@ -924,9 +977,24 @@ impl Session {
     }
     /// The sole Handler call seam; preserves transaction ownership and provenance rollback.
     pub(crate) fn invoke(&mut self, op: Authorized<CommandOp>, txn: Txn) -> CmdResult {
+        let result = self.invoke_unfloored(op, txn);
+        // Whatever the command replaced, new features stay above the ids field packages hold: here,
+        // where every command runs (a script's or a task's lines too), so the next one allocates
+        // above them.
+        self.keep_field_floors();
+        result
+    }
+    /// [`Self::invoke`], before field packages' id floors are kept.
+    fn invoke_unfloored(&mut self, op: Authorized<CommandOp>, txn: Txn) -> CmdResult {
         let node = op.node.clone();
         match &op.op {
             CommandOp::Plugin { pin, .. } => {
+                // A plugin's command is a transaction of its own, never a step of another
+                // command: scripts and tasks run registered commands only, and a plugin can't run
+                // another's.
+                if !matches!(txn, Txn::Own) {
+                    return Err("a plugin's command runs only by itself, not as a step of another command".into());
+                }
                 let pin = pin.clone();
                 // Plugin host calls are checked against the pinned manifest, not an invented
                 // finite list of calls made by code that has yet to run.
@@ -945,13 +1013,23 @@ impl Session {
                 if let Some(error) = self.url_completion_refusal(spec.id, &params)? {
                     return Err(error);
                 }
+                // The outer replay's mutation is part of its original admission, just like
+                // the inner commands. Read this metadata before the handler consumes it.
+                #[cfg(not(target_arch = "wasm32"))]
+                let selection_epoch = crate::cmd::reads::peek::<crate::cmd::gp::RanAheads>(self, spec.id)
+                    .and_then(|ran| ran.selection_admission.as_ref().map(|a| a.0));
+                #[cfg(target_arch = "wasm32")]
+                let selection_epoch = None;
                 let run = |s: &mut Session| {
                     s.with_node(node, |s| {
                         let editor = s.trust_editor(spec.id, &params);
                         let add = |s: &mut Session| {
                             let before = crate::service_logins::before(s, spec.id, &params)?;
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spec.run.call(s, &params)))
-                                .unwrap_or_else(|_| Err(format!("{} failed unexpectedly", spec.label)));
+                                .unwrap_or_else(|payload| {
+                                    let incident = rustgis_data::incident::caught(payload.as_ref());
+                                    Err(rustgis_data::incident::message(spec.label, spec.mutates, &incident.id))
+                                });
                             // A nested plugin command may fail after making additions. Its outer
                             // transaction owns rollback; mark those additions anonymous meanwhile.
                             if let Some(before) = before {
@@ -959,11 +1037,16 @@ impl Session {
                             }
                             result
                         };
+                        // An add command asked to read anonymously runs as an anonymous scope
+                        // does, so what it adds is marked so too and never adopts a login.
                         let anonymous = s.web_logins.is_anonymous()
-                            || (matches!(spec.id, "layer.addUrl" | "layer.addDownload")
+                            || (crate::service_logins::ADD_COMMANDS.contains(&spec.id)
                                 && params.get("anonymous").and_then(Value::as_bool) == Some(true));
                         let result = crate::service_logins::anonymously(s, anonymous, add)
-                            .unwrap_or_else(|_| Err(format!("{} failed unexpectedly", spec.label)))
+                            .unwrap_or_else(|payload| {
+                                let incident = rustgis_data::incident::caught(payload.as_ref());
+                                Err(rustgis_data::incident::message(spec.label, spec.mutates, &incident.id))
+                            })
                             .map_err(|e| crate::durable::generated_text(&e));
                         if let Ok(value) = &result {
                             s.trust_after(spec.id, &params, value, editor);
@@ -971,12 +1054,46 @@ impl Session {
                         result
                     })
                 };
+                // Each step that adds data, however it lands (a read ahead, a download, a URL
+                // read in place, a line of a script or task), may add the layer the project takes
+                // its system from, and any step that changes the project may find a raster added
+                // earlier whose pixels have landed: taken then, so the steps after it (a new map)
+                // start in it, and inside the transaction that made it, so Undo and a failure take
+                // it back and the project is unsaved ([`crate::cmd::project::first_layer_watch`]).
+                let first_layer = crate::cmd::project::first_layer_watch(self, &spec);
+                // A command that doesn't mutate leaves the layers alone, unless it says it moves the
+                // history (Undo, Redo) or replaces the project: what it did on the way (a nested
+                // edit, an unsaved mark, a failure) doesn't excuse it, since by itself nothing
+                // undoes it. Checked on every registered command the unit and integration tests
+                // run, by itself or as a step, so one declared wrong fails them on the paths they
+                // reach (AGENTS.md).
+                #[cfg(any(test, feature = "declaration-check"))]
+                let declared = (!spec.mutates
+                    && !spec.effects.contains(crate::policy::Effect::History)
+                    && !spec.effects.contains(crate::policy::Effect::Replaces))
+                .then(|| self.restored().layers);
                 let result = match txn {
                     Txn::Own => self.guarded(spec.label, spec.mutates, run),
-                    Txn::Shared if spec.id == "edit.applyShapeConversion" => self.savepoint(spec.label, run),
-                    Txn::Shared => run(self),
+                    Txn::Shared => self.shared_step(&spec, run),
                 };
+                if let (Ok(_), Some(before)) = (&result, first_layer) {
+                    crate::cmd::project::take_first_layer_system(self, &before);
+                }
+                #[cfg(any(test, feature = "declaration-check"))]
+                if let Some(before) = declared
+                    && self.restored().layers != before
+                {
+                    self.declaration_broken.get_or_insert_with(|| format!("{} doesn't mutate but changed the layers", spec.id));
+                }
                 self.url_completion_landed(spec.id, &params, &result);
+                if result.is_ok() && (spec.mutates || spec.effects.contains(crate::policy::Effect::History)) && spec.id != "data.similar" {
+                    // Edits and history moves can replace selections without select::set. History
+                    // commands are non-mutating to avoid an extra Undo snapshot, but still express
+                    // later selection intent. Pending reads must preserve it, on any layer.
+                    // Similar's own result is derived output, not a new external selection intent.
+                    let epoch = selection_epoch.unwrap_or_else(|| self.selection_epoch());
+                    self.selection_intent = self.selection_intent.max(epoch);
+                }
                 result
             }
         }
