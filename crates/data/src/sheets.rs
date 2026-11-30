@@ -219,38 +219,54 @@ fn grid_unguarded(mut wb: Sheets<Cursor<&[u8]>>, sheet: Option<&str>) -> Result<
     let mut rounded_dates = vec![0usize; w];
     // Error cells and rounded serials too are counted below the heading only: a title row's error
     // is no cell of the table.
-    let mut rows = range.rows().enumerate().map(|(row, r)| {
-        let mut errors: Vec<usize> = Vec::new();
-        let mut phantom: Vec<usize> = Vec::new();
-        let mut rounded: Vec<usize> = Vec::new();
-        let cells = r
-            .iter()
-            .enumerate()
-            .map(|(k, d)| match (d, dates.get(k)) {
-                (Data::Error(_), _) => {
-                    errors.push(k);
-                    String::new()
-                }
-                (Data::DateTime(t), Some(None)) if is_phantom_day(t) => {
-                    phantom.push(k);
-                    String::new()
-                }
-                (Data::DateTime(t), _) if !t.is_duration() => {
-                    let (text, held_more) = excel_date(t.as_f64(), is_1904(t), true);
-                    if held_more {
-                        rounded.push(k);
+    // Cancel is looked at once a row: the rows stop, and the read ends with it below.
+    let stopped = std::cell::Cell::new(None);
+    let mut rows = range
+        .rows()
+        .take_while(|_| match crate::progress::check() {
+            Ok(()) => true,
+            Err(e) => {
+                stopped.set(Some(e));
+                false
+            }
+        })
+        .enumerate()
+        .map(|(row, r)| {
+            let mut errors: Vec<usize> = Vec::new();
+            let mut phantom: Vec<usize> = Vec::new();
+            let mut rounded: Vec<usize> = Vec::new();
+            let cells = r
+                .iter()
+                .enumerate()
+                .map(|(k, d)| match (d, dates.get(k)) {
+                    (Data::Error(_), _) => {
+                        errors.push(k);
+                        String::new()
                     }
-                    text
-                }
-                _ => cell(d),
-            })
-            .collect::<Vec<String>>();
-        (row, cells, errors, phantom, rounded)
-    });
+                    (Data::DateTime(t), Some(None)) if is_phantom_day(t) => {
+                        phantom.push(k);
+                        String::new()
+                    }
+                    (Data::DateTime(t), _) if !t.is_duration() => {
+                        let (text, held_more) = excel_date(t.as_f64(), is_1904(t), true);
+                        if held_more {
+                            rounded.push(k);
+                        }
+                        text
+                    }
+                    _ => cell(d),
+                })
+                .collect::<Vec<String>>();
+            (row, cells, errors, phantom, rounded)
+        });
     let (mut empty_error_rows, mut empty_phantom_rows) = (0, 0);
     let keep = |(_, cells, _, _, _): &(usize, Vec<String>, Vec<usize>, Vec<usize>, Vec<usize>)| cells.iter().any(|c| !c.trim().is_empty());
     // The first row with anything in it names the columns.
     let (header_row, headers, _, _, _) = rows.by_ref().find(keep).unwrap_or_default();
+    // Stopped before the header: not an empty sheet.
+    if let Some(e) = stopped.take() {
+        return Err(e);
+    }
     if headers.is_empty() {
         return Err(DataError::Format(format!("sheet '{pick}' is empty")));
     }
@@ -301,6 +317,9 @@ fn grid_unguarded(mut wb: Sheets<Cursor<&[u8]>>, sheet: Option<&str>) -> Result<
         .filter(keep)
         .map(|(_, cells, _, _, _)| cells)
         .collect();
+    if let Some(e) = stopped.take() {
+        return Err(e);
+    }
     Ok(Grid {
         names,
         pick,
@@ -643,7 +662,9 @@ fn excel_date(stored: f64, date1904: bool, with_time: bool) -> (String, bool) {
     if !serial.is_finite() || !(0.0..3_000_000.0).contains(&serial) {
         return (serial.to_string(), false);
     }
-    if serial < 1.0 && with_time {
+    // A time without a day is a serial below 1 as stored, in either date system: 0.5 is noon in
+    // a 1904 workbook too, not 1904-01-01T12:00:00.
+    if (0.0..1.0).contains(&stored) && with_time {
         return crate::date::serial_datetime(stored, 0)
             .and_then(|(t, rounded)| t.to_string().split_once('T').map(|(_, clock)| (clock.to_string(), rounded)))
             .unwrap_or_else(|| (serial.to_string(), false));
@@ -747,6 +768,11 @@ mod tests {
         assert_eq!(excel_date(0.5, false, true).0, "12:00:00", "a time of day alone");
         assert_eq!(excel_date(0.500_001, false, true).0, "12:00:00.086400", "clock fractions are kept");
         assert_eq!(excel_date(0.0, false, true).0, "00:00:00");
+        // A time alone is one in a 1904 workbook too; a serial from 1 is a day of that system.
+        assert_eq!(excel_date(0.5, true, true).0, "12:00:00", "a time of day alone, 1904 system");
+        assert_eq!(excel_date(0.500_001, true, true).0, "12:00:00.086400");
+        assert_eq!(excel_date(1.5, true, true).0, "1904-01-02T12:00:00");
+        assert_eq!(excel_date(1.5, false, true).0, "1900-01-01T12:00:00");
         assert_eq!(duration(1.5), "36:00:00");
         assert_eq!(duration(-0.25), "-6:00:00");
         // A 1904-system date is the same day as its 1900-system serial plus 1462.
@@ -790,8 +816,6 @@ mod tests {
         assert_eq!(ds.value(0, 3), &Value::Text("2024-02-29".into()));
     }
 
-    /// A `<Null>` cell among date cells is read as empty and said, and doesn't make the column
-    /// text (#1894); a column of dates alone says nothing.
     /// A workbook's `book` with its cells styled by number format `fmt` (`<c s="0">`), of the 1904
     /// date system when `date1904`.
     fn styled_xlsx(book: &[u8], fmt: u32, date1904: bool) -> Vec<u8> {
@@ -808,6 +832,33 @@ mod tests {
         crate::zip::write(&entries).unwrap()
     }
 
+    /// Making a sheet's cells text looks at Cancel once a row, as typing its columns does, and a
+    /// Cancel at any look ends the read with it, never with the rows read so far.
+    #[test]
+    fn a_sheet_looks_at_cancel_once_a_row_as_its_cells_become_text() {
+        use crate::progress::tests::Counted;
+        let cells: Vec<String> = (0..20).map(|i| format!(r#"<c t="d"><v>2023-03-{:02}</v></c>"#, i + 1)).collect();
+        let mut rows: Vec<Vec<&str>> = vec![vec!["day"]];
+        rows.extend(cells.iter().map(|c| vec![c.as_str()]));
+        let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+        let book = xlsx(&[("Dates", &rows)]);
+        let counted = std::sync::Arc::new(Counted::default());
+        {
+            let _probe = crate::progress::install(Some(counted.clone()));
+            read(&book, "dates", None, &CsvOptions::default()).unwrap();
+        }
+        let looks = counted.checks.load(std::sync::atomic::Ordering::Relaxed);
+        // 20 rows typed, then 21 made text: the header and each row.
+        assert!(looks >= 41, "{looks}");
+        for n in 0..looks {
+            let _probe = crate::progress::install(Some(std::sync::Arc::new(Counted { after_checks: Some(n), ..Default::default() })));
+            let got = read(&book, "dates", None, &CsvOptions::default());
+            assert!(matches!(got, Err(DataError::Cancelled)), "look {n}: {:?}", got.map(|(d, r)| (d.features.len(), r)));
+        }
+    }
+
+    /// A `<Null>` cell among date cells is read as empty and said, and doesn't make the column
+    /// text (#1894); a column of dates alone says nothing.
     #[test]
     fn a_null_cell_does_not_make_a_date_column_text() {
         let date = |d: &str| format!(r#"<c t="d"><v>{d}</v></c>"#);
@@ -1278,7 +1329,7 @@ mod tests {
             refused_before_calamine(&book, "too large");
             let mut entries = crate::zip::read(&book).unwrap();
             entries.iter_mut().find(|(name, _)| name == "mimetype").unwrap().1.extend(b"\n");
-            refused_before_calamine(&book, "too large");
+            refused_before_calamine(&crate::zip::write(&entries).unwrap(), "too large");
         }
         // All sheets load eagerly, including those not selected by read/columns.
         let rows = MAX_CELLS / 16_384 / 2 + 1;

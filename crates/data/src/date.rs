@@ -304,8 +304,21 @@ impl<'de> Deserialize<'de> for DateTime {
 /// The boolean says that the serial held more than its microsecond, for the reader's notice: no
 /// way a program stores that microsecond gives this f64 ([`stores_microsecond`]). A whole-minute
 /// serial such as 45000.1 (02:24:00) isn't exact in binary, but it is the f64 nearest its minute,
-/// so nothing was lost.
+/// so nothing was lost. For a workbook's serial, which a program may compute or write as text;
+/// [`binary_serial_datetime`] for one stored as a binary double.
 pub(crate) fn serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)> {
+    serial_datetime_as(days, epoch, true)
+}
+
+/// As [`serial_datetime`], for a serial stored as a binary double (a File Geodatabase's): it held
+/// more than its microsecond unless it is the f64 nearest it.
+pub(crate) fn binary_serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)> {
+    serial_datetime_as(days, epoch, false)
+}
+
+/// [`serial_datetime`]; `workbook` says the serial may have been computed or written as text
+/// ([`stores_microsecond`]), else only the nearest f64 stores a microsecond.
+fn serial_datetime_as(days: f64, epoch: i64, workbook: bool) -> Option<(DateTime, bool)> {
     if !days.is_finite() || days.abs() > 4_000_000.0 {
         return None;
     }
@@ -325,7 +338,7 @@ pub(crate) fn serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)>
     let off = (scaled - rounded) + product_error(fraction, DAY_US as f64, scaled) + lost * DAY_US as f64;
     let part = rounded as i64;
     let micros = day.sort_key().checked_add(part)?;
-    DateTime::local(micros).map(|t| (t, !stores_microsecond(days, whole, part, off, epoch)))
+    DateTime::local(micros).map(|t| (t, !stores_microsecond(days, whole, part, off, epoch, workbook)))
 }
 
 /// Whether `days` is the f64 some common way of storing the time `whole` days and `part`
@@ -339,11 +352,17 @@ pub(crate) fn serial_datetime(days: f64, epoch: i64) -> Option<(DateTime, bool)>
 /// - for a whole millisecond, the milliseconds since 1970 over a day's, plus the epoch's days
 ///   (`unix_ms / 86400000 + 25569`), which rounds at the size of the days since 1970 first;
 /// - the time's decimal text to 15 significant digits, as some programs write a number.
-fn stores_microsecond(days: f64, whole: i64, part: i64, off: f64, epoch: i64) -> bool {
+///
+/// Only the first applies unless `workbook`: the others are ways a workbook's serial is computed
+/// or written, not how a binary double is stored.
+fn stores_microsecond(days: f64, whole: i64, part: i64, off: f64, epoch: i64, workbook: bool) -> bool {
     let size = days.abs();
     let unit = f64::from_bits(size.to_bits() + 1) - size;
     if off.abs() <= unit / 2.0 * DAY_US as f64 {
         return true;
+    }
+    if !workbook {
+        return false;
     }
     if whole as f64 + part as f64 / DAY_US as f64 == days {
         return true;
@@ -631,6 +650,22 @@ mod tests {
         for bad in [f64::NAN, f64::INFINITY, -1e100, 2_958_466.0] {
             assert!(serial_datetime(bad, -25_569).is_none());
         }
+    }
+
+    /// A binary double (a File Geodatabase's) is judged by the nearest f64 alone: a time to the
+    /// second as the nearest f64 isn't rounded, but one a workbook would excuse (15 digits of
+    /// text, or days plus a fraction rounded on its own) is, when it isn't the nearest.
+    #[test]
+    fn a_binary_serial_is_rounded_unless_it_is_the_nearest() {
+        for second in [0, 1, 59, 3_600, 86_399] {
+            assert!(!binary_serial_datetime(nearest_serial(45_000, second), -25_569).unwrap().1, "second {second}");
+        }
+        let finer = 45_000.0 + 0.123_456_789 / 86_400.0;
+        assert!(binary_serial_datetime(finer, -25_569).unwrap().1);
+        // 45000.123456789 is what 15 digits of text give for 02:57:46.666569: excused in a
+        // workbook, rounded in a binary double.
+        assert!(!serial_datetime(45_000.123_456_789, -25_569).unwrap().1);
+        assert!(binary_serial_datetime(45_000.123_456_789, -25_569).unwrap().1);
     }
 
     /// The f64 nearest `day + seconds / 86400`, from its decimal text to 30 places (the parse

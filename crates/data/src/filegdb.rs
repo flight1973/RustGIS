@@ -911,7 +911,7 @@ fn float(v: f64) -> Value {
 /// of UTC. Round the binary floating-point serial to microseconds, retaining its precision; the
 /// boolean says the serial held more than the microsecond.
 fn gdb_datetime(days: f64, offset: Option<i16>) -> (Value, bool) {
-    let Some((wall, rounded)) = crate::date::serial_datetime(days, -25_569) else { return (Value::Null, false) };
+    let Some((wall, rounded)) = crate::date::binary_serial_datetime(days, -25_569) else { return (Value::Null, false) };
     let t = match offset {
         None => Some(wall),
         Some(off) => wall.micros().checked_sub(i64::from(off) * 60_000_000).and_then(|v| crate::DateTime::with_offset(v, off)),

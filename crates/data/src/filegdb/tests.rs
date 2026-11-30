@@ -980,13 +980,14 @@ fn filegdb_temporal_fields_keep_days_offsets_and_null_notices() {
     assert!(ds.value(0, 0).is_null(), "a time of day isn't a date: {:?}", ds.value(0, 0));
     // Exercise the reader/report boundary as well as the shared serial helper. 45000.1 isn't
     // 45000.1 in binary, but it is the f64 02:24:00 makes, so nothing finer was lost (#1894);
-    // 45000.123456789, 15 significant digits, is what a program writing 15 digits writes for its
-    // microsecond; serials holding more than the microsecond are rounded and said.
+    // a File Geodatabase stores a binary double, so 45000.123456789, which isn't the f64 nearest
+    // any microsecond, held more than one (a workbook's 15 digits of text would be excused);
+    // serials holding more than the microsecond are rounded and said.
     for (serial, rounded) in [
         (45_000.5, false),
         (45_000.1, false),
         (1.0 + 0.123_456_789 / 86_400.0, true),
-        (45_000.123_456_789, false),
+        (45_000.123_456_789, true),
         (45_000.0 + 0.123_456_789 / 86_400.0, true),
     ] {
         let (t, x) = table(0, &[F::Date("moment", 5)], &[vec![V::Date(Some((serial, None)))]]);
