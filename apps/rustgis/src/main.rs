@@ -90,6 +90,7 @@ mod prefs {
 
     /// Keeps what a save came to for the window: a malformed file set aside (which also explains
     /// an earlier read failure still waiting), or a failure whose outcome changed since last time.
+    /// A save made without the shared lock is said once a session, whatever the save came to.
     pub fn saved(result: Result<Option<PathBuf>, String>) {
         // Saved without the lock (said once a session): two copies can then write over each
         // other's settings, data sources included. Asked whatever the save came to, as a file

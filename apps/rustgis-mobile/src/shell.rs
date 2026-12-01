@@ -963,7 +963,8 @@ fn read_settings() -> serde_json::Map<String, serde_json::Value> {
 }
 
 /// Says what a save of the settings came to: an unreadable file set aside, or a failure, said
-/// once until a save works again.
+/// once until a save works again. A save made without the shared lock is said once a session,
+/// whatever the save came to.
 fn settings_saved(result: Result<Option<PathBuf>, String>) {
     static LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
     let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());

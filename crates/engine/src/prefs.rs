@@ -309,8 +309,8 @@ fn update_file_with(
         sync(p)
     });
     // Replaced without the lock (some network folders, a lock file that isn't a regular file of
-    // this user's or can't be opened), as before the lock: logged once a session, as every save
-    // would log it again, and kept for the app to say once ([`unlocked_once`]), as two copies
+    // this user's or can't be opened), as before the lock: logged once a session for each
+    // settings file, as every save would log it again, and kept for the app to say once ([`unlocked_once`]), as two copies
     // saving at once can then write over each other. A write that didn't happen says nothing.
     if let (Some(why), true) = (unlocked, replaced) {
         let mut unlocked = UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
