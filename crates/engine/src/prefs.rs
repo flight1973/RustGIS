@@ -103,6 +103,25 @@ static PENDING: Values = Mutex::new(std::collections::BTreeMap::new());
 /// kept for this session (a read of the setting gives them), never tried again.
 static REFUSED: Values = Mutex::new(std::collections::BTreeMap::new());
 
+/// Why the preferences at each path were saved without the lock, and whether that was said
+/// ([`unlocked_once`]).
+static UNLOCKED: Mutex<std::collections::BTreeMap<PathBuf, (String, bool)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Why the preferences were saved without the lock this session (a lock file that can't be
+/// opened or isn't a regular file, a folder that can't be locked), the first time it is asked
+/// after one was; none after, and none while every save had the lock. Without it, two copies of
+/// RustGIS saving at once can write over each other's data sources, which the app says once.
+pub fn unlocked_once() -> Option<String> {
+    let dir = rustgis_data::dirs::config_dir()?;
+    unlocked_once_in(&dir.join(FILE))
+}
+
+fn unlocked_once_in(path: &Path) -> Option<String> {
+    let mut unlocked = UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (why, said) = unlocked.get_mut(path)?;
+    (!std::mem::replace(said, true)).then(|| why.clone())
+}
+
 /// Values left to save whose last retry failed, said once until one is saved.
 static FAILED: Mutex<std::collections::BTreeSet<(PathBuf, String)>> = Mutex::new(std::collections::BTreeSet::new());
 
@@ -315,12 +334,14 @@ fn lock(path: &Path) -> Result<Locked, String> {
     // owner's alone.
     // Saved without the lock where it can't be had (some network folders, a lock file that isn't
     // a regular file of this user's or can't be opened), as before the lock: logged once a
-    // session, as every save would log it again.
+    // session, as every save would log it again, and kept for the app to say once
+    // ([`unlocked_once`]), as two copies saving at once can then write over each other.
     let unlockable = |why: String| {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             log::warn!("preferences saved without a lock: {why}");
         }
+        UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(path.to_path_buf()).or_insert((why, false));
         Ok(Locked::Unlockable)
     };
     std::fs::create_dir_all(dir).map_err(|error| format!("couldn't create {}: {error}", dir.display()))?;
@@ -863,6 +884,7 @@ mod tests {
         drop(held);
         assert_eq!(update_file(&path, "k", |_| Some("v".into())).unwrap(), Updated::Saved(None));
         assert_eq!(read_at(&path).unwrap().get("k").and_then(Value::as_str), Some("v"));
+        assert_eq!(unlocked_once_in(&path), None, "saved with the lock: nothing to say");
         // A value given back as none leaves the preference as it was.
         assert_eq!(update_file(&path, "k", |_| None).unwrap(), Updated::Unchanged);
         assert_eq!(read_at(&path).unwrap().get("k").and_then(Value::as_str), Some("v"));
@@ -875,7 +897,30 @@ mod tests {
             std::os::unix::fs::symlink(dir.join("elsewhere"), &lock_path).unwrap();
             assert!(matches!(lock(&path), Ok(Locked::Unlockable)));
             assert!(!dir.join("elsewhere").exists());
+            // Saved without it, and that is there to say once.
+            assert_eq!(update_file(&path, "k", |_| Some("w".into())).unwrap(), Updated::Saved(None));
+            assert!(unlocked_once_in(&path).is_some_and(|why| why.contains("json.lock")));
+            assert_eq!(unlocked_once_in(&path), None, "said once");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A lock file that isn't a regular file (a folder in its place) can't be locked: the
+    /// preferences are saved without it, and why is there to say once a session.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_without_the_lock_is_there_to_say_once() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-unlocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        std::fs::create_dir_all(path.with_extension("json.lock")).unwrap();
+        assert_eq!(unlocked_once_in(&path), None);
+        assert_eq!(update_file(&path, "k", |_| Some("v".into())).unwrap(), Updated::Saved(None));
+        assert_eq!(read_at(&path).unwrap().get("k").and_then(Value::as_str), Some("v"));
+        assert!(unlocked_once_in(&path).is_some_and(|why| why.contains("json.lock")));
+        assert_eq!(write_in(&path, "k", "w").unwrap(), Updated::Saved(None));
+        assert_eq!(unlocked_once_in(&path), None, "said once a session");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

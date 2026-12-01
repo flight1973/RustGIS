@@ -970,6 +970,14 @@ fn settings_saved(result: Result<Option<PathBuf>, String>) {
     match result {
         Ok(set_aside) => {
             *last = None;
+            // Saved without the lock (said once a session): two copies can then write over each
+            // other's data sources.
+            if let Some(why) = rustgis_engine::prefs::unlocked_once() {
+                settings_notices().push(i18n::fmt(
+                    "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved data sources.",
+                    &[("why", &why)],
+                ));
+            }
             if let Some(path) = set_aside {
                 settings_notices().push(i18n::fmt(
                     "Your settings couldn't be read, so RustGIS started new ones. The old settings file was kept as {path}.",

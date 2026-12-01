@@ -63,7 +63,13 @@ mod prefs {
         SetAside(PathBuf),
         /// A setting couldn't be saved.
         NotSaved(String),
+        /// Settings were saved without the lock other copies of RustGIS share, and why.
+        Unlocked(String),
     }
+
+    /// What a save without the shared lock says, once a session.
+    const UNLOCKED: &str =
+        "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved data sources.";
 
     static NOTICES: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
     /// Repeated equivalent failures stay quiet; changed recovery details must reach the window.
@@ -91,6 +97,11 @@ mod prefs {
     pub fn saved(result: Result<Option<PathBuf>, String>) {
         match result {
             Ok(set_aside) => {
+                // Saved without the lock (said once a session): two copies can then write over each
+                // other's data sources.
+                if let Some(why) = rustgis_engine::prefs::unlocked_once() {
+                    notices().push(Notice::Unlocked(why));
+                }
                 *LAST_FAILURE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 if let Some(path) = set_aside {
                     log::warn!("unreadable preferences set aside as {}", path.display());
@@ -147,6 +158,7 @@ mod prefs {
                 &[("path", &path.display().to_string())],
             ),
             Notice::NotSaved(error) => fmt("Settings could not be saved reliably ({error}).", &[("error", error)]),
+            Notice::Unlocked(why) => fmt(UNLOCKED, &[("why", why)]),
         }
     }
 
