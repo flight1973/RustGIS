@@ -67,10 +67,6 @@ mod prefs {
         Unlocked(String),
     }
 
-    /// What a save without the shared lock says, once a session.
-    const UNLOCKED: &str =
-        "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved data sources.";
-
     static NOTICES: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
     /// Repeated equivalent failures stay quiet; changed recovery details must reach the window.
     static LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
@@ -158,7 +154,7 @@ mod prefs {
                 &[("path", &path.display().to_string())],
             ),
             Notice::NotSaved(error) => fmt("Settings could not be saved reliably ({error}).", &[("error", error)]),
-            Notice::Unlocked(why) => fmt(UNLOCKED, &[("why", why)]),
+            Notice::Unlocked(why) => fmt(rustgis_engine::prefs::UNLOCKED_NOTICE, &[("why", why)]),
         }
     }
 
@@ -1174,6 +1170,13 @@ mod tests {
         assert!(blocked.contains("recovery"), "{blocked}");
         assert!(super::recovery_store(None).err().unwrap().contains("app data"));
         assert!(super::recovery_store(Some(dir.join("fresh"))).is_ok());
+    }
+
+    /// A save without the lock says why, and that any setting can be written over.
+    #[test]
+    fn a_save_without_the_lock_says_why() {
+        let text = prefs::text(&prefs::Notice::Unlocked("couldn't open prefs.json.lock".into()));
+        assert!(text.contains("couldn't open prefs.json.lock") && text.contains("saved settings, data sources included"), "{text}");
     }
 
     #[test]

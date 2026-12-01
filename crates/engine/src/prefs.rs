@@ -103,14 +103,22 @@ static PENDING: Values = Mutex::new(std::collections::BTreeMap::new());
 /// kept for this session (a read of the setting gives them), never tried again.
 static REFUSED: Values = Mutex::new(std::collections::BTreeMap::new());
 
+/// What the app says, translated, of a save without the lock ([`unlocked_once`]): `{why}` is the
+/// reason given.
+pub const UNLOCKED_NOTICE: &str = "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved settings, data sources included.";
+
 /// Why the preferences at each path were saved without the lock, and whether that was said
 /// ([`unlocked_once`]).
 static UNLOCKED: Mutex<std::collections::BTreeMap<PathBuf, (String, bool)>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// Why the preferences were saved without the lock this session (a lock file that can't be
 /// opened or isn't a regular file, a folder that can't be locked), the first time it is asked
-/// after one was; none after, and none while every save had the lock. Without it, two copies of
-/// RustGIS saving at once can write over each other's data sources, which the app says once.
+/// after such a save happened; none after, and none while every save had the lock or none
+/// without it was written (a value left as it was writes nothing, so it waits for the first save
+/// that does). Without the lock, two copies of RustGIS saving at once can write over each
+/// other's settings, which the app says once.
+///
+/// The app says it with [`UNLOCKED_NOTICE`], translated, `{why}` the reason given.
 pub fn unlocked_once() -> Option<String> {
     let dir = rustgis_data::dirs::config_dir()?;
     unlocked_once_in(&dir.join(FILE))
@@ -284,12 +292,18 @@ pub fn update(key: &str, value: impl FnOnce(Option<&str>) -> Option<String>) -> 
 
 /// [`update`] of the file at `path` (a test folder in tests), with its lock.
 fn update_file(path: &Path, key: &str, value: impl FnOnce(Option<&str>) -> Option<String>) -> Result<Updated, String> {
-    let _held = match lock(path)? {
+    let (_held, unlocked) = match lock(path)? {
         Locked::Busy => return Ok(Updated::Busy),
-        Locked::Held(held) => Some(held),
-        Locked::Unlockable => None,
+        Locked::Held(held) => (Some(held), None),
+        Locked::Unlockable(why) => (None, Some(why)),
     };
-    write_with(path, key, value, std::fs::read(path), sync_directory)
+    let done = write_with(path, key, value, std::fs::read(path), sync_directory);
+    // Saved without the lock: kept for the app to say once ([`unlocked_once`]), as two copies
+    // saving at once can then write over each other. A save that didn't happen says nothing.
+    if let (Some(why), Ok(Updated::Saved(_))) = (unlocked, &done) {
+        UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(path.to_path_buf()).or_insert((why, false));
+    }
+    done
 }
 
 /// [`write`] to the file at `path` (a test folder in tests): returns where a malformed file went.
@@ -321,8 +335,9 @@ enum Locked {
     Held(Lock),
     /// Another copy of RustGIS holds it.
     Busy,
-    /// This folder can't be locked at all (some network folders): saved without it, as before.
-    Unlockable,
+    /// This folder can't be locked at all (some network folders), and why: saved without it, as
+    /// before.
+    Unlockable(String),
 }
 
 /// Tries the lock once, never waiting: [`Locked::Busy`] while another copy holds it.
@@ -334,15 +349,14 @@ fn lock(path: &Path) -> Result<Locked, String> {
     // owner's alone.
     // Saved without the lock where it can't be had (some network folders, a lock file that isn't
     // a regular file of this user's or can't be opened), as before the lock: logged once a
-    // session, as every save would log it again, and kept for the app to say once
-    // ([`unlocked_once`]), as two copies saving at once can then write over each other.
+    // session, as every save would log it again; the app says it once a save happens
+    // ([`update_file`]).
     let unlockable = |why: String| {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             log::warn!("preferences saved without a lock: {why}");
         }
-        UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(path.to_path_buf()).or_insert((why, false));
-        Ok(Locked::Unlockable)
+        Ok(Locked::Unlockable(why))
     };
     std::fs::create_dir_all(dir).map_err(|error| format!("couldn't create {}: {error}", dir.display()))?;
     let file = match rustgis_data::io::open_lock_file(&lock_path, true, 0o600) {
@@ -831,6 +845,7 @@ mod tests {
         REFUSED.lock().unwrap().retain(|(p, _), _| p != path);
         SAID_NEWER.lock().unwrap().retain(|(p, _)| p != path);
         FAILED.lock().unwrap().retain(|(p, _)| p != path);
+        UNLOCKED.lock().unwrap().remove(path);
     }
 
     /// At exit, a value left to save that turns out refused (a newer RustGIS stored the key
@@ -895,7 +910,7 @@ mod tests {
             let lock_path = path.with_extension("json.lock");
             std::fs::remove_file(&lock_path).unwrap();
             std::os::unix::fs::symlink(dir.join("elsewhere"), &lock_path).unwrap();
-            assert!(matches!(lock(&path), Ok(Locked::Unlockable)));
+            assert!(matches!(lock(&path), Ok(Locked::Unlockable(_))));
             assert!(!dir.join("elsewhere").exists());
             // Saved without it, and that is there to say once.
             assert_eq!(update_file(&path, "k", |_| Some("w".into())).unwrap(), Updated::Saved(None));
@@ -914,8 +929,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(FILE);
-        std::fs::create_dir_all(path.with_extension("json.lock")).unwrap();
-        assert_eq!(unlocked_once_in(&path), None);
+        forget_values(&path);
+        let lock_dir = path.with_extension("json.lock");
+        // Without the lock, a write that fails (the preferences unreadable: a folder in their
+        // place) says nothing of the lock; nor does a later save that has it.
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(update_file(&path, "k", |_| Some("v".into())).is_err());
+        assert_eq!(unlocked_once_in(&path), None, "nothing saved without the lock");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir(&lock_dir).unwrap();
+        assert_eq!(update_file(&path, "k", |_| Some("v".into())).unwrap(), Updated::Saved(None));
+        assert_eq!(unlocked_once_in(&path), None, "saved with the lock");
+        // Saved without it: said once.
+        std::fs::remove_file(&lock_dir).unwrap();
+        std::fs::create_dir_all(&lock_dir).unwrap();
         assert_eq!(update_file(&path, "k", |_| Some("v".into())).unwrap(), Updated::Saved(None));
         assert_eq!(read_at(&path).unwrap().get("k").and_then(Value::as_str), Some("v"));
         assert!(unlocked_once_in(&path).is_some_and(|why| why.contains("json.lock")));
