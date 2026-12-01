@@ -967,17 +967,18 @@ fn read_settings() -> serde_json::Map<String, serde_json::Value> {
 fn settings_saved(result: Result<Option<PathBuf>, String>) {
     static LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
     let mut last = LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+    // Saved without the lock (said once a session): two copies can then write over each
+    // other's settings, data sources included. Asked whatever the save came to, as a file
+    // replaced without the lock whose sync then failed is an error.
+    if let Some(why) = rustgis_engine::prefs::unlocked_once() {
+        settings_notices().push(i18n::fmt(
+            "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved settings, data sources included.",
+            &[("why", &why)],
+        ));
+    }
     match result {
         Ok(set_aside) => {
             *last = None;
-            // Saved without the lock (said once a session): two copies can then write over each
-            // other's settings, data sources included.
-            if let Some(why) = rustgis_engine::prefs::unlocked_once() {
-                settings_notices().push(i18n::fmt(
-                    "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved settings, data sources included.",
-                    &[("why", &why)],
-                ));
-            }
             if let Some(path) = set_aside {
                 settings_notices().push(i18n::fmt(
                     "Your settings couldn't be read, so RustGIS started new ones. The old settings file was kept as {path}.",

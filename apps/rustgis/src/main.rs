@@ -91,13 +91,14 @@ mod prefs {
     /// Keeps what a save came to for the window: a malformed file set aside (which also explains
     /// an earlier read failure still waiting), or a failure whose outcome changed since last time.
     pub fn saved(result: Result<Option<PathBuf>, String>) {
+        // Saved without the lock (said once a session): two copies can then write over each
+        // other's settings, data sources included. Asked whatever the save came to, as a file
+        // replaced without the lock whose sync then failed is an error.
+        if let Some(why) = rustgis_engine::prefs::unlocked_once() {
+            notices().push(Notice::Unlocked(why));
+        }
         match result {
             Ok(set_aside) => {
-                // Saved without the lock (said once a session): two copies can then write over each
-                // other's settings, data sources included.
-                if let Some(why) = rustgis_engine::prefs::unlocked_once() {
-                    notices().push(Notice::Unlocked(why));
-                }
                 *LAST_FAILURE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 if let Some(path) = set_aside {
                     log::warn!("unreadable preferences set aside as {}", path.display());

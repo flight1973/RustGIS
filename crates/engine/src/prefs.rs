@@ -313,11 +313,11 @@ fn update_file_with(
     // would log it again, and kept for the app to say once ([`unlocked_once`]), as two copies
     // saving at once can then write over each other. A write that didn't happen says nothing.
     if let (Some(why), true) = (unlocked, replaced) {
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let mut unlocked = UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let std::collections::btree_map::Entry::Vacant(entry) = unlocked.entry(path.to_path_buf()) {
             log::warn!("preferences saved without a lock: {why}");
+            entry.insert((why, false));
         }
-        UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(path.to_path_buf()).or_insert((why, false));
     }
     done
 }
