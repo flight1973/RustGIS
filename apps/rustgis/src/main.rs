@@ -94,7 +94,7 @@ mod prefs {
         match result {
             Ok(set_aside) => {
                 // Saved without the lock (said once a session): two copies can then write over each
-                // other's data sources.
+                // other's settings, data sources included.
                 if let Some(why) = rustgis_engine::prefs::unlocked_once() {
                     notices().push(Notice::Unlocked(why));
                 }
@@ -154,7 +154,10 @@ mod prefs {
                 &[("path", &path.display().to_string())],
             ),
             Notice::NotSaved(error) => fmt("Settings could not be saved reliably ({error}).", &[("error", error)]),
-            Notice::Unlocked(why) => fmt(rustgis_engine::prefs::UNLOCKED_NOTICE, &[("why", why)]),
+            Notice::Unlocked(why) => fmt(
+                "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved settings, data sources included.",
+                &[("why", why)],
+            ),
         }
     }
 

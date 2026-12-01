@@ -103,10 +103,6 @@ static PENDING: Values = Mutex::new(std::collections::BTreeMap::new());
 /// kept for this session (a read of the setting gives them), never tried again.
 static REFUSED: Values = Mutex::new(std::collections::BTreeMap::new());
 
-/// What the app says, translated, of a save without the lock ([`unlocked_once`]): `{why}` is the
-/// reason given.
-pub const UNLOCKED_NOTICE: &str = "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved settings, data sources included.";
-
 /// Why the preferences at each path were saved without the lock, and whether that was said
 /// ([`unlocked_once`]).
 static UNLOCKED: Mutex<std::collections::BTreeMap<PathBuf, (String, bool)>> = Mutex::new(std::collections::BTreeMap::new());
@@ -117,8 +113,6 @@ static UNLOCKED: Mutex<std::collections::BTreeMap<PathBuf, (String, bool)>> = Mu
 /// without it was written (a value left as it was writes nothing, so it waits for the first save
 /// that does). Without the lock, two copies of RustGIS saving at once can write over each
 /// other's settings, which the app says once.
-///
-/// The app says it with [`UNLOCKED_NOTICE`], translated, `{why}` the reason given.
 pub fn unlocked_once() -> Option<String> {
     let dir = rustgis_data::dirs::config_dir()?;
     unlocked_once_in(&dir.join(FILE))
@@ -292,15 +286,37 @@ pub fn update(key: &str, value: impl FnOnce(Option<&str>) -> Option<String>) -> 
 
 /// [`update`] of the file at `path` (a test folder in tests), with its lock.
 fn update_file(path: &Path, key: &str, value: impl FnOnce(Option<&str>) -> Option<String>) -> Result<Updated, String> {
+    update_file_with(path, key, value, sync_directory)
+}
+
+/// [`update_file`] with `sync` confirming the replaced file (a failing one in tests).
+fn update_file_with(
+    path: &Path,
+    key: &str,
+    value: impl FnOnce(Option<&str>) -> Option<String>,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Updated, String> {
     let (_held, unlocked) = match lock(path)? {
         Locked::Busy => return Ok(Updated::Busy),
         Locked::Held(held) => (Some(held), None),
         Locked::Unlockable(why) => (None, Some(why)),
     };
-    let done = write_with(path, key, value, std::fs::read(path), sync_directory);
-    // Saved without the lock: kept for the app to say once ([`unlocked_once`]), as two copies
-    // saving at once can then write over each other. A save that didn't happen says nothing.
-    if let (Some(why), Ok(Updated::Saved(_))) = (unlocked, &done) {
+    // The sync runs only once the file was replaced, so it tells a replaced file apart from a
+    // write that didn't happen, whatever the sync itself comes to.
+    let mut replaced = false;
+    let done = write_with(path, key, value, std::fs::read(path), |p| {
+        replaced = true;
+        sync(p)
+    });
+    // Replaced without the lock (some network folders, a lock file that isn't a regular file of
+    // this user's or can't be opened), as before the lock: logged once a session, as every save
+    // would log it again, and kept for the app to say once ([`unlocked_once`]), as two copies
+    // saving at once can then write over each other. A write that didn't happen says nothing.
+    if let (Some(why), true) = (unlocked, replaced) {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!("preferences saved without a lock: {why}");
+        }
         UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(path.to_path_buf()).or_insert((why, false));
     }
     done
@@ -347,17 +363,9 @@ fn lock(path: &Path) -> Result<Locked, String> {
     let dir = path.parent().ok_or("the settings folder isn't available")?;
     // Never through a link (the open itself refuses one on Unix), only a regular file, its
     // owner's alone.
-    // Saved without the lock where it can't be had (some network folders, a lock file that isn't
-    // a regular file of this user's or can't be opened), as before the lock: logged once a
-    // session, as every save would log it again; the app says it once a save happens
-    // ([`update_file`]).
-    let unlockable = |why: String| {
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            log::warn!("preferences saved without a lock: {why}");
-        }
-        Ok(Locked::Unlockable(why))
-    };
+    // Saved without the lock where it can't be had, as before the lock; logged and said once a
+    // save replaces the file ([`update_file_with`]).
+    let unlockable = |why: String| Ok(Locked::Unlockable(why));
     std::fs::create_dir_all(dir).map_err(|error| format!("couldn't create {}: {error}", dir.display()))?;
     let file = match rustgis_data::io::open_lock_file(&lock_path, true, 0o600) {
         Ok(file) => file,
@@ -941,9 +949,17 @@ mod tests {
         std::fs::remove_dir(&lock_dir).unwrap();
         assert_eq!(update_file(&path, "k", |_| Some("v".into())).unwrap(), Updated::Saved(None));
         assert_eq!(unlocked_once_in(&path), None, "saved with the lock");
-        // Saved without it: said once.
+        // Replaced without it, though its durability couldn't be confirmed (as on some network
+        // folders): an error, and said once all the same, as the file was written.
         std::fs::remove_file(&lock_dir).unwrap();
         std::fs::create_dir_all(&lock_dir).unwrap();
+        let failing = |_: &Path| Err(std::io::Error::other("no sync here"));
+        assert!(update_file_with(&path, "k", |_| Some("u".into()), failing).is_err_and(|e| e.contains("replaced")));
+        assert_eq!(read_at(&path).unwrap().get("k").and_then(Value::as_str), Some("u"));
+        assert!(unlocked_once_in(&path).is_some_and(|why| why.contains("json.lock")));
+        assert_eq!(unlocked_once_in(&path), None, "said once");
+        // As at a new session: a save without it that succeeds is said once.
+        forget_values(&path);
         assert_eq!(update_file(&path, "k", |_| Some("v".into())).unwrap(), Updated::Saved(None));
         assert_eq!(read_at(&path).unwrap().get("k").and_then(Value::as_str), Some("v"));
         assert!(unlocked_once_in(&path).is_some_and(|why| why.contains("json.lock")));
