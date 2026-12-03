@@ -191,6 +191,14 @@ struct Group {
 /// The PDF's layers, in the order a reader lists them (the top first), with their names; how many
 /// of the names are cut; and how many characters of their names and labels couldn't be read.
 fn groups(pdf: &Pdf) -> (Vec<Group>, usize, usize) {
+    groups_named(pdf, text_string)
+}
+
+/// A PDF text string as text, and how many characters of it couldn't be read.
+type Decode = fn(&[u8]) -> (String, usize);
+
+/// [`groups`], their names and labels read by `decode`.
+fn groups_named(pdf: &Pdf, decode: Decode) -> (Vec<Group>, usize, usize) {
     let xref = pdf.xref();
     let Some(props) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"OCProperties".as_slice())) else {
         return (Vec::new(), 0, 0);
@@ -209,15 +217,15 @@ fn groups(pdf: &Pdf) -> (Vec<Group>, usize, usize) {
     let mut unreadable = member
         .iter()
         .filter_map(|id| xref.get::<Dict>(*id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())))
-        .map(|n| text_string(n.as_bytes()).1)
+        .map(|n| decode(n.as_bytes()).1)
         .fold(0usize, usize::saturating_add);
     let mut named = Vec::new();
     if let Some(order) = d.as_ref().and_then(|d| d.get::<Array>(b"Order".as_slice())) {
-        walk(&order, xref, &member, "", (&mut named, &mut seen, &mut unreadable), 0);
+        walk(&order, xref, &member, "", (&mut named, &mut seen, &mut unreadable), (decode, 0));
     }
     for id in all {
         if seen.insert(id) {
-            let (name, cut) = group_name(xref, id);
+            let (name, cut) = group_name(xref, id, decode);
             named.push((id, name, cut));
         }
     }
@@ -240,8 +248,8 @@ fn groups(pdf: &Pdf) -> (Vec<Group>, usize, usize) {
 
 /// A group's `/Name`, or "Unnamed" when it has none or an empty one (whose subdataset would be
 /// [`OUTSIDE`]'s).
-fn group_name(xref: &XRef, id: ObjectIdentifier) -> (String, bool) {
-    let name = xref.get::<Dict>(id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())).map(|n| text(n.as_bytes()));
+fn group_name(xref: &XRef, id: ObjectIdentifier, decode: Decode) -> (String, bool) {
+    let name = xref.get::<Dict>(id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())).map(|n| decode(n.as_bytes()).0);
     name.filter(|n| !n.is_empty()).map_or_else(|| ("Unnamed".into(), false), |n| clip(&n))
 }
 
@@ -266,7 +274,7 @@ fn walk(
     all: &HashSet<ObjectIdentifier>,
     prefix: &str,
     (named, seen, unreadable): (&mut Vec<(ObjectIdentifier, String, bool)>, &mut HashSet<ObjectIdentifier>, &mut usize),
-    depth: usize,
+    (decode, depth): (Decode, usize),
 ) {
     if depth > 32 {
         return;
@@ -277,7 +285,7 @@ fn walk(
             MaybeRef::Ref(r) => {
                 let id = r.into();
                 if all.contains(&id) && seen.insert(id) {
-                    let (name, cut) = clip(&format!("{prefix}{}", group_name(xref, id).0));
+                    let (name, cut) = clip(&format!("{prefix}{}", group_name(xref, id, decode).0));
                     parent = Some(format!("{name} / "));
                     named.push((id, name, cut));
                 }
@@ -287,9 +295,9 @@ fn walk(
                     let labelled =
                         a.raw_iter().next().is_some_and(|i| matches!(i, MaybeRef::NotRef(o) if o.clone().into_string().is_some()));
                     let under = if labelled { None } else { parent.as_deref() };
-                    walk(&a, xref, all, under.unwrap_or(&prefix), (&mut *named, &mut *seen, &mut *unreadable), depth + 1);
+                    walk(&a, xref, all, under.unwrap_or(&prefix), (&mut *named, &mut *seen, &mut *unreadable), (decode, depth + 1));
                 } else if let Some(label) = o.into_string().filter(|_| i == 0) {
-                    let (label, bad) = text_string(label.as_bytes());
+                    let (label, bad) = decode(label.as_bytes());
                     *unreadable = unreadable.saturating_add(bad);
                     prefix = format!("{} / ", clip(&format!("{prefix}{}", clip(&label).0)).0);
                 }
@@ -298,10 +306,30 @@ fn walk(
     }
 }
 
-/// A PDF layer's name as text ([`text_string`]); what of it couldn't be read is counted by
-/// [`groups`].
-fn text(b: &[u8]) -> String {
-    text_string(b).0
+/// A PDF text string as RustGIS 0.9.0 read a layer's name, so that the layers it saved open
+/// again: UTF-16 (big-endian) or UTF-8 after its byte order mark, else PDFDocEncoding, where 0x9F
+/// is U+FFFD and the other bytes it defines no character for are read as Latin-1. Nothing is
+/// counted.
+fn text_as_in_0_9(b: &[u8]) -> (String, usize) {
+    if let Some(utf16) = b.strip_prefix(&[0xFE, 0xFF]) {
+        let units = utf16.chunks(2).map(|c| u16::from_be_bytes([c.first().copied().unwrap_or(0), c.get(1).copied().unwrap_or(0)]));
+        return (char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect(), 0);
+    }
+    if let Some(utf8) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return (String::from_utf8_lossy(utf8).into_owned(), 0);
+    }
+    (
+        b.iter()
+            .map(|&c| {
+                if (0x18..=0x1F).contains(&c) || (0x80..=0xA0).contains(&c) {
+                    pdf_doc_char(c).unwrap_or(char::REPLACEMENT_CHARACTER)
+                } else {
+                    char::from(c)
+                }
+            })
+            .collect(),
+        0,
+    )
 }
 
 /// [`read_layers`], or with `only` the layer of that name alone ("" for [`OUTSIDE`]), drawn as
@@ -341,7 +369,22 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
     let picked: Vec<&Group> = match only {
         Some("") => Vec::new(),
         Some(o) => {
-            vec![groups.iter().find(|g| g.name == o).ok_or_else(|| DataError::Format(format!("no PDF layer '{o}' on page {number}")))?]
+            // A layer saved by RustGIS 0.9.0, which read some names otherwise, by the name it gave:
+            // the name as read now first, the name as 0.9.0 read it only when no layer has it now.
+            // When 0.9.0 gave it to another layer, which one a project saved by 0.9.0 meant can't
+            // be told: it opens as named now, and the other is said.
+            let now = groups.iter().find(|g| g.name == o);
+            let (old, _, _) = groups_named(&pdf, text_as_in_0_9);
+            let then = old.into_iter().find(|g| g.name == o).and_then(|g| groups.iter().find(|n| n.id == g.id));
+            if let (Some(a), Some(b)) = (now, then)
+                && a.id != b.id
+            {
+                out.lost.push(format!(
+                    "PDF layer '{}' is opened as its name reads now; '{}', which RustGIS 0.9.0 read as '{o}', may be the one a project saved by 0.9.0 meant",
+                    a.name, b.name
+                ));
+            }
+            vec![now.or(then).ok_or_else(|| DataError::Format(format!("no PDF layer '{o}' on page {number}")))?]
         }
         None => groups.iter().collect(),
     };
@@ -630,22 +673,37 @@ fn drawn_form(s: &Stream<'_>) -> bool {
 }
 
 /// Whether `hayro` draws soft mask `mask`'s group `group`: a form it draws, and a mask of
-/// luminosity (whose group says its color space) or of alpha.
+/// luminosity (whose group gives a color space `hayro` knows) or of alpha.
 fn drawn_soft_mask(mask: &Dict<'_>, group: &Stream<'_>) -> bool {
     drawn_form(group)
         && match mask.get::<Name<'_>>(b"S".as_slice()).as_deref() {
-            Some(b"Luminosity") => group.dict().get::<Dict<'_>>(b"Group".as_slice()).is_some_and(|g| g.contains_key(b"CS".as_slice())),
+            Some(b"Luminosity") => group.dict().get::<Dict<'_>>(b"Group".as_slice()).is_some_and(|g| known_color_space(&g)),
             Some(b"Alpha") => true,
             _ => false,
         }
 }
 
+/// Whether transparency group `group`'s `/CS` names a color space `hayro` knows: one of the
+/// names it reads alone, or an array that starts with a family it reads. An array of a known
+/// family with junk after the name still passes, so the search may name a font from it.
+fn known_color_space(group: &Dict<'_>) -> bool {
+    const ALONE: [&[u8]; 8] = [b"DeviceRGB", b"RGB", b"DeviceGray", b"G", b"DeviceCMYK", b"CMYK", b"CalCMYK", b"Pattern"];
+    const FAMILIES: [&[u8]; 8] = [b"ICCBased", b"CalGray", b"CalRGB", b"Lab", b"Indexed", b"I", b"Separation", b"DeviceN"];
+    if let Some(n) = group.get::<Name<'_>>(b"CS".as_slice()) {
+        return ALONE.contains(&n.as_ref());
+    }
+    group
+        .get::<Array<'_>>(b"CS".as_slice())
+        .and_then(|a| a.iter::<Name<'_>>().next())
+        .is_some_and(|n| ALONE.contains(&n.as_ref()) || FAMILIES.contains(&n.as_ref()))
+}
+
 /// Whether `hayro` draws tiling pattern `s`: a box with an area, steps across and up that
-/// aren't zero, and how it is painted.
+/// aren't nearly zero (more than 1/256 of a unit, as `hayro` takes them), and how it is painted.
 fn drawn_tiling(s: &Stream<'_>) -> bool {
     let d = s.dict();
     let area = d.get::<[f32; 4]>(b"BBox".as_slice()).is_some_and(|[x0, y0, x1, y1]| (x1 - x0) * (y1 - y0) != 0.0);
-    let step = |k: &[u8]| d.get::<f32>(k).is_some_and(|v| v.abs() > f32::EPSILON);
+    let step = |k: &[u8]| d.get::<f32>(k).is_some_and(|v| v.abs() > 1.0 / 256.0);
     area && step(b"XStep".as_slice()) && step(b"YStep".as_slice()) && d.get::<u8>(b"PaintType".as_slice()).is_some()
 }
 
@@ -673,8 +731,9 @@ struct FontSearch<'a> {
     /// The streams queued, and the fonts looked at, by [`span`].
     seen: HashSet<Seen>,
     fonts: HashSet<(usize, usize)>,
-    /// The font programs in the file loaded, by [`span`], and whether `hayro` rejects each.
-    programs: std::collections::HashMap<(usize, usize), bool>,
+    /// What loading a font's programs told: whether `hayro` rejects them, by what of the font
+    /// decides how they are loaded ([`font_inputs`]), so fonts that share all of it reuse it.
+    programs: std::collections::HashMap<String, bool>,
     /// Cancel, met while loading a font program, which the search then gives back.
     canceled: Option<DataError>,
     streams: usize,
@@ -702,6 +761,7 @@ struct FontSearch<'a> {
 /// turned off is named, though `hayro` (which asks for its stand-in all the same) draws none of its
 /// text. Done only once `hayro` has asked for a font it carries.
 fn substituted_fonts<'a>(page: &Page<'a>, bytes: usize, work: usize) -> Result<FontSearch<'a>> {
+    crate::progress::check()?;
     let mut search = FontSearch { bytes_left: bytes, work_left: work, ..FontSearch::default() };
     let res = page.resources();
     let page_res =
@@ -712,6 +772,7 @@ fn substituted_fonts<'a>(page: &Page<'a>, bytes: usize, work: usize) -> Result<F
     }
     if let Some(annots) = page.raw().get::<Array<'a>>(b"Annots".as_slice()) {
         for annot in annots.iter::<Dict<'a>>() {
+            crate::progress::check()?;
             if !search.spend() {
                 break;
             }
@@ -764,6 +825,7 @@ fn substituted_fonts<'a>(page: &Page<'a>, bytes: usize, work: usize) -> Result<F
             return Err(e);
         }
     }
+    crate::progress::check()?;
     Ok(search)
 }
 
@@ -785,9 +847,11 @@ impl<'a> FontSearch<'a> {
         // A stream without resources of its own is drawn with its drawer's, which may name other
         // fonts: it is looked at once for each set it is drawn with.
         let inherited = s.dict().get::<Dict<'a>>(b"Resources".as_slice()).is_none().then(|| res.key());
-        if depth > FONT_SEARCH_DEPTH {
+        let key = (span(s.dict()), inherited);
+        if depth > FONT_SEARCH_DEPTH || (self.seen.len() >= FONT_SEARCH_STREAMS && !self.seen.contains(&key)) {
+            // Past the streams looked at in all, none more are kept to look at.
             self.stopped = true;
-        } else if self.seen.insert((span(s.dict()), inherited)) {
+        } else if self.seen.insert(key) {
             self.todo.push((s, res, depth));
         }
     }
@@ -873,19 +937,23 @@ impl<'a> FontSearch<'a> {
         }
         match missing_font(font) {
             Some((name, None)) => self.named(name),
-            Some((name, Some(program))) if self.rejected(font, &program) => {
+            Some((name, Some(programs))) if self.rejected(font, &programs) => {
                 self.named(format!("{name} (its program in the file can't be read)"));
             }
             _ => {}
         }
     }
 
-    /// Whether `hayro` rejects `font`'s `program` ([`program_rejected`]): each program loaded once,
-    /// at most [`FONT_SEARCH_PROGRAMS`] of them, its stored size spent from the bytes left (what it
-    /// decodes to isn't known before `hayro` loads it, so the bytes left bound what is stored), and
-    /// Cancel looked at first. Past those, the search stops and the program isn't loaded.
-    fn rejected(&mut self, font: &Dict<'a>, program: &Stream<'a>) -> bool {
-        let key = span(program.dict());
+    /// Whether `hayro` rejects `font`'s program, one of `programs` ([`program_rejected`]), and
+    /// Cancel looked at first. A load is reused by fonts that share the programs and all else
+    /// that decides how `hayro` loads them ([`font_inputs`]: a TrueType font can't use a Type 1
+    /// program another font loads, nor a font whose widths or encoding `hayro` refuses). Each load
+    /// spends the stored size of every program the descriptor gives from the bytes left (which of
+    /// them `hayro` loads isn't known here, nor what it decodes to, so the bytes left bound what
+    /// is stored), at most [`FONT_SEARCH_PROGRAMS`] loads. Past those, the search stops and the
+    /// font isn't loaded.
+    fn rejected(&mut self, font: &Dict<'a>, programs: &[Stream<'a>]) -> bool {
+        let key = font_inputs(font, programs);
         if let Some(rejected) = self.programs.get(&key) {
             return *rejected;
         }
@@ -894,7 +962,7 @@ impl<'a> FontSearch<'a> {
             self.stopped = true;
             return false;
         }
-        let stored = program.raw_data().len();
+        let stored = programs.iter().map(|p| p.raw_data().len()).fold(0usize, usize::saturating_add);
         if self.programs.len() >= FONT_SEARCH_PROGRAMS || stored > self.bytes_left {
             self.stopped = true;
             return false;
@@ -943,7 +1011,7 @@ fn font_key(name: &str) -> String {
 /// draws its glyphs itself; one without a `/Subtype`, of a kind `hayro` can't read, or a
 /// composite font without a descendant `hayro` doesn't draw with at all, which its warnings say
 /// as a font that can't be read.
-fn missing_font<'a>(font: &Dict<'a>) -> Option<(String, Option<Stream<'a>>)> {
+fn missing_font<'a>(font: &Dict<'a>) -> Option<(String, Option<Vec<Stream<'a>>>)> {
     let subtype = font.get::<Name<'_>>(b"Subtype".as_slice())?;
     if !matches!(subtype.as_str(), "Type1" | "MMType1" | "TrueType" | "Type0") {
         return None;
@@ -953,9 +1021,16 @@ fn missing_font<'a>(font: &Dict<'a>) -> Option<(String, Option<Stream<'a>>)> {
     } else {
         font.clone()
     };
-    let program = described.get::<Dict<'a>>(b"FontDescriptor".as_slice()).and_then(|d| {
-        [b"FontFile".as_slice(), b"FontFile2".as_slice(), b"FontFile3".as_slice()].iter().find_map(|k| d.get::<Stream<'a>>(*k))
-    });
+    let programs: Vec<Stream<'a>> = described
+        .get::<Dict<'a>>(b"FontDescriptor".as_slice())
+        .map(|d| {
+            [b"FontFile".as_slice(), b"FontFile2".as_slice(), b"FontFile3".as_slice()]
+                .iter()
+                .filter_map(|k| d.get::<Stream<'a>>(*k))
+                .collect()
+        })
+        .unwrap_or_default();
+    let program = (!programs.is_empty()).then_some(programs);
     // A composite font's own name is its descendant's joined to its CMap's: named as its
     // descendant, when that has one.
     let base = described.get::<Name<'_>>(b"BaseFont".as_slice()).or_else(|| font.get::<Name<'_>>(b"BaseFont".as_slice()));
@@ -970,6 +1045,51 @@ fn missing_font<'a>(font: &Dict<'a>) -> Option<(String, Option<Stream<'a>>)> {
         return Some((named, program));
     }
     (!name.is_some_and(|n| STANDARD_FONTS.contains(&n))).then_some((named, None))
+}
+
+/// What of `font` decides how `hayro` loads its program, as a key: its `/Subtype`, `/FirstChar`,
+/// `/LastChar`, how many `/Widths` and its `/Encoding`; a composite font's descendant's
+/// `/Subtype`, `/W` and `/CIDToGIDMap`; which program each descriptor key holds; and `programs`,
+/// the ones loaded. A dictionary or stream among them is told by where it lies ([`span`]), so only
+/// fonts that share all of it share a load.
+fn font_inputs(font: &Dict<'_>, programs: &[Stream<'_>]) -> String {
+    // Each value marked with its type, so a missing key and one of another type stay apart.
+    let value = |d: &Dict<'_>, key: &[u8]| -> String {
+        if !d.contains_key(key) {
+            "-".to_string()
+        } else if let Some(n) = d.get::<Name<'_>>(key) {
+            format!("n/{}", name_text(n.as_ref()))
+        } else if let Some(n) = d.get::<usize>(key) {
+            format!("u{n}")
+        } else if let Some(n) = d.get::<f64>(key) {
+            format!("f{n}")
+        } else if let Some(a) = d.get::<Array<'_>>(key) {
+            format!("a{}", a.raw_iter().count())
+        } else if let Some(s) = d.get::<Stream<'_>>(key) {
+            format!("s{:?}", span(s.dict()))
+        } else if let Some(s) = d.get::<Dict<'_>>(key) {
+            format!("d{:?}", span(&s))
+        } else {
+            "?".to_string()
+        }
+    };
+    // A descendant only for a composite font, as [`missing_font`] takes it.
+    let composite = font.get::<Name<'_>>(b"Subtype".as_slice()).is_some_and(|n| n.as_str() == "Type0");
+    let descendant =
+        composite.then(|| font.get::<Array<'_>>(b"DescendantFonts".as_slice()).and_then(|a| a.iter::<Dict<'_>>().next())).flatten();
+    let described = descendant.clone().unwrap_or_else(|| font.clone());
+    let descriptor = described.get::<Dict<'_>>(b"FontDescriptor".as_slice()).unwrap_or_default();
+    let mut key: Vec<String> =
+        [b"Subtype".as_slice(), b"FirstChar", b"LastChar", b"Widths", b"Encoding"].iter().map(|k| value(font, k)).collect();
+    if let Some(d) = &descendant {
+        key.extend([b"Subtype".as_slice(), b"W", b"CIDToGIDMap"].iter().map(|k| value(d, k)));
+    }
+    key.extend([b"FontFile".as_slice(), b"FontFile2", b"FontFile3"].iter().map(|k| value(&descriptor, k)));
+    // And the programs themselves.
+    let mut spans: Vec<(usize, usize)> = programs.iter().map(|p| span(p.dict())).collect();
+    spans.sort_unstable();
+    key.push(format!("{spans:?}"));
+    key.join("|")
 }
 
 /// A name's text: UTF-8 where its bytes are that; else its ASCII as it is and each other byte as
@@ -1184,11 +1304,13 @@ fn viewport(vp: &Dict<'_>, measure: &Dict<'_>) -> std::result::Result<Viewport, 
         (None, Some(code)) => ((Crs::from_epsg(code).ok_or_else(|| unknown(code))?, None), false),
         (None, None) => return Err("it doesn't say its coordinate system".into()),
     };
-    // What couldn't be read of the text is said only where the text placed the page.
-    let text_note = (text_used && unread > 0).then(|| {
+    // What couldn't be read of the text is said whenever there is text: where the code places the
+    // page, the text was still read to choose the code over itself, which what it lost could change.
+    let text_note = (unread > 0).then(|| {
+        let placed = if text_used { "" } else { "; the page is placed by its EPSG code, which the text was checked against" };
         crate::loss::Note::loss(
             crate::loss::LossCode::ChangedEncoding,
-            format!("{} of its coordinate system's text (/WKT) couldn't be read: replaced or left out", characters(unread)),
+            format!("{} of its coordinate system's text (/WKT) couldn't be read: replaced or left out{placed}", characters(unread)),
         )
     });
     let def = match crs {
@@ -1705,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinate_systems_unreadable_text_is_said_only_where_it_is_used() {
+    fn a_coordinate_systems_unreadable_text_is_said_with_what_placed_the_page() {
         let ascii = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
         // UTF-16 with an odd last byte.
         let odd = format!("<FEFF{}00>", ascii.encode_utf16().map(|u| format!("{u:04X}")).collect::<String>());
@@ -1713,10 +1835,57 @@ mod tests {
         // The text alone places the page: said.
         let r = read_bytes("geo", tiny_pdf("0 0 72 36", &geo(&format!("/Type /GEOGCS /WKT {odd}"))), None, true).unwrap();
         assert!(r.georeferenced && r.lost.texts().eq([note]), "{:?}", r.lost);
-        // A code it gives no other shift or body than places it: the text isn't used, and
-        // nothing is said of it.
+        // A code it gives no other shift or body than places it: the text, read to choose the
+        // code, is said with that.
         let r = read_bytes("geo", tiny_pdf("0 0 72 36", &geo(&format!("/Type /GEOGCS /EPSG 4326 /WKT {odd}"))), None, true).unwrap();
-        assert!(r.georeferenced && r.lost.is_empty(), "{:?}", r.lost);
+        let by_code = format!("{note}; the page is placed by its EPSG code, which the text was checked against");
+        assert!(r.georeferenced && r.lost.texts().eq([by_code.as_str()]), "{:?}", r.lost);
+        // Clean text, with a code or without: nothing said.
+        let clean = format!("<FEFF{}>", ascii.encode_utf16().map(|u| format!("{u:04X}")).collect::<String>());
+        for gcs in [format!("/Type /GEOGCS /WKT {clean}"), format!("/Type /GEOGCS /EPSG 4326 /WKT {clean}")] {
+            let r = read_bytes("geo", tiny_pdf("0 0 72 36", &geo(&gcs)), None, true).unwrap();
+            assert!(r.georeferenced && r.lost.is_empty(), "{:?}", r.lost);
+        }
+    }
+
+    /// The font search looks at Cancel as it starts, so a short page with no streams queued stops
+    /// too; without Cancel it runs (#2352).
+    #[test]
+    fn the_font_search_stops_on_cancel_however_short_the_page() {
+        let pdf = text_page("<< /Type /Font /Subtype /TrueType /BaseFont /Arial /Encoding /WinAnsiEncoding >>", b"BT /F1 12 Tf (a) Tj ET");
+        let loaded = Pdf::new(pdf).unwrap();
+        let pages = loaded.pages();
+        let page = pages.first().unwrap();
+        assert!(substituted_fonts(page, 1 << 20, 1000).is_ok());
+        let stop = Arc::new(AtomicBool::new(true));
+        let _stopped = crate::progress::also_stop_when(Arc::clone(&stop));
+        assert!(matches!(substituted_fonts(page, 1 << 20, 1000), Err(DataError::Cancelled)));
+    }
+
+    /// No more forms are kept to look at than are looked at in all: past that the search stops,
+    /// and says so (#2352).
+    #[test]
+    fn the_font_search_keeps_no_more_forms_than_it_looks_at() {
+        let forms = FONT_SEARCH_STREAMS + 5;
+        let names: String = (0..forms).map(|i| format!("/X{i} {} 0 R ", i + 5)).collect();
+        let draws: String = (0..forms).map(|i| format!("/X{i} Do ")).collect();
+        let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"");
+        let pdf = pdf_of("0 0 72 36", &format!("/Resources << /XObject << {names} >> >>"), draws.as_bytes(), &vec![form; forms]);
+        let loaded = Pdf::new(pdf).unwrap();
+        let pages = loaded.pages();
+        let found = substituted_fonts(pages.first().unwrap(), 1 << 24, 1_000_000).unwrap();
+        assert!(found.stopped && found.seen.len() <= FONT_SEARCH_STREAMS, "{}", found.seen.len());
+        // As many as it looks at: all of them, and not stopped.
+        let pdf = pdf_of(
+            "0 0 72 36",
+            "/Resources << /XObject << /X0 5 0 R >> >>",
+            b"/X0 Do",
+            &[stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"")],
+        );
+        let loaded = Pdf::new(pdf).unwrap();
+        let pages = loaded.pages();
+        let found = substituted_fonts(pages.first().unwrap(), 1 << 24, 1_000_000).unwrap();
+        assert!(!found.stopped && found.seen.len() == 1);
     }
 
     #[test]
@@ -1841,6 +2010,73 @@ mod tests {
         let dict = pages.first().unwrap().resources().fonts.get::<Dict<'_>>(b"F1".as_slice()).unwrap();
         assert!(!program_rejected(&dict));
         assert!(read_bytes("x", pdf, None, true).unwrap().lost.is_empty());
+        // That program shared by a TrueType font, which needs one of its own kind: each font is
+        // checked for itself, so the second is named though the first loads it.
+        let shared = |second: &str| {
+            let first = format!("<< /Type /Font /Subtype /Type1 /BaseFont /Arial /FontDescriptor {} >>", descriptor("/FontFile 7 0 R"));
+            let second =
+                format!("<< /Type /Font /Subtype {second} /BaseFont /Verdana /FontDescriptor {} >>", descriptor("/FontFile 7 0 R"));
+            let program = stream("", (*hayro::hayro_interpret::font::StandardFont::Helvetica.get_font_data().0).as_ref());
+            pdf_of(
+                "0 0 72 36",
+                "/Resources << /Font << /F1 5 0 R /F2 6 0 R >> >>",
+                b"BT /F1 12 Tf 5 10 Td (Hi) Tj /F2 12 Tf (Ho) Tj ET",
+                &[first.into_bytes(), second.into_bytes(), program],
+            )
+        };
+        let loaded = Pdf::new(shared("/TrueType")).unwrap();
+        let pages = loaded.pages();
+        let second = pages.first().unwrap().resources().fonts.get::<Dict<'_>>(b"F2".as_slice()).unwrap();
+        assert!(program_rejected(&second));
+        assert_eq!(search(shared("/TrueType"), 1 << 20, 1000).0, ["Verdana (its program in the file can't be read)"]);
+        assert!(search(shared("/Type1"), 1 << 20, 1000).0.is_empty());
+        // A descriptor with two programs: both stored sizes are spent before either is loaded, as
+        // which one hayro loads isn't known here; past the bytes left the search stops instead.
+        let big = stream("", &[0u8; 4096]);
+        let font = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Arial /FontDescriptor {} >>",
+            descriptor("/FontFile 6 0 R /FontFile3 7 0 R")
+        );
+        let two = page_with(&font, &[stream("", b"x"), big]);
+        let (names, stopped, ..) = search(two.clone(), 2048, 1000);
+        assert!(names.is_empty() && stopped, "{names:?}");
+        let (_, stopped, ..) = search(two, 1 << 20, 1000);
+        assert!(!stopped);
+        // Forty fonts of one kind sharing one program: it is loaded once, for all of them, and
+        // its size spent once, so a budget of twice it is enough (all load it: nothing named).
+        let program = (*hayro::hayro_interpret::font::StandardFont::Helvetica.get_font_data().0).as_ref().to_vec();
+        let many = |shared: bool| {
+            let n = 40;
+            let names: String = (0..n).map(|i| format!("/F{i} {} 0 R ", i + 5)).collect();
+            let text: String = (0..n).map(|i| format!("/F{i} 12 Tf (a) Tj ")).collect();
+            let mut objects: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    let file = if shared { n + 5 } else { n + 5 + i };
+                    format!(
+                        "<< /Type /Font /Subtype /Type1 /BaseFont /Font{i} /FontDescriptor {} >>",
+                        descriptor(&format!("/FontFile {file} 0 R"))
+                    )
+                    .into_bytes()
+                })
+                .collect();
+            for _ in 0..if shared { 1 } else { n } {
+                objects.push(stream("", &program));
+            }
+            pdf_of("0 0 72 36", &format!("/Resources << /Font << {names} >> >>"), format!("BT {text} ET").as_bytes(), &objects)
+        };
+        let loads = |pdf: Vec<u8>, bytes: usize| {
+            let pdf = Pdf::new(pdf).unwrap();
+            let pages = pdf.pages();
+            let found = substituted_fonts(pages.first().unwrap(), bytes, 1000).unwrap();
+            (found.names.len(), found.stopped, found.programs.len())
+        };
+        assert_eq!(loads(many(true), 2 * program.len() + 4096), (0, false, 1));
+        // Forty fonts each with a copy of it: each is a load of its own, spent from the budget,
+        // which stops the search after two.
+        let (named, stopped, loaded) = loads(many(false), 2 * program.len() + 4096);
+        assert!(named == 0 && stopped && loaded == 2, "{loaded}");
+        // Less than the program itself: stopped before loading it.
+        assert_eq!(loads(many(true), program.len() / 2), (0, true, 0));
         // A TrueType font without a /BaseFont, not in the file: named as such.
         let r = read_bytes("x", page_with("<< /Type /Font /Subtype /TrueType /Encoding /WinAnsiEncoding >>", &[]), None, true).unwrap();
         assert_eq!(r.lost, [stand_in("a font without a name")]);
@@ -1920,6 +2156,9 @@ mod tests {
         for (kind, extra, named) in [
             ("/Luminosity", "/Group << /S /Transparency /CS /DeviceGray >>", 1),
             ("/Luminosity", "/Group << /S /Transparency >>", 0),
+            ("/Luminosity", "/Group << /S /Transparency /CS /NotAColorSpace >>", 0),
+            ("/Luminosity", "/Group << /S /Transparency /CS [/CalGray << /WhitePoint [0.9505 1 1.089] >>] >>", 1),
+            ("/Luminosity", "/Group << /S /Transparency /CS [/NotAFamily] >>", 0),
             ("/Alpha", "", 1),
             ("/Other", "", 0),
         ] {
@@ -1931,7 +2170,9 @@ mod tests {
             );
             assert_eq!(names(pdf), named, "soft mask {kind} {extra}");
         }
-        for (steps, named) in [("/XStep 72 /YStep 36", 1), ("/XStep 0 /YStep 36", 0), ("", 0)] {
+        for (steps, named) in
+            [("/XStep 72 /YStep 36", 1), ("/XStep 0 /YStep 36", 0), ("/XStep 0.001 /YStep 36", 0), ("/XStep 72 /YStep -0.003", 0), ("", 0)]
+        {
             let tile = stream(
                 &format!(
                     "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 72 36] {steps} /Resources << /Font << /F1 6 0 R >> >>"
@@ -2123,6 +2364,106 @@ mod tests {
         let pages = pdf.pages();
         let found = substituted_fonts(pages.first().unwrap(), bytes, work).unwrap();
         (found.names, found.stopped, found.decoded, found.streams)
+    }
+
+    /// Fonts that share a program but differ in what decides how `hayro` loads it (a composite
+    /// font's encoding, a simple font's widths) are each loaded: what one load tells isn't
+    /// reused for the other (#2352).
+    #[test]
+    fn fonts_sharing_a_program_are_each_checked_by_what_decides_their_load() {
+        let checked = |pdf: &[u8], key: &[u8]| {
+            let pdf = Pdf::new(pdf.to_vec()).unwrap();
+            let pages = pdf.pages();
+            let font = pages.first().unwrap().resources().fonts.get::<Dict<'_>>(key).unwrap();
+            let programs = missing_font(&font).and_then(|(_, p)| p).unwrap_or_default();
+            (program_rejected(&font), font_inputs(&font, &programs))
+        };
+        let descriptor = |file: &str| {
+            format!(
+                "<< /Type /FontDescriptor /FontName /Arial /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 \\
+                 /Descent -200 /CapHeight 700 /StemV 80 {file} >>"
+            )
+        };
+        // Two composite fonts sharing a descendant whose TrueType program is junk: one with a CMap
+        // hayro can't find, which it gives up on before loading the program, then one with
+        // Identity-H, whose junk program it draws in a stand-in.
+        let descendant = format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) \\
+             /Supplement 0 >> /FontDescriptor {} >>",
+            descriptor("/FontFile2 7 0 R")
+        );
+        let type0 =
+            |encoding: &str| format!("<< /Type /Font /Subtype /Type0 /BaseFont /Arial-X /Encoding {encoding} /DescendantFonts [6 0 R] >>");
+        let composite = pdf_of(
+            "0 0 72 36",
+            "/Resources << /Font << /F1 5 0 R /F2 8 0 R >> >>",
+            b"BT /F1 12 Tf <0001> Tj /F2 12 Tf <0001> Tj ET",
+            &[
+                type0("/NoSuchCMap").into_bytes(),
+                descendant.into_bytes(),
+                stream("", b"not a font program"),
+                type0("/Identity-H").into_bytes(),
+            ],
+        );
+        let (first, second) = (checked(&composite, b"F1"), checked(&composite, b"F2"));
+        assert!(!first.0 && second.0 && first.1 != second.1, "{first:?} {second:?}");
+        assert_eq!(search(composite, 1 << 20, 1000).0, ["Arial (its program in the file can't be read)"]);
+        // Two Type 1 fonts sharing Helvetica's program, which hayro loads: one with no widths,
+        // then one whose last character comes before its first.
+        let program = stream("", (*hayro::hayro_interpret::font::StandardFont::Helvetica.get_font_data().0).as_ref());
+        let simple = |name: &str, widths: &str| {
+            format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} {widths} /FontDescriptor {} >>", descriptor("/FontFile 7 0 R"))
+        };
+        let widths = pdf_of(
+            "0 0 72 36",
+            "/Resources << /Font << /F1 5 0 R /F2 6 0 R >> >>",
+            b"BT /F1 12 Tf (a) Tj /F2 12 Tf (b) Tj ET",
+            &[simple("Arial", "").into_bytes(), simple("Verdana", "/FirstChar 100 /LastChar 50 /Widths []").into_bytes(), program],
+        );
+        let (first, second) = (checked(&widths, b"F1"), checked(&widths, b"F2"));
+        // Each is loaded for itself (their keys differ); this hayro loads both, so nothing is named.
+        assert!(!first.0 && !second.0 && first.1 != second.1, "{first:?} {second:?}");
+        let pdf = Pdf::new(widths).unwrap();
+        let pages = pdf.pages();
+        let found = substituted_fonts(pages.first().unwrap(), 1 << 20, 1000).unwrap();
+        assert!(found.names.is_empty() && found.programs.len() == 2, "{:?}", found.names);
+        // Two simple fonts with a stray /DescendantFonts (only a composite font's counts) and
+        // programs of their own, Helvetica's then junk: each is loaded for its own program, so
+        // the junk one is named.
+        let stray = |name: &str, file: usize| {
+            format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /{name} /DescendantFonts [9 0 R] /FontDescriptor {} >>",
+                descriptor(&format!("/FontFile {file} 0 R"))
+            )
+        };
+        let helvetica = stream("", (*hayro::hayro_interpret::font::StandardFont::Helvetica.get_font_data().0).as_ref());
+        let strays = pdf_of(
+            "0 0 72 36",
+            "/Resources << /Font << /F1 5 0 R /F2 6 0 R >> >>",
+            b"BT /F1 12 Tf (a) Tj /F2 12 Tf (b) Tj ET",
+            &[
+                stray("Arial", 7).into_bytes(),
+                stray("Verdana", 8).into_bytes(),
+                helvetica,
+                stream("", b"not a font program"),
+                b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Other >>".to_vec(),
+            ],
+        );
+        let (first, second) = (checked(&strays, b"F1"), checked(&strays, b"F2"));
+        assert!(!first.0 && second.0 && first.1 != second.1, "{first:?} {second:?}");
+        assert_eq!(search(strays, 1 << 20, 1000).0, ["Verdana (its program in the file can't be read)"]);
+        // A missing key and one of another type stay apart.
+        let keyed = |extra: &str| {
+            let pdf = pdf_of(
+                "0 0 72 36",
+                "/Resources << /Font << /F1 5 0 R >> >>",
+                b"",
+                &[format!("<< /Type /Font /Subtype /Type1 {extra} >>").into_bytes()],
+            );
+            checked(&pdf, b"F1").1
+        };
+        assert_ne!(keyed(""), keyed("/FirstChar /Zero"));
+        assert_ne!(keyed("/FirstChar 1"), keyed("/FirstChar (1)"));
     }
 
     #[test]
@@ -2372,6 +2713,50 @@ mod tests {
             let all = read_layers(layered_pdf(d).into(), None, true).unwrap();
             assert!(!all.lost.texts().any(|t| t.contains("couldn't be read")), "{:?}", all.lost);
         }
+    }
+
+    /// A layer RustGIS 0.9.0 saved by the name it read some other way (UTF-8 bytes without a mark,
+    /// read as PDFDocEncoding) opens again by that name; a name no layer had in either reading is
+    /// still refused. A name that is one layer's now and was another's in 0.9.0 opens the layer
+    /// it names now, and the other is said.
+    #[test]
+    fn a_layer_saved_by_its_0_9_name_opens_again() {
+        let mut objects = layered_objects(SQUARES, "<< >>");
+        objects[4] = "<< /Type /OCG /Name <C3816775612056657264> >>".into();
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert_eq!(all.layers[0].name, "Água Verd");
+        let saved = all.layers[0].subdataset.replace("Água Verd", "Ã\u{2020}gua Verd");
+        assert_eq!(text_as_in_0_9(&[0xC3, 0x81]).0, "Ã\u{2020}");
+        let again = read_bytes("m", build(&objects), Some(&saved), true).unwrap();
+        let first = read_bytes("m", build(&objects), Some(&all.layers[0].subdataset), true).unwrap();
+        assert_eq!(again.name, first.name);
+        assert_eq!(square(&again, 20.0), square(&first, 20.0));
+        // Names that read the same either way: nothing said of 0.9.0.
+        assert!(!first.lost.texts().any(|t| t.contains("0.9.0")), "{:?}", first.lost);
+        let none = all.layers[0].subdataset.replace("Água Verd", "Nada");
+        assert!(read_bytes("m", build(&objects), Some(&none), true).is_err());
+        // Two layers: one named "Água" in UTF-8 (0.9.0 read "Ã†gua"), the other in PDFDocEncoding
+        // (0.9.0 read "Água" too). "Água" was the second's, and is now the first's: the name as
+        // listed now opens the first, its own, and says the second may be what 0.9.0 meant.
+        objects[4] = "<< /Type /OCG /Name <C381677561> >>".into();
+        objects[5] = "<< /Type /OCG /Name <C1677561> >>".into();
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert_eq!([all.layers[0].name.as_str(), all.layers[1].name.as_str()], ["Água", "Água (2)"]);
+        let listed = read_bytes("m", build(&objects), Some(&all.layers[0].subdataset), true).unwrap();
+        assert_eq!(listed.name, all.layers[0].raster.name);
+        assert_eq!(square(&listed, 20.0), square(&all.layers[0].raster, 20.0));
+        let said = "PDF layer 'Água' is opened as its name reads now; 'Água (2)', which RustGIS 0.9.0 read as 'Água', \
+                    may be the one a project saved by 0.9.0 meant";
+        assert!(listed.lost.says(said) && listed.lost.texts().filter(|t| t.contains("0.9.0")).count() == 1, "{:?}", listed.lost);
+        // The second's own name now, and the first's name in 0.9.0, each open their layer, and
+        // say nothing of 0.9.0.
+        let second = read_bytes("m", build(&objects), Some(&all.layers[1].subdataset), true).unwrap();
+        assert_eq!(second.name, all.layers[1].raster.name);
+        assert!(!second.lost.texts().any(|t| t.contains("0.9.0")), "{:?}", second.lost);
+        let first = all.layers[0].subdataset.replace("Água", "Ã\u{2020}gua");
+        let first = read_bytes("m", build(&objects), Some(&first), true).unwrap();
+        assert_eq!(first.name, all.layers[0].raster.name);
+        assert!(!first.lost.texts().any(|t| t.contains("0.9.0")), "{:?}", first.lost);
     }
 
     #[test]
