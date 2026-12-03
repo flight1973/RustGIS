@@ -4115,9 +4115,13 @@ fn names_file(source: &str, destination: &std::path::Path) -> bool {
     let shapefile = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp"));
     let dbf = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf"));
     let companion = |ext: &str| source.with_extension(ext).canonicalize().is_ok_and(|p| p.as_path() == destination);
-    (shapefile
-        && (rustgis_data::io::DBF_SPELLINGS.iter().any(|ext| companion(ext))
-            || ["shx", "prj"].iter().any(|&ext| companion(ext) || companion(ext.to_ascii_uppercase().as_str()))))
+    // The reader takes a `.shx` and `.prj` in any ASCII case (`Roads.Prj`): the destination's own
+    // spelling of one is tried.
+    let index_or_prj = destination
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ["shx", "prj"].iter().any(|e| ext.eq_ignore_ascii_case(e)) && companion(ext));
+    (shapefile && (rustgis_data::io::DBF_SPELLINGS.iter().any(|ext| companion(ext)) || index_or_prj))
         || ((shapefile || dbf) && rustgis_data::io::CPG_SPELLINGS.iter().any(|ext| companion(ext)))
 }
 
@@ -5220,6 +5224,16 @@ mod file_tests {
             std::fs::write(&table, b"dbf").unwrap();
             assert!(names_file(&root.join("roads.shp").to_string_lossy(), &table.canonicalize().unwrap()), "{ext}");
         }
+        // So does a `.shx` and `.prj` in a mixed case, which the reader takes too.
+        for name in ["roads.Prj", "roads.sHx"] {
+            let part = root.join(name);
+            std::fs::write(&part, b"part").unwrap();
+            assert!(names_file(&root.join("roads.shp").to_string_lossy(), &part.canonicalize().unwrap()), "{name}");
+            std::fs::remove_file(&part).unwrap();
+        }
+        let other = root.join("rivers.Prj");
+        std::fs::write(&other, b"part").unwrap();
+        assert!(!names_file(&root.join("roads.shp").to_string_lossy(), &other.canonicalize().unwrap()));
         std::fs::remove_dir_all(root).unwrap();
     }
 
