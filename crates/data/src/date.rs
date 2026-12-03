@@ -372,15 +372,16 @@ fn serial_datetime_as(days: f64, epoch: i64, kind: Serial) -> Option<(DateTime, 
 /// storing a time gives (`part` is the microsecond nearest it, and `off` how far `days` is from
 /// that, in microseconds; `epoch` is the day 1970-01-01 is, counted from the serial's day 0,
 /// negated); `None` when it is none of them, so it held more than a microsecond. First the ways a
-/// program computes one from a whole second or millisecond, each tried at the one nearest `days`
-/// and giving it exactly (from day 65536, 2079, an f64's step passes a microsecond, so the
-/// nearest microsecond can be several from the second meant):
+/// time is stored from a whole second or millisecond, each tried at the one nearest `days` and
+/// giving it exactly (from day 65536, 2079, an f64's step passes a microsecond, so the nearest
+/// microsecond can be several from the second meant):
 /// - the whole days plus the day's fraction, rounded on its own (`DATE() + TIME()`,
 ///   `45000 + s / 86400`);
 /// - the milliseconds since 1970 over a day's, plus the epoch's days
 ///   (`unix_ms / 86400000 + 25569`), which rounds at the size of the days since 1970 first;
 /// - the seconds since 1970 over an hour's, then a day's hours, plus the epoch's days
 ///   (`unix_s / 3600 / 24 + 25569`), which rounds twice on the way;
+/// - the time's decimal text to 15 significant digits, as some programs write a number.
 ///
 /// then, at the microsecond nearest `days`:
 /// - the f64 nearest the time (within half its unit in the last place). A writer storing that
@@ -388,14 +389,18 @@ fn serial_datetime_as(days: f64, epoch: i64, kind: Serial) -> Option<(DateTime, 
 ///   was, and rounds to the same f64, can't be told from it. From day 65536 on every serial is the
 ///   nearest to its microsecond;
 /// - the whole days plus the day's fraction, as above;
-/// - the time's decimal text to 15 significant digits, as some programs write a number (also
-///   tried at the second or millisecond nearest it, which it then reads as). Fifteen digits hold
-///   a day's time only to some microseconds (8.64 µs on day 45000), so the text is read as the
-///   microsecond, second or millisecond whose own text it is: that text holds no finer time, and
-///   the fraction of a microsecond the text's value is off it is the text's precision, not a
-///   time the file holds.
+/// - the time's 15-digit text, as above.
 ///
-/// The last applies only to a [`Serial::Workbook`]: decimal text is how a workbook writes a
+/// Fifteen digits hold a day's time only to some microseconds (8.64 µs on day 45000), so 15-digit
+/// text is read as the second, millisecond or microsecond whose own text it is: that text holds
+/// no finer time, and the fraction of a microsecond the text's value is off it is the text's
+/// precision, not a time the file holds. A whole second or millisecond comes before the f64
+/// nearest a microsecond: when a serial is both a second's or millisecond's text and the f64
+/// nearest a microsecond a few from it, the two readings can't be told apart, and whole seconds
+/// and milliseconds are the likelier in a workbook, so they win; a time stored to the microsecond
+/// within a few microseconds of one may read as it.
+///
+/// The text applies only to a [`Serial::Workbook`]: decimal text is how a workbook writes a
 /// number, not how a binary double is stored. The others are ways any program computes one.
 fn stores_microsecond(days: f64, whole: i64, part: i64, off: f64, epoch: i64, kind: Serial) -> Option<i64> {
     let days_plus = |p: i64| whole as f64 + p as f64 / DAY_US as f64 == days;
@@ -422,6 +427,9 @@ fn stores_microsecond(days: f64, whole: i64, part: i64, off: f64, epoch: i64, ki
     };
     let second = (part + 500_000).div_euclid(1_000_000).checked_mul(1_000_000);
     let milli = (part + 500).div_euclid(1000).checked_mul(1000);
+    // A whole second or millisecond, computed or written as text, before the microsecond: the
+    // likelier in a workbook, where the two can't be told apart (45000.0000115394 is both .997's
+    // text and the f64 nearest .997004, and reads as .997).
     if let Some(p) = [second, milli].into_iter().flatten().find(|&p| days_plus(p) || unix_ms(p) || unix_s(p) || text(p)) {
         return Some(p);
     }
@@ -706,21 +714,93 @@ mod tests {
         }
     }
 
-    /// A binary double (a File Geodatabase's) isn't stored as decimal text, so 15 digits of text
-    /// aren't excused there; a time a program computes (days plus a fraction, Unix seconds over
-    /// an hour and a day's hours), which needn't be the f64 nearest its second, still is.
     /// A serial just below a half microsecond before midnight scales onto the half and then
-    /// rounds up to the next day; the recovered error keeps it on the microsecond nearest it.
+    /// rounds up to the next day; the recovered error keeps it on the microsecond nearest it. The
+    /// next f64 up is past the half and reads as midnight. Neither is the f64 nearest a
+    /// microsecond, so both are said to be rounded.
     #[test]
     fn a_serial_just_below_a_half_microsecond_reads_as_the_nearest() {
-        let days = f64::from_bits(0x3fef_ffff_ffff_3463);
-        let (t, _) = binary_serial_datetime(days, -25_569).unwrap();
-        assert_eq!(t.to_string(), "1899-12-30T23:59:59.999999");
-        // A half microsecond itself, or just above it, still reads as before.
+        let (t, rounded) = binary_serial_datetime(f64::from_bits(0x3fef_ffff_ffff_3463), -25_569).unwrap();
+        assert_eq!((t.to_string(), rounded), ("1899-12-30T23:59:59.999999".to_string(), true));
+        let (t, rounded) = binary_serial_datetime(f64::from_bits(0x3fef_ffff_ffff_3464), -25_569).unwrap();
+        assert_eq!((t.to_string(), rounded), ("1899-12-31T00:00:00".to_string(), true));
+        // Further above the half, as before.
         let (t, _) = binary_serial_datetime(1.0 - 0.4 / DAY_US as f64, -25_569).unwrap();
         assert_eq!(t.to_string(), "1899-12-31T00:00:00");
     }
 
+    /// A workbook serial that is both a millisecond's 15-digit text and the f64 nearest a
+    /// microsecond a few from it reads as the millisecond, the likelier: 45000.0000115394 is .997's
+    /// text and the f64 nearest .997004, and reads as .997. That is the accepted case.
+    #[test]
+    fn a_millisecond_s_text_reads_as_the_millisecond_though_it_is_nearest_a_microsecond() {
+        let serial = 45_000.000_011_539_4;
+        let nearest = ((serial - 45_000.0) * DAY_US as f64).round() as i64;
+        assert_eq!(nearest, 997_004, "the f64 nearest .997004");
+        let (t, rounded) = serial_datetime(serial, -25_569).unwrap();
+        assert_eq!((t.to_string(), rounded), ("2023-03-15T00:00:00.997".to_string(), false));
+    }
+
+    /// A microsecond a program adds to the day reads as that microsecond, though its 15-digit
+    /// text is the nearest millisecond's too: 45000.0000115394 is the text of both .997 and
+    /// .997001, but 45000 + 997001 µs over a day's is a different f64 from that text's.
+    #[test]
+    fn a_microsecond_added_to_the_day_reads_as_itself_beside_a_millisecond_s_text() {
+        let serial = 45_000.0 + 997_001.0 / DAY_US as f64;
+        assert_ne!(serial, 45_000.000_011_539_4);
+        let (t, rounded) = serial_datetime(serial, -25_569).unwrap();
+        assert_eq!((t.to_string(), rounded), ("2023-03-15T00:00:00.997001".to_string(), false));
+    }
+
+    /// A millisecond written as 15 digits reads as that millisecond past day 65536 (2079), where
+    /// the text holds the time only to 86.4 µs on day 100000 and the nearest microsecond is
+    /// several from the millisecond.
+    #[test]
+    fn a_millisecond_s_15_digit_text_reads_as_it_past_2079() {
+        for day in [65_536i64, 100_000, 2_958_465] {
+            let start = serial_datetime(day as f64, -25_569).unwrap().0.micros();
+            for ms in (0..86_400_000i64).step_by(86_400_000 / 997 + 13).chain([1, 999, 86_399_999]) {
+                let n = i128::from(day) * i128::from(DAY_US) + i128::from(ms * 1000);
+                let serial = super::fifteen_digits(n).unwrap();
+                let (t, rounded) = serial_datetime(serial, -25_569).unwrap();
+                assert_eq!(t.micros() - start, ms * 1000, "day {day}, {ms} ms");
+                assert!(!rounded, "day {day}, {ms} ms");
+            }
+        }
+    }
+
+    /// A binary double is said to be rounded when it is neither the f64 nearest the microsecond
+    /// it reads as nor that microsecond added to the day, and only then: below day 65536 (2079)
+    /// an f64's step is under a microsecond, so some doubles are the nearest to no microsecond,
+    /// and those are said. Each is checked against the f64 its microsecond's decimal text gives,
+    /// so the test doesn't rely on the reader's own error terms.
+    #[test]
+    fn a_binary_double_is_said_rounded_only_when_it_is_nearest_no_microsecond() {
+        for day in [20_000i64, 45_000] {
+            let start = binary_serial_datetime(day as f64, -25_569).unwrap().0.micros();
+            let mut d = day as f64 + 0.4;
+            let (mut said, mut quiet) = (0, 0);
+            for _ in 0..2_000 {
+                d = f64::from_bits(d.to_bits() + 1);
+                let (t, rounded) = binary_serial_datetime(d, -25_569).unwrap();
+                let part = t.micros() - start;
+                // A whole millisecond may be one a program computed, not the nearest f64.
+                if part % 1000 == 0 {
+                    continue;
+                }
+                // The f64 nearest the microsecond, and the day plus its fraction as a program adds it.
+                let nearest: f64 = super::serial_text(day, part, DAY_US).parse().unwrap();
+                let added = day as f64 + part as f64 / DAY_US as f64;
+                assert_eq!(rounded, nearest != d && added != d, "day {day}, {d:?} read as {t}");
+                if rounded { said += 1 } else { quiet += 1 }
+            }
+            assert!(said > 0 && quiet > 0, "day {day}: {said} said, {quiet} not");
+        }
+    }
+
+    /// A binary double (a File Geodatabase's) isn't stored as decimal text, so 15 digits of text
+    /// aren't excused there; a time a program computes (days plus a fraction, Unix seconds over
+    /// an hour and a day's hours), which needn't be the f64 nearest its second, still is.
     #[test]
     fn a_binary_serial_is_rounded_unless_a_program_computes_it() {
         for second in [0, 1, 59, 3_600, 86_399] {
@@ -804,6 +884,15 @@ mod tests {
             let (t, rounded) = serial_datetime(fifteen_digit_serial(45_000, second), -25_569).unwrap();
             assert_eq!(t.micros() - day, second * 1_000_000, "second {second}, 15 digits");
             assert!(!rounded, "second {second}, 15 digits");
+        }
+        // Past day 65536 (2079) too, where fewer digits are left for the time of day.
+        for d in [65_536, 100_000] {
+            let start = serial_datetime(d as f64, -25_569).unwrap().0.micros();
+            for second in (0..86_400).step_by(7) {
+                let (t, rounded) = serial_datetime(fifteen_digit_serial(d, second), -25_569).unwrap();
+                assert_eq!(t.micros() - start, second * 1_000_000, "day {d}, second {second}, 15 digits");
+                assert!(!rounded, "day {d}, second {second}, 15 digits");
+            }
         }
         // Whole seconds and milliseconds from 1970 to 2100 as milliseconds since 1970 over a
         // day's, plus 25569: that sum rounds at the size of the days since 1970 first. From day
