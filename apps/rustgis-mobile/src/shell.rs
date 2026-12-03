@@ -927,6 +927,32 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                 Err(error) => settings_saved(Err(error)),
             }
         }));
+        // The data sources (and any setting merged with what is stored) go through `update`, as
+        // on the desktop: laid over what another copy stored, never written whole over it.
+        let updated = reread.clone();
+        services.update_pref = Some(Box::new(move |key: &str, value: &mut dyn FnMut(Option<&str>) -> Option<String>| {
+            use rustgis_engine::prefs::Updated;
+            use rustgis_ui_egui::PrefUpdate;
+            let result = rustgis_engine::prefs::update(key, value);
+            *updated.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            match result {
+                Ok(Updated::Saved(set_aside)) => {
+                    settings_saved(Ok(set_aside));
+                    PrefUpdate::Saved
+                }
+                Ok(Updated::Unchanged) => PrefUpdate::Unchanged,
+                Ok(Updated::Busy) => PrefUpdate::Busy,
+                // Never written over; the window says it (once) and stops trying.
+                Ok(Updated::Newer) => {
+                    log::warn!("{}", rustgis_engine::prefs::newer_notice(key));
+                    PrefUpdate::Refused
+                }
+                Err(error) => {
+                    settings_saved(Err(error));
+                    PrefUpdate::Failed
+                }
+            }
+        }));
         services.retry_prefs = Some(Box::new(move |wait: std::time::Duration| {
             let (results, left) = rustgis_engine::prefs::retry_pending(wait);
             if !results.is_empty() {
@@ -1185,6 +1211,14 @@ mod tests {
         let said = app.session.notices_since(before);
         assert_eq!(said.len(), 1);
         assert!(said[0].text.contains("system's clipboard") && said[0].text.contains("no clipboard"));
+    }
+
+    /// With a settings folder, the data sources are saved through `update_pref`, laid over what
+    /// another copy stored, as on the desktop.
+    #[test]
+    fn the_phone_lays_its_data_sources_over_what_is_stored() {
+        assert!(services(true, None).update_pref.is_some());
+        assert!(services(false, None).update_pref.is_none());
     }
 
     /// A settings save that fails is said once, not on every later save that fails the same way,
