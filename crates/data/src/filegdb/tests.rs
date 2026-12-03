@@ -359,6 +359,26 @@ fn two_tables_with_the_same_unreadable_name_each_say_it() {
     assert!(layers.iter().all(|(_, r)| !r.messages.iter().any(|m| m.contains("couldn't be read"))), "{layers:?}");
 }
 
+/// Two tables whose names read the same once replaced each say what their name lost: notes that
+/// tables share are said once, but not these.
+#[test]
+fn two_tables_whose_names_read_the_same_once_replaced_each_say_it() {
+    let fields = [F::Oid, F::Text("name")];
+    let rows = vec![vec![V::Text(Some("a"))]];
+    let mut files = geodatabase(vec![("Qtab", table(0, &fields, &rows)), ("Rtab", table(0, &fields, &rows))]);
+    for (name, bad) in [(b"Qtab", 0xFF), (b"Rtab", 0xFE)] {
+        let catalog = &mut files[0].1;
+        let at = catalog.windows(4).position(|w| w == name).unwrap();
+        catalog[at] = bad;
+    }
+    let layers = read_files(&files).unwrap();
+    let said = "\u{FFFD}tab: 1 character of its name couldn't be read: replaced or left out";
+    assert_eq!(layers.len(), 2);
+    for (_, report) in &layers {
+        assert!(report.messages.iter().any(|m| m.as_str() == said), "{:?}", report.messages);
+    }
+}
+
 /// A table's name in the system catalog that isn't its encoding is read with it replaced and
 /// said in that table's report; a clean name says nothing.
 #[test]
@@ -418,10 +438,10 @@ fn only_kept_field_names_that_arent_utf16_are_said() {
     assert!(said("name").iter().any(|m| m.as_str() == format!("places: 1 character {notice}: replaced or left out")), "{:?}", said("name"));
 }
 
-/// A coordinate system's WKT that isn't all UTF-16 is said only when the WKT places the layer:
-/// a code (WKID 4326) placing it instead leaves it unread, and nothing is said.
+/// A coordinate system's WKT that isn't all UTF-16 is said, with what placed the layer: the WKT,
+/// or a code (WKID 4326), beside which the WKT is still read for what the code doesn't apply.
 #[test]
-fn a_coordinate_systems_unreadable_wkt_is_said_only_when_it_is_read() {
+fn a_coordinate_systems_unreadable_wkt_is_said_with_what_placed_the_layer() {
     let fields = [F::Oid, F::Shape { z: false, wkt: LONLAT }];
     let rows = vec![vec![V::Blob(polygon(&square(20.0, 20.0, 5.0)))]];
     let notice = "places: 1 character of its coordinate system (WKT) couldn't be read: replaced or left out";
@@ -432,9 +452,22 @@ fn a_coordinate_systems_unreadable_wkt_is_said_only_when_it_is_read() {
     t[at..at + 2].copy_from_slice(&[0x00, 0xD8]);
     let said = |wkid: Option<u32>, t: &[u8]| read_table("places", t, &x, wkid).unwrap().unwrap().1.messages;
     assert!(said(None, &t).iter().any(|m| m.as_str() == notice), "{:?}", said(None, &t));
-    assert!(said(Some(4326), &t).iter().all(|m| !m.contains("couldn't be read")), "{:?}", said(Some(4326), &t));
+    let by_code = format!("{notice}; the layer is placed by its code, and the WKT read only for what the code doesn't apply");
+    let note = said(Some(4326), &t).into_vec().into_iter().find(|m| m.as_str() == by_code);
+    assert_eq!(note.map(|n| n.loss), Some(Some(crate::loss::LossCode::ChangedEncoding)), "{:?}", said(Some(4326), &t));
+    // Its opening bracket made one instead: the WKT can't be read at all, so under the code it's
+    // said that the WKT might have placed the layer otherwise.
+    let mut broken = clean.clone();
+    let at = broken.windows(14).position(|w| w == utf16_bytes("GEOGCS[").as_slice()).unwrap() + 12;
+    broken[at..at + 2].copy_from_slice(&[0x00, 0xD8]);
+    let unread = format!(
+        "{notice}; with them the WKT can't be read, so the layer is placed by its code, and the WKT might have placed it otherwise"
+    );
+    assert!(said(Some(4326), &broken).iter().any(|m| m.as_str() == unread), "{:?}", said(Some(4326), &broken));
     // A clean WKT: nothing said either way.
-    assert!(said(None, &clean).iter().all(|m| !m.contains("couldn't be read")), "{:?}", said(None, &clean));
+    for wkid in [None, Some(4326)] {
+        assert!(said(wkid, &clean).iter().all(|m| !m.contains("couldn't be read")), "{:?}", said(wkid, &clean));
+    }
 }
 
 #[test]
@@ -696,7 +729,7 @@ fn coordinates_that_cant_be_converted_are_said() {
         report
             .messages
             .iter()
-            .any(|m| m.starts_with("one of the features has a place in EPSG:3035 that can't be given in longitude/latitude")),
+            .any(|m| m.starts_with("T: one of the features has a place in EPSG:3035 that can't be given in longitude/latitude")),
         "{report:?}"
     );
     // None of them placed: the system doesn't seem to be theirs, which Define Projection can set.
@@ -708,7 +741,7 @@ fn coordinates_that_cant_be_converted_are_said() {
             .1
             .messages
             .iter()
-            .any(|m| m.starts_with("none of the features has a place") && m.contains("Define Projection can set the right one")),
+            .any(|m| m.starts_with("T: none of the features has a place") && m.contains("Define Projection can set the right one")),
         "{:?}",
         layers[0].1
     );
@@ -1153,7 +1186,7 @@ fn non_finite_coordinates_are_rejected() {
     assert!(
         lossy_report.messages.iter().any(|m| {
             m.loss == Some(crate::loss::LossCode::DroppedGeometry)
-                && m.as_str() == "1 feature had an unreadable or non-finite geometry and is kept without geometry"
+                && m.as_str() == "nonfinite: 1 feature had an unreadable or non-finite geometry and is kept without geometry"
         }),
         "{lossy_report:?}"
     );
@@ -1164,6 +1197,30 @@ fn non_finite_coordinates_are_rejected() {
     assert!(clean_ds.features[0].geometry.is_some());
     assert_eq!(clean_report.skipped, 0);
     assert!(!clean_report.messages.iter().any(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)), "{clean_report:?}");
+}
+
+#[test]
+fn two_tables_that_lose_as_much_each_say_it() {
+    // A point whose coordinates overflow at a scale of 1e-308: kept without geometry, in each of
+    // two tables. Each says it by its own name; notes the tables share are said once.
+    let mut pt = varuint(1);
+    pt.extend(varuint(1000));
+    pt.extend(varuint(2));
+    let lossy = || {
+        let (mut t, x) = table(1, &[F::Oid, F::Shape { z: false, wkt: "" }], &[vec![V::Blob(pt.clone())]]);
+        let pos = t.windows(8).position(|w| w == 1000.0f64.to_le_bytes()).unwrap();
+        t[pos..pos + 8].copy_from_slice(&1e-308f64.to_le_bytes());
+        (t, x)
+    };
+    let layers = read_files(&geodatabase(vec![("First", lossy()), ("Second", lossy())])).unwrap();
+    for (table, (_, report)) in ["First", "Second"].iter().zip(&layers) {
+        let said = format!("{table}: 1 feature had an unreadable or non-finite geometry and is kept without geometry");
+        assert!(report.messages.iter().any(|m| m.as_str() == said), "{:?}", report.messages);
+    }
+    // Clean points: neither says it.
+    let clean = || table(1, &[F::Oid, F::Shape { z: false, wkt: "" }], &[vec![V::Blob(pt.clone())]]);
+    let layers = read_files(&geodatabase(vec![("First", clean()), ("Second", clean())])).unwrap();
+    assert!(layers.iter().all(|(_, r)| !r.messages.iter().any(|m| m.contains("unreadable"))), "{layers:?}");
 }
 
 #[test]

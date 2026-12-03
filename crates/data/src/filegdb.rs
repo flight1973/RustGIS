@@ -145,6 +145,8 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         })
         .unwrap_or_default();
     let mut out = Read::default();
+    // The notes each table read may share with others (of its coordinate system).
+    let mut shared: Vec<Vec<crate::loss::Note>> = Vec::new();
     for (row, table_name, compressed, name_unreadable) in own_tables(listed) {
         if layer.is_some_and(|l| !l.eq_ignore_ascii_case(&table_name)) {
             continue;
@@ -180,12 +182,13 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         // Items that share the table's name but disagree on the code give none: the WKT decides.
         let mut codes = wkids.iter().filter(|(n, _)| n.eq_ignore_ascii_case(&table_name)).map(|&(_, c)| c);
         let wkid = codes.next().filter(|&c| codes.all(|d| d == c));
-        match read_table(&table_name, &t, &x, wkid) {
-            Ok(Some(mut read)) => {
+        match read_table_sharing(&table_name, &t, &x, wkid) {
+            Ok(Some((ds, mut report, sharing))) => {
                 if name_unreadable > 0 {
-                    read.1.messages.insert(0, encoding(&table_name, "its name", name_unreadable));
+                    report.messages.insert(0, encoding(&table_name, "its name", name_unreadable));
                 }
-                out.layers.push(read);
+                out.layers.push((ds, report));
+                shared.push(sharing);
             }
             Ok(None) => {}
             Err(e) => out.unread.push((table_name, e.to_string())),
@@ -198,11 +201,13 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
             (None, None) => DataError::Format(format!("{name}: no feature classes or tables")),
         });
     }
-    // A note several layers share is said once.
+    // A note several layers share ([`read_table_sharing`]) is said once. What one table lost is
+    // said for each, by the table's name: two tables can lose as much (and two names can read the
+    // same once replaced).
     let mut said: Vec<crate::loss::Note> = Vec::new();
-    for (_, report) in &mut out.layers {
-        report.messages.retain(|m| !said.contains(m));
-        said.extend(report.messages.iter().cloned());
+    for ((_, report), sharing) in out.layers.iter_mut().zip(&shared) {
+        report.messages.retain(|m| !(sharing.contains(m) && said.contains(m)));
+        said.extend(sharing.iter().cloned());
     }
     Ok(out)
 }
@@ -304,8 +309,22 @@ fn code_crs(code: Option<u32>) -> Option<(Option<Crs>, Option<Transformer>)> {
     })
 }
 
+/// What a note of characters of `wkt` that couldn't be read adds of what placed the layer: where
+/// the code places it and the WKT still parses, that the WKT is read only for what the code
+/// doesn't apply; where the code places it because the replaced characters break the WKT, that
+/// the WKT might have placed it otherwise; where the WKT places it, nothing.
+pub(crate) fn placed_beside(code: Option<u32>, wkt: Option<&str>) -> &'static str {
+    match (placed_by_code(code, wkt), wkt.is_some_and(crate::raster::wkt::parses)) {
+        (true, true) => "; the layer is placed by its code, and the WKT read only for what the code doesn't apply",
+        (true, false) => {
+            "; with them the WKT can't be read, so the layer is placed by its code, and the WKT might have placed it otherwise"
+        }
+        (false, _) => "",
+    }
+}
+
 /// Whether [`esri_crs`] places data by `code` rather than by reading `wkt`.
-fn placed_by_code(code: Option<u32>, wkt: Option<&str>) -> bool {
+pub(crate) fn placed_by_code(code: Option<u32>, wkt: Option<&str>) -> bool {
     esri_wkt_over_code(code, wkt).is_none() && code_crs(code).is_some()
 }
 
@@ -344,7 +363,15 @@ pub(crate) fn arcgis_codes(reference: &serde_json::Value) -> impl Iterator<Item 
 /// One table as a dataset: `None` for a table with no rows and no fields worth showing. `wkid` is
 /// its coordinate system's code, when the item definitions give one.
 /// Reads a table and its row index, keeping typed attributes and reporting invalid or rounded dates.
+#[cfg(test)]
 fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Option<(Dataset, ReadReport)>> {
+    Ok(read_table_sharing(name, t, x, wkid)?.map(|(ds, report, _)| (ds, report)))
+}
+
+/// [`read_table`], and the notes of its report it may share with other tables: what reading its
+/// coordinate system says, and how multipatches are drawn. Every other note is the table's own,
+/// said by its name.
+fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Option<(Dataset, ReadReport, Vec<crate::loss::Note>)>> {
     let table = Table::parse(t)?;
     let rows = row_offsets(x)?;
     let mut report = ReadReport::default();
@@ -358,13 +385,18 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
     };
     let wkt = table.geometry.as_ref().map(|g| g.wkt.as_str()).filter(|w| !w.is_empty() && !w.starts_with('{'));
     let code = wkid.filter(|_| table.geometry.is_some());
-    // What of the kept geometry field's WKT couldn't be read matters only when the WKT, not the
-    // code, places the layer.
+    // What of the kept geometry field's WKT couldn't be read is said whenever it has WKT: where
+    // the code places the layer, the WKT is still read for the shifts and grids it gives that the
+    // code doesn't apply, which what it lost could hide.
     let wkt_unreadable = table.geometry.as_ref().map_or(0, |g| g.wkt_unreadable);
-    if wkt_unreadable > 0 && wkt.is_some() && !placed_by_code(code, wkt) {
-        report.messages.push(encoding(name, "its coordinate system (WKT)", wkt_unreadable));
+    if wkt_unreadable > 0 && wkt.is_some() {
+        let mut note = encoding(name, "its coordinate system (WKT)", wkt_unreadable);
+        note.text.push_str(placed_beside(code, wkt));
+        report.messages.push(note);
     }
+    let crs_from = report.messages.len();
     let (crs, to_lonlat) = esri_crs(code, wkt, &mut report)?;
+    let mut sharing: Vec<crate::loss::Note> = report.messages.iter().skip(crs_from).cloned().collect();
     // The attribute fields: every field but the geometry, and the object ID first.
     let mut fields: Vec<Field> = Vec::new();
     let mut columns: Vec<usize> = Vec::new();
@@ -520,56 +552,65 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::ChangedRounded,
             format!(
-                "{rounded} serial date values were rounded to the nearest microsecond, in {}",
+                "{name}: {rounded} serial date values were rounded to the nearest microsecond, in {}",
                 crate::io::named_fields(&ds.fields, &rounded_dates)
             ),
         ));
     }
     report.unread_dates = crate::source::unread_dates_note(&ds.fields, &unread_dates);
-    report.messages.extend(report.unread_dates.clone());
+    report.messages.extend(report.unread_dates.clone().map(|n| n.prefixed(name)));
     if curves > 0 {
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::ApproximatedCurve,
-            format!("{curves} curved segments are drawn as straight lines"),
+            format!("{name}: {curves} curved segments are drawn as straight lines"),
         ));
     }
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
-        report.messages.extend(crate::io::beyond_lonlat_note("features", beyond, c));
+        report.messages.extend(crate::io::beyond_lonlat_note("features", beyond, c).map(|n| format!("{name}: {n}")));
     }
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
-        report.messages.extend(crate::io::kept_unplaced_note("features", unprojected, placed == 0, c));
+        report.messages.extend(crate::io::kept_unplaced_note("features", unprojected, placed == 0, c).map(|n| format!("{name}: {n}")));
     }
     if zm {
         // The table declares them for every shape.
+        let from = report.messages.len();
         ds.drop_zm(&mut report, decoded);
+        let dropped: Vec<crate::loss::Note> = report.messages.drain(from..).map(|n| n.prefixed(name)).collect();
+        report.messages.extend(dropped);
     }
     if patches {
-        report.messages.push("3D multipatches are drawn as their footprints, with their lowest and highest Z in z_min and z_max, and the difference in height");
+        let how = crate::loss::Note::from(
+            "3D multipatches are drawn as their footprints, with their lowest and highest Z in z_min and z_max, and the difference in height",
+        );
+        sharing.push(how.clone());
+        report.messages.push(how);
     }
     if no_footprint > 0 {
         report.messages.push(format!(
-            "{no_footprint} multipatches have no footprint (their points don't outline an area: fewer than three, all on one line, or not finite numbers): they are kept without geometry"
+            "{name}: {no_footprint} multipatches have no footprint (their points don't outline an area: fewer than three, all on one line, or not finite numbers): they are kept without geometry"
         ));
     }
     if wall_hulls > 0 {
-        report.messages.push(format!("{wall_hulls} multipatches with no faces seen from above are drawn as the outline of their points"));
+        report
+            .messages
+            .push(format!("{name}: {wall_hulls} multipatches with no faces seen from above are drawn as the outline of their points"));
     }
     if unmerged > 0 {
         report.messages.push(if cfg!(target_arch = "wasm32") {
-            format!("{unmerged} multipatches are drawn as the outline of their points (the desktop app draws their footprints)")
+            format!("{name}: {unmerged} multipatches are drawn as the outline of their points (the desktop app draws their footprints)")
         } else {
-            format!("{unmerged} multipatches whose faces couldn't be merged are drawn as the outline of their points")
+            format!("{name}: {unmerged} multipatches whose faces couldn't be merged are drawn as the outline of their points")
         });
     }
     if bad_geometries > 0 {
         let what = if bad_geometries == 1 {
-            "1 feature had an unreadable or non-finite geometry and is kept without geometry".to_string()
+            format!("{name}: 1 feature had an unreadable or non-finite geometry and is kept without geometry")
         } else {
-            format!("{bad_geometries} features had unreadable or non-finite geometries and are kept without geometry")
+            format!("{name}: {bad_geometries} features had unreadable or non-finite geometries and are kept without geometry")
         };
         report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, what));
     }
-    Ok(Some((ds, report)))
+    Ok(Some((ds, report, sharing)))
 }
 
 // ---------------------------------------------------------------------------------------------
