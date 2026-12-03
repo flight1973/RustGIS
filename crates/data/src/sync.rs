@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// (the ones its reader opens); a GeoJSON file is itself. Only the contents count: a file
 /// copied, touched or moved to another disk with the same bytes is the same file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredFileSync", into = "StoredFileSync")]
 pub struct FileSync {
     /// Each file by its name beside the source (`parcels.dbf`), with its stamp, or `None` for
     /// one that wasn't there, so a `.prj` added since counts as a change too.
@@ -17,11 +18,38 @@ pub struct FileSync {
     /// (#1958); set on a Shapefile's record only, so another's is saved as before. A record
     /// without it, from an older RustGIS, looked for a `.shx` and `.prj` in lower case alone, so
     /// one it recorded missing may have been there in another case: that alone isn't a change.
-    /// An older RustGIS reading a project says the key is unknown and leaves it out, and a record
-    /// it saves again without it is compared as one of its own, excusing those parts, which is
-    /// what it is then.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// It is saved as one more entry of `files`, [`EVERY_SPELLING`] recorded missing, which an
+    /// older RustGIS keeps as it is and skips: no part has that name, and a part recorded missing
+    /// that isn't there is no change. So a project an older RustGIS saves again keeps it.
     pub every_spelling: bool,
+}
+
+/// The name of the entry that marks a record made looking for every spelling
+/// ([`FileSync::every_spelling`]): with a `/`, no file beside the source has it.
+const EVERY_SPELLING: &str = "./every spelling";
+
+/// A [`FileSync`] as it is saved: its mark kept among its files ([`EVERY_SPELLING`]).
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredFileSync {
+    files: Vec<(String, Option<FileStamp>)>,
+}
+
+impl From<StoredFileSync> for FileSync {
+    fn from(stored: StoredFileSync) -> Self {
+        let every_spelling = stored.files.iter().any(|(n, _)| n == EVERY_SPELLING);
+        let files = stored.files.into_iter().filter(|(n, _)| n != EVERY_SPELLING).collect();
+        FileSync { files, every_spelling }
+    }
+}
+
+impl From<FileSync> for StoredFileSync {
+    fn from(sync: FileSync) -> Self {
+        let mut files = sync.files;
+        if sync.every_spelling {
+            files.push((EVERY_SPELLING.to_string(), None));
+        }
+        StoredFileSync { files }
+    }
 }
 
 /// One file as it was.
@@ -746,7 +774,7 @@ mod tests {
             every_spelling: true,
         };
         let text = serde_json::to_string(&sync).unwrap();
-        assert_eq!(text, r#"{"files":[["a.shp",{"len":2,"sha256":"ab"}],["a.prj",null]],"every_spelling":true}"#);
+        assert_eq!(text, r#"{"files":[["a.shp",{"len":2,"sha256":"ab"}],["a.prj",null],["./every spelling",null]]}"#);
         assert_eq!(serde_json::from_str::<FileSync>(&text).unwrap(), sync);
         // A record from an older RustGIS has no mark: it reads, and is saved again, without one.
         let old = r#"{"files":[["a.shp",{"len":2,"sha256":"ab"}],["a.prj",null]]}"#;
@@ -759,7 +787,7 @@ mod tests {
         std::fs::write(dir.path().join("b.shp"), "x").unwrap();
         let geojson = FileSync::read(&dir.path().join("a.geojson")).unwrap();
         assert!(!geojson.every_spelling);
-        assert!(!serde_json::to_string(&geojson).unwrap().contains("every_spelling"));
+        assert!(!serde_json::to_string(&geojson).unwrap().contains("every spelling"));
         assert!(FileSync::read(&dir.path().join("b.shp")).unwrap().every_spelling);
     }
 }
