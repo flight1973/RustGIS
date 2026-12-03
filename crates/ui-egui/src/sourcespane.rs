@@ -359,7 +359,15 @@ pub fn retry_prefs(app: &mut RustGisApp) -> Option<std::time::Duration> {
     if !state.due(now) {
         return state.wait(now);
     }
-    if retry(std::time::Duration::ZERO).is_some() {
+    let left = retry(std::time::Duration::ZERO).is_some();
+    // A change dropped because another copy saved the setting meanwhile: what the window keeps of
+    // it is read again, so it isn't written back later.
+    let overtaken = app.services.overtaken_prefs.as_ref().map(|take| take()).unwrap_or_default();
+    if !overtaken.is_empty() {
+        app.reload_prefs(&overtaken);
+    }
+    let state = &mut app.ui.sources.prefs_retry;
+    if left {
         state.failed(now, std::time::Duration::from_millis(250), std::time::Duration::from_secs(5));
         state.wait(now)
     } else {
@@ -843,6 +851,47 @@ mod tests {
         save(&mut app);
         assert!(retry_in(&app).is_some(), "left to save");
         assert!(wakes(&mut app), "its retry asked for");
+    }
+
+    /// Single settings whose change here was dropped, as another copy saved them meanwhile, are
+    /// read again into what the window keeps, so a later save doesn't write the dropped value
+    /// back; the connections, never dropped, are left as they are.
+    #[test]
+    fn settings_another_copy_saved_are_read_again() {
+        use std::sync::{Arc, Mutex};
+        let store: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+        let dropped: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (load, take) = (store.clone(), dropped.clone());
+        let services = crate::Services {
+            load_pref: Some(Box::new(move |key| load.lock().unwrap().get(key).cloned())),
+            retry_prefs: Some(Box::new(|_| None)),
+            overtaken_prefs: Some(Box::new(move || std::mem::take(&mut *take.lock().unwrap()))),
+            ..Default::default()
+        };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        assert!(app.ui.ask_layers);
+        // Another copy saved these since; the change made here to them was dropped.
+        let theirs =
+            serde_json::json!({"connections": [{"id": "c1", "name": "Theirs", "kind": "wms", "address": "https://theirs.example/wms"}]});
+        store.lock().unwrap().extend([
+            (rustgis_engine::connections::PREF.to_string(), theirs.to_string()),
+            ("ask_file_layers".to_string(), "off".to_string()),
+            ("sharp_tiles".to_string(), "off".to_string()),
+        ]);
+        // Nothing dropped: nothing read again.
+        retry_prefs(&mut app);
+        assert!(app.ui.ask_layers && app.ui.sharp_tiles);
+        let generation = app.session.connections.generation;
+        dropped.lock().unwrap().extend([
+            "ask_file_layers".to_string(),
+            "sharp_tiles".to_string(),
+            rustgis_engine::connections::PREF.to_string(),
+        ]);
+        app.ui.sources.prefs_retry.at = None;
+        retry_prefs(&mut app);
+        assert!(!app.ui.ask_layers && !app.ui.sharp_tiles, "read again");
+        assert_eq!(app.session.connections.generation, generation, "the connections aren't read again");
+        assert!(!app.session.connections.connections.iter().any(|c| c.name == "Theirs"));
     }
 
     /// A data sources save that finds another copy saving is tried again after a quarter second,

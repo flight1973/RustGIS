@@ -627,6 +627,10 @@ pub struct Services {
     /// a little as the app closes); whether any is still left. `None` where nothing is ever
     /// left (the browser).
     pub retry_prefs: Option<Box<dyn Fn(std::time::Duration) -> Option<PrefsLeft>>>,
+    /// The keys whose change `retry_prefs` dropped since the last call, as another copy of the
+    /// app saved them meanwhile: what the window keeps of them is read again
+    /// ([`RustGisApp::reload_prefs`]). `None` where none is ever dropped (the browser).
+    pub overtaken_prefs: Option<Box<dyn Fn() -> Vec<String>>>,
     /// The system's secret store (see `docs/architecture.md` › Secrets): the desktop's keychain.
     /// `None` in the browser and on the command line, where secrets last for the session only.
     pub secrets: Option<std::sync::Arc<dyn rustgis_engine::data::secrets::SecretStore>>,
@@ -3318,8 +3322,91 @@ impl RustGisApp {
         })
     }
 
+    /// Reads again the settings `keys` the window keeps in memory from the preferences, after a
+    /// change made here was dropped because another copy of the app saved them meanwhile
+    /// (`Services::overtaken_prefs`), so what the window shows and saves next is that copy's:
+    /// the single values the engine drops (`rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN`), with
+    /// what changing each does (the language's fonts, sharp tiles redrawn, grids got) but no save.
+    pub(crate) fn reload_prefs(&mut self, keys: &[String]) {
+        let load = |app: &Self, key: &str| app.services.load_pref.as_ref().and_then(|load| load(key));
+        let mut look = false;
+        for key in keys {
+            match key.as_str() {
+                // Once for both, and without saying again an interface scale held at start.
+                "theme" | "dark" | "dark_fallback" | "ui_scale" => look = true,
+                "language" => {
+                    if let Some(lang) = load(self, key) {
+                        self.ui.language = lang;
+                        self.language_changed();
+                    }
+                }
+                "start_project" => {
+                    self.ui.start_with = load(self, key).map_or(StartWith::Sample, |v| StartWith::from_pref(&v));
+                    // A shell without file paths (the web app) can't open a file at start.
+                    if self.ui.start_with.opens_a_file() && !self.opens_files() {
+                        self.ui.start_with = StartWith::Sample;
+                    }
+                }
+                "last_project" => self.ui.last_project = load(self, key).filter(|p| !p.trim().is_empty()),
+                "ask_file_layers" => self.ui.ask_layers = load(self, key).is_none_or(|v| v != "off"),
+                "download_datum_grids" => {
+                    self.ui.download_grids = load(self, key).is_some_and(|v| v == "on");
+                    self.datum_grids_changed();
+                }
+                "sharp_tiles" => {
+                    self.ui.sharp_tiles = load(self, key).is_none_or(|v| v != "off");
+                    self.sharp_tiles_changed();
+                }
+                "start_projection" => {
+                    if let Some(p) = load(self, key).and_then(|code| rustgis_engine::map::Projection::from_code(&code).ok()) {
+                        self.ui.start_projection = p.code();
+                    }
+                }
+                "start_extent" => self.ui.start_extent = load(self, key).and_then(|v| parse_extent(&v)),
+                _ => {}
+            }
+        }
+        if look {
+            self.take_saved_look_with(false);
+        }
+    }
+
+    /// What a new interface language needs: the fonts for its scripts asked again (those that
+    /// failed too) and the map drawn in it.
+    fn language_changed(&mut self) {
+        let failed_fonts = std::mem::take(&mut self.fonts_failed);
+        self.language_coverage = None;
+        self.other_scripts_handled.clear();
+        self.fonts_requested
+            .retain(|n| n.strip_prefix("download-").is_none_or(|script| !failed_fonts.contains(&format!("script-{script}"))));
+        self.retry_data_fonts(&failed_fonts);
+        self.map.invalidate();
+    }
+
+    /// Datum grid downloads switched as `ui.download_grids` says; turned on, the grids the
+    /// systems in use already lack are got now, not only those a note says later.
+    fn datum_grids_changed(&mut self) {
+        rustgis_engine::grids::set_enabled(self.ui.download_grids);
+        if self.ui.download_grids {
+            self.session.want_grids_in_use();
+        }
+    }
+
+    /// Raster tiles as sharp as `ui.sharp_tiles` says: the map and an open layout page are drawn
+    /// again with tiles at the new detail.
+    fn sharp_tiles_changed(&mut self) {
+        rustgis_engine::render::rustgis_tiles::template::set_sharp(self.ui.sharp_tiles);
+        self.map.invalidate();
+        self.layout.redraw();
+    }
+
     /// A saved theme name wins; one that no longer loads follows the system.
     fn take_saved_look(&mut self) {
+        self.take_saved_look_with(true);
+    }
+
+    /// [`Self::take_saved_look`]; `say_held_scale` says an interface scale held to its range.
+    fn take_saved_look_with(&mut self, say_held_scale: bool) {
         let pref = |app: &Self, key: &str| -> Option<String> {
             app.services.load_pref.as_ref().and_then(|load| load(key)).filter(|v| !v.is_empty())
         };
@@ -3345,7 +3432,7 @@ impl RustGisApp {
         let saved = pref(self, "ui_scale");
         let scale = saved.as_deref().and_then(|v| v.parse::<f32>().ok());
         self.ui.interface_scale = scale.map_or(1.0, theme::clamp_scale);
-        if saved.is_some() && scale.is_none_or(|factor| factor != self.ui.interface_scale) {
+        if say_held_scale && saved.is_some() && scale.is_none_or(|factor| factor != self.ui.interface_scale) {
             i18n::set_current(self.chosen_lang());
             self.session.notify(
                 i18n::fmt("Interface scale held to {percent}%", &[("percent", &format!("{:.0}", self.ui.interface_scale * 100.0))]),
@@ -4524,14 +4611,8 @@ impl RustGisApp {
                     return Err(format!("unknown language '{code}'"));
                 }
                 self.ui.language = code.to_ascii_lowercase();
-                let failed_fonts = std::mem::take(&mut self.fonts_failed);
-                self.language_coverage = None;
-                self.other_scripts_handled.clear();
-                self.fonts_requested
-                    .retain(|n| n.strip_prefix("download-").is_none_or(|script| !failed_fonts.contains(&format!("script-{script}"))));
-                self.retry_data_fonts(&failed_fonts);
+                self.language_changed();
                 self.save_pref("language", &self.ui.language);
-                self.map.invalidate();
             }
             "ui.worldview" => {
                 // `detail` alone (a missing or null worldview) keeps the worldview; no parameters at
@@ -4597,12 +4678,7 @@ impl RustGisApp {
                     None | Some(Value::Null) => !self.ui.download_grids,
                     Some(v) => v.as_bool().ok_or("on must be true or false")?,
                 };
-                rustgis_engine::grids::set_enabled(self.ui.download_grids);
-                // Turned on: the grids the systems in use already lack are got now, not only those
-                // a note says later.
-                if self.ui.download_grids {
-                    self.session.want_grids_in_use();
-                }
+                self.datum_grids_changed();
                 if let Some(save) = &self.services.save_pref {
                     save("download_datum_grids", if self.ui.download_grids { "on" } else { "off" });
                 }
@@ -4615,13 +4691,10 @@ impl RustGisApp {
                     None | Some(Value::Null) => !self.ui.sharp_tiles,
                     Some(v) => v.as_bool().ok_or("on must be true or false")?,
                 };
-                rustgis_engine::render::rustgis_tiles::template::set_sharp(self.ui.sharp_tiles);
                 if let Some(save) = &self.services.save_pref {
                     save("sharp_tiles", if self.ui.sharp_tiles { "on" } else { "off" });
                 }
-                // The map and an open layout page are drawn again with tiles at the new detail.
-                self.map.invalidate();
-                self.layout.redraw();
+                self.sharp_tiles_changed();
                 return Ok(json!({"on": self.ui.sharp_tiles}));
             }
             "ui.recover" => return autosave::recover(self, p),

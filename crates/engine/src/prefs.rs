@@ -70,13 +70,24 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
     let mut refused = REFUSED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     pending.remove(&id);
     refused.remove(&id);
+    let mut bases = BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // Written, refused or failing here, it is no longer a retry that failed.
     if done != Ok(Updated::Busy) {
         FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+        bases.remove(&id);
     }
     match done {
-        // Left to save: tried again once the other copy lets go of the lock.
+        // Left to save: tried again once the other copy lets go of the lock. What the file holds
+        // for the key now, read without the lock (a write replaces it whole), is what this change
+        // was made over: a retry that finds something else there, another copy's later save,
+        // keeps that. Read at each change left, so one made here after the other copy's save is
+        // over that save. A file that can't be read gives none: the retry checks nothing, as before.
+        // Only a single value ([`DROPPED_WHEN_OVERTAKEN`]) is checked so.
         Ok(Updated::Busy) => {
+            match stored_value(path, key).filter(|_| DROPPED_WHEN_OVERTAKEN.contains(&key)) {
+                Some(base) => bases.insert(id.clone(), base),
+                None => bases.remove(&id),
+            };
             pending.insert(id, value.to_string());
         }
         // Saved: a refusal of the key said before is over, and is said again if one comes back.
@@ -124,8 +135,63 @@ fn unlocked_once_in(path: &Path) -> Option<String> {
     (!std::mem::replace(said, true)).then(|| why.clone())
 }
 
-/// Values left to save whose last retry failed, said once until one is saved.
-static FAILED: Mutex<std::collections::BTreeSet<(PathBuf, String)>> = Mutex::new(std::collections::BTreeSet::new());
+/// Values left to save whose last retry failed, with the error said: an error is said again
+/// only when it changes (a sync failing after the file was replaced, after a read failure).
+static FAILED: Mutex<std::collections::BTreeMap<(PathBuf, String), String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The settings a change left to save is dropped for, when another copy of RustGIS saved them
+/// since ([`Retried::Overtaken`]): single values the window reads back when one is dropped
+/// (`RustGisApp::reload_prefs`). A setting saved whole from a collection the window holds (the
+/// connections, layout arrangements, recent coordinate systems, raster defaults, extensions, the
+/// Assistant's settings) isn't here: dropping it would leave the window's copy to be saved over
+/// the other copy's later anyway, and keeping both needs a merge like the data sources', so a
+/// retry writes it as before.
+pub const DROPPED_WHEN_OVERTAKEN: &[&str] = &[
+    "theme",
+    "dark",
+    "dark_fallback",
+    "ui_scale",
+    "language",
+    "start_project",
+    "last_project",
+    "start_projection",
+    "start_extent",
+    "ask_file_layers",
+    "download_datum_grids",
+    "sharp_tiles",
+];
+
+/// What the file held for each key left to save when the change was left ([`write_in`]): none
+/// for a key that wasn't there. A key with no entry was left while the file couldn't be read.
+static BASES: Mutex<std::collections::BTreeMap<(PathBuf, String), Option<Value>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Keys left to save that another copy of RustGIS saved since, so they were dropped and the
+/// other copy's value kept ([`take_overtaken`]).
+static OVERTAKEN: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// What the preferences at `path` hold for `key`, read without the lock: `Some(None)` when the
+/// key isn't there (or there is no file yet); none when the file can't be read or parsed.
+fn stored_value(path: &Path, key: &str) -> Option<Option<Value>> {
+    match std::fs::read(path) {
+        Ok(bytes) => parse_preferences(&bytes).ok().map(|map| map.get(key).cloned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// The keys whose change left to save here was dropped since the last call, as another copy of
+/// RustGIS saved them meanwhile ([`Retried::Overtaken`]): what the app keeps of them in memory
+/// is read again from the preferences, so a later save doesn't write the dropped value back.
+pub fn take_overtaken() -> Vec<String> {
+    rustgis_data::dirs::config_dir().map(|dir| take_overtaken_in(&dir.join(FILE))).unwrap_or_default()
+}
+
+fn take_overtaken_in(path: &Path) -> Vec<String> {
+    let mut overtaken = OVERTAKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *overtaken).into_iter().partition(|(p, _)| p == path);
+    *overtaken = rest;
+    mine.into_iter().map(|(_, key)| key).collect()
+}
 
 /// Keys whose refusal ([`newer_notice`]) has been said, so each is said once a session.
 static SAID_NEWER: Mutex<std::collections::BTreeSet<(PathBuf, String)>> = Mutex::new(std::collections::BTreeSet::new());
@@ -158,9 +224,29 @@ fn newer_notice_once_in(path: &Path, key: &str) -> Option<String> {
 /// Writes again what [`write`] left to save. `wait` bounds how long it waits for another copy
 /// to let go of the lock: zero on the UI thread (it never waits there), a second or two at exit.
 /// Returns what each write tried came to (to report), and whether any is still left.
-pub fn retry_pending(wait: std::time::Duration) -> (Vec<Result<Option<PathBuf>, String>>, Option<Left>) {
+pub fn retry_pending(wait: std::time::Duration) -> (Vec<Retried>, Option<Left>) {
     let (said, left) = retry_pending_in(None, wait);
     (said, left.then(left_why))
+}
+
+/// What a write [`retry_pending`] tried came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Retried {
+    /// Saved; where a malformed file was set aside, if one was.
+    Saved(Option<PathBuf>),
+    /// Not saved, and why: a write that failed (still left, said again only when the error
+    /// changes) or a newer RustGIS's setting (refused for good).
+    Failed(String),
+    /// Not saved, as another copy of RustGIS saved this key since the change was made here: that
+    /// copy's value is kept and this one dropped ([`take_overtaken`]).
+    Overtaken(String),
+}
+
+impl Retried {
+    /// Whether it is a [`Retried::Failed`].
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Retried::Failed(_))
+    }
 }
 
 /// Why values are still left to save after [`retry_pending`].
@@ -176,11 +262,11 @@ pub enum Left {
 fn left_why() -> Left {
     let pending = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let failed = FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !pending.is_empty() && pending.keys().all(|id| failed.contains(id)) { Left::Failed } else { Left::Busy }
+    if !pending.is_empty() && pending.keys().all(|id| failed.contains_key(id)) { Left::Failed } else { Left::Busy }
 }
 
 /// [`retry_pending`], of the file at `only` alone when given (a test folder in tests).
-fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Result<Option<PathBuf>, String>>, bool) {
+fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retried>, bool) {
     let todo = || -> Vec<((PathBuf, String), String)> {
         let pending = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         pending.iter().filter(|((path, _), _)| only.is_none_or(|o| o == path)).map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -198,29 +284,61 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Resu
             // written meanwhile is never put back with an older one.
             let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             for ((path, key), value) in todo() {
-                let done = update_file(&path, &key, |_| Some(value.clone()));
+                let id = (path.clone(), key.clone());
+                let base = BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
+                let mut overtaken = false;
+                let done = update_file_raw(
+                    &path,
+                    &key,
+                    |held| {
+                        // Another copy saved the key since the change was made here: what the
+                        // file holds now (it parses) isn't what it held then, nor this value.
+                        if let (Some(base), Some(now)) = (&base, held)
+                            && DROPPED_WHEN_OVERTAKEN.contains(&key.as_str())
+                            && now != base.as_ref()
+                            && now != Some(&Value::String(value.clone()))
+                        {
+                            overtaken = true;
+                            return None;
+                        }
+                        Some(value.clone())
+                    },
+                    sync_directory,
+                );
                 if done == Ok(Updated::Busy) {
                     busy = true;
                     break;
                 }
-                let id = (path.clone(), key.clone());
-                // Saved or refused, it is no longer left to save; an error leaves it, to try again.
+                // Saved, refused or dropped, it is no longer left to save; an error leaves it, to
+                // try again.
                 if done.is_ok() {
                     PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+                    BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
                 }
                 match done {
+                    // Another copy's later save of the key is kept: this change is dropped, said,
+                    // and kept for the app to read the key again.
+                    Ok(Updated::Unchanged) if overtaken => {
+                        // Logged too, as a drop in the pass at exit has no window left to say it.
+                        log::warn!("the setting {key} changed here isn't saved: another copy of RustGIS saved it since");
+                        FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+                        OVERTAKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(id);
+                        said.push(Retried::Overtaken(key));
+                    }
                     // Refused once, it isn't tried again (not on the next pass at exit either),
                     // and is said once.
                     Ok(Updated::Newer) => {
                         REFUSED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, value);
                         if let Some(notice) = newer_notice_once_in(&path, &key) {
-                            said.push(Err(notice));
+                            said.push(Retried::Failed(notice));
                         }
                     }
-                    // A failure is said once while the value stays left, not at each retry.
+                    // A failure is said while the value stays left, again only when it changes.
                     Err(error) => {
-                        if FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id) {
-                            said.push(Err(error));
+                        let mut failed = FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if failed.get(&id) != Some(&error) {
+                            failed.insert(id, error.clone());
+                            said.push(Retried::Failed(error));
                         }
                     }
                     Ok(done) => {
@@ -228,7 +346,7 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Resu
                         if matches!(done, Updated::Saved(_)) {
                             SAID_NEWER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
                         }
-                        said.push(Ok(match done {
+                        said.push(Retried::Saved(match done {
                             Updated::Saved(set_aside) => set_aside,
                             _ => None,
                         }));
@@ -296,6 +414,17 @@ fn update_file_with(
     value: impl FnOnce(Option<&str>) -> Option<String>,
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<Updated, String> {
+    update_file_raw(path, key, |held| value(held.flatten().and_then(Value::as_str)), sync)
+}
+
+/// [`update_file_with`], `value` given what the file holds under `key` as it is stored
+/// ([`write_raw`]).
+fn update_file_raw(
+    path: &Path,
+    key: &str,
+    value: impl FnOnce(Option<Option<&Value>>) -> Option<String>,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Updated, String> {
     let (_held, unlocked) = match lock(path)? {
         Locked::Busy => return Ok(Updated::Busy),
         Locked::Held(held) => (Some(held), None),
@@ -304,14 +433,15 @@ fn update_file_with(
     // The sync runs only once the file was replaced, so it tells a replaced file apart from a
     // write that didn't happen, whatever the sync itself comes to.
     let mut replaced = false;
-    let done = write_with(path, key, value, std::fs::read(path), |p| {
+    let done = write_raw(path, key, value, std::fs::read(path), |p| {
         replaced = true;
         sync(p)
     });
     // Replaced without the lock (some network folders, a lock file that isn't a regular file of
     // this user's or can't be opened), as before the lock: logged once a session for each
-    // settings file, as every save would log it again, and kept for the app to say once ([`unlocked_once`]), as two copies
-    // saving at once can then write over each other. A write that didn't happen says nothing.
+    // settings file, as every save would log it again, and kept for the app to say once
+    // ([`unlocked_once`]), as two copies saving at once can then write over each other. A write
+    // that didn't happen says nothing.
     if let (Some(why), true) = (unlocked, replaced) {
         let mut unlocked = UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let std::collections::btree_map::Entry::Vacant(entry) = unlocked.entry(path.to_path_buf()) {
@@ -414,10 +544,25 @@ fn write_at_with_bytes(
 
 /// [`write_at_with_bytes`] with the value made from the one stored under `key` in `bytes` (none
 /// to leave it as it is).
+#[cfg(test)]
 fn write_with(
     path: &Path,
     key: &str,
     value: impl FnOnce(Option<&str>) -> Option<String>,
+    bytes: std::io::Result<Vec<u8>>,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Updated, String> {
+    write_raw(path, key, |held| value(held.flatten().and_then(Value::as_str)), bytes, sync)
+}
+
+/// [`write_with`], `value` given what `bytes` hold under `key` as it is stored: `Some(None)`
+/// when the key isn't there (or there is no file), none when the file doesn't parse (it is set
+/// aside and a new one started). A key holding text is the only kind a value replaces; one
+/// holding an object or a list is a newer RustGIS's, refused before `value` is asked.
+fn write_raw(
+    path: &Path,
+    key: &str,
+    value: impl FnOnce(Option<Option<&Value>>) -> Option<String>,
     bytes: std::io::Result<Vec<u8>>,
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<Updated, String> {
@@ -431,12 +576,11 @@ fn write_with(
     };
     // A newer RustGIS's setting this version can't read (an object or a list) is never written
     // over. A null, true or false, or a number was never a newer form: written over, as before.
-    let stored = match map.get(key) {
-        Some(Value::String(text)) => Some(text.as_str()),
-        Some(Value::Object(_) | Value::Array(_)) => return Ok(Updated::Newer),
-        _ => None,
-    };
-    let Some(value) = value(stored) else { return Ok(Updated::Unchanged) };
+    if matches!(map.get(key), Some(Value::Object(_) | Value::Array(_))) {
+        return Ok(Updated::Newer);
+    }
+    let held = malformed.is_none().then(|| map.get(key));
+    let Some(value) = value(held) else { return Ok(Updated::Unchanged) };
     let set_aside = match malformed {
         Some(bytes) => Some(set_aside(path, &bytes)?),
         None => None,
@@ -792,7 +936,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
-        assert!(said.iter().any(Result::is_err) && left, "{said:?}");
+        assert!(said.iter().any(Retried::is_failed) && left, "{said:?}");
         assert_eq!(pending_in(&path, "theme").as_deref(), Some("dark"));
         // Failing again: still left, and not said again.
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
@@ -800,7 +944,7 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, kept).unwrap();
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
-        assert!(said.iter().all(Result::is_ok) && !left, "{said:?}");
+        assert!(said.iter().all(|r| matches!(r, Retried::Saved(_))) && !left, "{said:?}");
         assert_eq!(read_at(&path).unwrap().get("theme").and_then(Value::as_str), Some("dark"));
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
@@ -830,11 +974,11 @@ mod tests {
             (said, left)
         };
         let (said, left) = fail_once(&path);
-        assert!(said.iter().any(Result::is_err) && left, "{said:?}");
+        assert!(said.iter().any(Retried::is_failed) && left, "{said:?}");
         assert_eq!(write_in(&path, "theme", "light").unwrap(), Updated::Saved(None));
-        assert!(!FAILED.lock().unwrap().contains(&(path.clone(), "theme".to_string())));
+        assert!(!FAILED.lock().unwrap().contains_key(&(path.clone(), "theme".to_string())));
         let (said, _) = fail_once(&path);
-        assert!(said.iter().any(Result::is_err), "said again after a direct write: {said:?}");
+        assert!(said.iter().any(Retried::is_failed), "said again after a direct write: {said:?}");
         forget_values(&path);
 
         // The lock file's place taken by a folder: the save goes on without the lock.
@@ -847,12 +991,153 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A change left to save while another copy saves is dropped when that copy saved the same
+    /// key since: its value stays, the drop is said and kept for the app to read the key again.
+    /// A change made here after that copy's save is written over it, as is one retried with no
+    /// other writer; a file that doesn't parse when the change is left or at the retry is no sign
+    /// of another copy's save; and values that aren't text count as saved values (#1962).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_change_another_copy_saved_over_since_is_dropped_and_said() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-overtaken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        forget_values(&path);
+        let _ = logged();
+        let retry = |path: &Path| retry_pending_in(Some(path), std::time::Duration::ZERO);
+        let theme = |path: &Path| read_at(path).unwrap().get("theme").cloned();
+        // The race: left here over "light"; the other copy, holding the lock, saves "blue".
+        std::fs::write(&path, r#"{"theme":"light","size":"1"}"#).unwrap();
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "dark").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "size", "2").unwrap(), Updated::Busy);
+        std::fs::write(&path, r#"{"theme":"blue","size":"1"}"#).unwrap();
+        drop(held);
+        let (said, left) = retry(&path);
+        assert!(!left, "{said:?}");
+        assert!(said.contains(&Retried::Overtaken("theme".into())), "{said:?}");
+        assert!(logged().iter().any(|l| l.contains("setting theme changed here isn't saved")), "logged, for the pass at exit");
+        assert_eq!(theme(&path), Some(Value::from("blue")), "the other copy's later value stays");
+        assert_eq!(read_at(&path).unwrap().get("size").and_then(Value::as_str), Some("2"), "a key it didn't save is written");
+        assert_eq!(pending_in(&path, "theme"), None, "read as what is stored");
+        assert_eq!(take_overtaken_in(&path), ["theme"]);
+        assert!(take_overtaken_in(&path).is_empty());
+        // A change made here after the other copy's save is over that save: written.
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "dark").unwrap(), Updated::Busy);
+        std::fs::write(&path, r#"{"theme":"green"}"#).unwrap();
+        assert_eq!(write_in(&path, "theme", "darker").unwrap(), Updated::Busy);
+        drop(held);
+        let (said, left) = retry(&path);
+        assert!(!left && said.iter().all(|r| matches!(r, Retried::Saved(_))), "{said:?}");
+        assert_eq!(theme(&path), Some(Value::from("darker")));
+        // With no other writer, a retry writes.
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "red").unwrap(), Updated::Busy);
+        drop(held);
+        let (said, _) = retry(&path);
+        assert_eq!(said, [Retried::Saved(None)]);
+        assert_eq!(theme(&path), Some(Value::from("red")));
+        // The file doesn't parse at the retry: no sign of another copy; written, the file set aside.
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "x").unwrap(), Updated::Busy);
+        std::fs::write(&path, "not json").unwrap();
+        drop(held);
+        let (said, _) = retry(&path);
+        assert!(matches!(said.as_slice(), [Retried::Saved(Some(_))]), "{said:?}");
+        assert_eq!(theme(&path), Some(Value::from("x")));
+        // Nor when the change is left: written over what is there then, as before.
+        std::fs::write(&path, "not json either").unwrap();
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "y").unwrap(), Updated::Busy);
+        std::fs::write(&path, r#"{"theme":"z"}"#).unwrap();
+        drop(held);
+        let (said, _) = retry(&path);
+        assert_eq!(said, [Retried::Saved(None)]);
+        assert_eq!(theme(&path), Some(Value::from("y")));
+        // A value that isn't text, true turned false by the other copy: its save is kept.
+        std::fs::write(&path, r#"{"dark":true}"#).unwrap();
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "dark", "auto").unwrap(), Updated::Busy);
+        std::fs::write(&path, r#"{"dark":false}"#).unwrap();
+        drop(held);
+        let (said, _) = retry(&path);
+        assert_eq!(said, [Retried::Overtaken("dark".into())]);
+        assert_eq!(read_at(&path).unwrap().get("dark"), Some(&Value::Bool(false)));
+        assert_eq!(take_overtaken_in(&path), ["dark"]);
+        // A setting saved whole from what the window holds (connections) isn't dropped: retried
+        // as before, written over the other copy's.
+        std::fs::write(&path, r#"{"connections":"ours then"}"#).unwrap();
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "connections", "ours").unwrap(), Updated::Busy);
+        std::fs::write(&path, r#"{"connections":"theirs"}"#).unwrap();
+        drop(held);
+        let (said, _) = retry(&path);
+        assert_eq!(said, [Retried::Saved(None)]);
+        assert_eq!(read_at(&path).unwrap().get("connections").and_then(Value::as_str), Some("ours"));
+        assert!(take_overtaken_in(&path).is_empty());
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A retry that fails is said again when its error changes, not when it is the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_retry_error_is_said_again_when_it_changes() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-changed-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        forget_values(&path);
+        std::fs::write(&path, "{}").unwrap();
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "dark").unwrap(), Updated::Busy);
+        drop(held);
+        let id = (path.clone(), "theme".to_string());
+        FAILED.lock().unwrap().insert(id.clone(), "an earlier error".into());
+        // A folder in the file's place: an error other than the one said.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
+        assert!(left && said.iter().any(Retried::is_failed), "said: it changed: {said:?}");
+        let (said, _) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
+        assert!(said.is_empty(), "the same again: not said: {said:?}");
+        std::fs::remove_dir(&path).unwrap();
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What this process logged at warning level or worse since the first call.
+    fn logged() -> Vec<String> {
+        struct Capture;
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        impl log::Log for Capture {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::Level::Warn
+            }
+            fn log(&self, record: &log::Record) {
+                if self.enabled(record.metadata()) {
+                    LINES.lock().unwrap_or_else(|p| p.into_inner()).push(record.args().to_string());
+                }
+            }
+            fn flush(&self) {}
+        }
+        static CAPTURE: Capture = Capture;
+        if log::set_logger(&CAPTURE).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+        LINES.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     /// Drops what this test folder left in the session-wide sets.
     fn forget_values(path: &Path) {
         PENDING.lock().unwrap().retain(|(p, _), _| p != path);
         REFUSED.lock().unwrap().retain(|(p, _), _| p != path);
         SAID_NEWER.lock().unwrap().retain(|(p, _)| p != path);
-        FAILED.lock().unwrap().retain(|(p, _)| p != path);
+        FAILED.lock().unwrap().retain(|(p, _), _| p != path);
+        BASES.lock().unwrap().retain(|(p, _), _| p != path);
+        OVERTAKEN.lock().unwrap().retain(|(p, _)| p != path);
         UNLOCKED.lock().unwrap().remove(path);
     }
 
@@ -880,7 +1165,7 @@ mod tests {
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::from_millis(1500));
         other.join().unwrap();
         assert!(!left, "a refused value isn't left");
-        assert_eq!(said.iter().filter(|r| r.as_ref().is_err_and(|e| e.contains("newer RustGIS"))).count(), 1, "{said:?}");
+        assert_eq!(said.iter().filter(|r| matches!(r, Retried::Failed(e) if e.contains("newer RustGIS"))).count(), 1, "{said:?}");
         assert!(started.elapsed() < std::time::Duration::from_millis(1000), "no more passes once refused");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
         forget_values(&path);

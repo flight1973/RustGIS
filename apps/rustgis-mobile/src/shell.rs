@@ -953,12 +953,34 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                 }
             }
         }));
+        services.overtaken_prefs = Some(Box::new(rustgis_engine::prefs::take_overtaken));
         services.retry_prefs = Some(Box::new(move |wait: std::time::Duration| {
+            use rustgis_engine::prefs::Retried;
             let (results, left) = rustgis_engine::prefs::retry_pending(wait);
             if !results.is_empty() {
                 *reread.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
-            results.into_iter().for_each(settings_saved);
+            let mut overtaken = 0;
+            for result in results {
+                match result {
+                    Retried::Saved(set_aside) => settings_saved(Ok(set_aside)),
+                    Retried::Failed(error) => settings_saved(Err(error)),
+                    // Said once for the pass, with a count (the engine logs each key); the window
+                    // reads them again (`overtaken_prefs`).
+                    Retried::Overtaken(_) => overtaken += 1,
+                }
+            }
+            match overtaken {
+                0 => {}
+                1 => settings_notices().push(i18n::fmt(
+                    "1 setting changed here wasn't saved: another copy of RustGIS saved it since, so that copy's value is kept.",
+                    &[],
+                )),
+                count => settings_notices().push(i18n::fmt(
+                    "{count} settings changed here weren't saved: another copy of RustGIS saved them since, so that copy's values are kept.",
+                    &[("count", &count.to_string())],
+                )),
+            }
             left.map(|why| match why {
                 rustgis_engine::prefs::Left::Busy => rustgis_ui_egui::PrefsLeft::Busy,
                 rustgis_engine::prefs::Left::Failed => rustgis_ui_egui::PrefsLeft::Failed,
@@ -1214,11 +1236,13 @@ mod tests {
     }
 
     /// With a settings folder, the data sources are saved through `update_pref`, laid over what
-    /// another copy stored, as on the desktop.
+    /// another copy stored, as on the desktop; a dropped change is read again (`overtaken_prefs`).
     #[test]
     fn the_phone_lays_its_data_sources_over_what_is_stored() {
-        assert!(services(true, None).update_pref.is_some());
-        assert!(services(false, None).update_pref.is_none());
+        let with = services(true, None);
+        assert!(with.update_pref.is_some() && with.overtaken_prefs.is_some());
+        let without = services(false, None);
+        assert!(without.update_pref.is_none() && without.overtaken_prefs.is_none());
     }
 
     /// A settings save that fails is said once, not on every later save that fails the same way,

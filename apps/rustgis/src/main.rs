@@ -65,6 +65,9 @@ mod prefs {
         NotSaved(String),
         /// Settings were saved without the lock other copies of RustGIS share, and why.
         Unlocked(String),
+        /// Changes of this many settings, left to save, were dropped in one retry: another copy
+        /// saved them since (the engine logs which).
+        Overtaken(usize),
     }
 
     static NOTICES: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
@@ -123,8 +126,21 @@ mod prefs {
     /// waiting up to `wait` for it (none on the UI thread); what they came to is kept as
     /// [`saved`] keeps it. Whether any is still left.
     pub fn retry_saves(wait: std::time::Duration) -> Option<rustgis_ui_egui::PrefsLeft> {
+        use rustgis_engine::prefs::Retried;
         let (results, left) = rustgis_engine::prefs::retry_pending(wait);
-        results.into_iter().for_each(saved);
+        let mut overtaken = 0;
+        for result in results {
+            match result {
+                Retried::Saved(set_aside) => saved(Ok(set_aside)),
+                Retried::Failed(error) => saved(Err(error)),
+                // Said once for the pass, with a count (the engine logs each key); the window
+                // reads them again (`overtaken_prefs`).
+                Retried::Overtaken(_) => overtaken += 1,
+            }
+        }
+        if overtaken > 0 {
+            notices().push(Notice::Overtaken(overtaken));
+        }
         left.map(|why| match why {
             rustgis_engine::prefs::Left::Busy => rustgis_ui_egui::PrefsLeft::Busy,
             rustgis_engine::prefs::Left::Failed => rustgis_ui_egui::PrefsLeft::Failed,
@@ -156,6 +172,13 @@ mod prefs {
                 &[("path", &path.display().to_string())],
             ),
             Notice::NotSaved(error) => fmt("Settings could not be saved reliably ({error}).", &[("error", error)]),
+            Notice::Overtaken(1) => {
+                fmt("1 setting changed here wasn't saved: another copy of RustGIS saved it since, so that copy's value is kept.", &[])
+            }
+            Notice::Overtaken(count) => fmt(
+                "{count} settings changed here weren't saved: another copy of RustGIS saved them since, so that copy's values are kept.",
+                &[("count", &count.to_string())],
+            ),
             Notice::Unlocked(why) => fmt(
                 "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved settings, data sources included.",
                 &[("why", why)],
@@ -189,6 +212,7 @@ mod prefs {
                 Err(error) => saved(Err(error)),
             })),
             retry_prefs: Some(Box::new(retry_saves)),
+            overtaken_prefs: Some(Box::new(rustgis_engine::prefs::take_overtaken)),
             update_pref: Some(Box::new(|key: &str, value: &mut dyn FnMut(Option<&str>) -> Option<String>| {
                 use rustgis_engine::prefs::Updated;
                 use rustgis_ui_egui::PrefUpdate;
@@ -1175,6 +1199,13 @@ mod tests {
         assert!(blocked.contains("recovery"), "{blocked}");
         assert!(super::recovery_store(None).err().unwrap().contains("app data"));
         assert!(super::recovery_store(Some(dir.join("fresh"))).is_ok());
+    }
+
+    /// Settings dropped in one retry, as another copy saved them since, are said once with a count.
+    #[test]
+    fn dropped_settings_are_said_with_a_count() {
+        assert!(prefs::text(&prefs::Notice::Overtaken(1)).starts_with("1 setting changed here wasn't saved"));
+        assert!(prefs::text(&prefs::Notice::Overtaken(3)).starts_with("3 settings changed here weren't saved"));
     }
 
     /// A save without the lock says why, and that any setting can be written over.
