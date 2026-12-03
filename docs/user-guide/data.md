@@ -182,8 +182,9 @@ the nearest such number to it, or what a program computes for it (days plus the 
 or seconds or milliseconds since 1970 turned into days). A workbook's serial may also be the
 number's 15-digit text, which holds a time to only a few microseconds: a whole second or
 millisecond written that way reads as itself, not the nearest microsecond, so a time stored to the
-microsecond a few microseconds from a whole second or millisecond may read as that second or
-millisecond, without a notice. A workbook's 1900-02-29 (serial 60, a day
+microsecond near a whole second or millisecond may read as that second or millisecond, without a
+notice. How near depends on the day: about 4 microseconds before 2173, up to about 43 to the year
+4637, and up to about 432 after. A workbook's 1900-02-29 (serial 60, a day
 that never existed) is read as empty and counted, in a column of dates or any other.
 Times without a day stay text. In a workbook of the 1904 date system, though, a time-only cell
 reads as a date-time on 1904-01-01: the reader can't tell a time format from a date format there.

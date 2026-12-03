@@ -302,8 +302,8 @@ impl<'de> Deserialize<'de> for DateTime {
 /// A binary floating-point day count from an epoch, rounded to microseconds. Split whole
 /// days before scaling: scaling an absolute date as f64 loses low time bits in distant years.
 /// A serial a known program computes (days plus a fraction, Unix seconds or milliseconds over a
-/// day's) reads as the time it stores, a whole second or millisecond; any other as the nearest
-/// microsecond. The boolean says that the serial held more than its microsecond, for the
+/// day's) reads as the time it stores, a whole second or millisecond; in a workbook, so does a
+/// second's or millisecond's 15-digit text; any other as the nearest microsecond. The boolean says that the serial held more than its microsecond, for the
 /// reader's notice: no way a program stores that microsecond gives this f64
 /// ([`stores_microsecond`]). A whole-minute serial such as 45000.1 (02:24:00) isn't exact in
 /// binary, but it is the f64 nearest its minute, so nothing was lost. For a workbook's serial,
@@ -398,7 +398,8 @@ fn serial_datetime_as(days: f64, epoch: i64, kind: Serial) -> Option<(DateTime, 
 /// nearest a microsecond: when a serial is both a second's or millisecond's text and the f64
 /// nearest a microsecond a few from it, the two readings can't be told apart, and whole seconds
 /// and milliseconds are the likelier in a workbook, so they win; a time stored to the microsecond
-/// within a few microseconds of one may read as it.
+/// near one may read as it, without a notice. How near is the text's step, which grows with the
+/// day: about 4 µs before 2173, up to about 43 µs to the year 4637, up to about 432 µs after.
 ///
 /// The text applies only to a [`Serial::Workbook`]: decimal text is how a workbook writes a
 /// number, not how a binary double is stored. The others are ways any program computes one.
@@ -737,6 +738,7 @@ mod tests {
         let serial = 45_000.000_011_539_4;
         let nearest = ((serial - 45_000.0) * DAY_US as f64).round() as i64;
         assert_eq!(nearest, 997_004, "the f64 nearest .997004");
+        assert_eq!(super::serial_text(45_000, 997_004, DAY_US).parse::<f64>().ok(), Some(serial));
         let (t, rounded) = serial_datetime(serial, -25_569).unwrap();
         assert_eq!((t.to_string(), rounded), ("2023-03-15T00:00:00.997".to_string(), false));
     }
