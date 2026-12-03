@@ -734,6 +734,9 @@ struct FontSearch<'a> {
     /// What loading a font's programs told: whether `hayro` rejects them, by what of the font
     /// decides how they are loaded ([`font_inputs`]), so fonts that share all of it reuse it.
     programs: std::collections::HashMap<String, bool>,
+    /// What each font program decodes to, by [`span`] (its stored size when it can't be decoded),
+    /// found the first time a font loads it and spent again on each later load.
+    program_sizes: std::collections::HashMap<(usize, usize), usize>,
     /// Cancel, met while loading a font program, which the search then gives back.
     canceled: Option<DataError>,
     streams: usize,
@@ -948,10 +951,12 @@ impl<'a> FontSearch<'a> {
     /// Cancel looked at first. A load is reused by fonts that share the programs and all else
     /// that decides how `hayro` loads them ([`font_inputs`]: a TrueType font can't use a Type 1
     /// program another font loads, nor a font whose widths or encoding `hayro` refuses). Each load
-    /// spends the stored size of every program the descriptor gives from the bytes left (which of
-    /// them `hayro` loads isn't known here, nor what it decodes to, so the bytes left bound what
-    /// is stored), at most [`FONT_SEARCH_PROGRAMS`] loads. Past those, the search stops and the
-    /// font isn't loaded.
+    /// spends from the bytes left what every program the descriptor gives decodes to (which of
+    /// them `hayro` loads isn't known here), as `hayro` decodes it again on each load: a program
+    /// is decoded here the first time to learn that, once its stored size is within what is
+    /// left, and its size kept for later loads ([`FontSearch::program_sizes`]), so many fonts
+    /// sharing one program each spend it. At most [`FONT_SEARCH_PROGRAMS`] loads. Past those, or
+    /// the bytes left, the search stops and the font isn't loaded.
     fn rejected(&mut self, font: &Dict<'a>, programs: &[Stream<'a>]) -> bool {
         let key = font_inputs(font, programs);
         if let Some(rejected) = self.programs.get(&key) {
@@ -962,12 +967,33 @@ impl<'a> FontSearch<'a> {
             self.stopped = true;
             return false;
         }
-        let stored = programs.iter().map(|p| p.raw_data().len()).fold(0usize, usize::saturating_add);
-        if self.programs.len() >= FONT_SEARCH_PROGRAMS || stored > self.bytes_left {
+        if self.programs.len() >= FONT_SEARCH_PROGRAMS {
             self.stopped = true;
             return false;
         }
-        self.bytes_left -= stored;
+        let mut cost = 0usize;
+        for program in programs {
+            let size = match self.program_sizes.get(&span(program.dict())) {
+                Some(size) => *size,
+                None => {
+                    // Its stored size first, as it decodes to at least about that.
+                    let stored = program.raw_data().len();
+                    if stored > self.bytes_left.saturating_sub(cost) {
+                        self.stopped = true;
+                        return false;
+                    }
+                    let size = program.decoded_data().map_or(stored, |data| data.len());
+                    self.program_sizes.insert(span(program.dict()), size);
+                    size
+                }
+            };
+            cost = cost.saturating_add(size);
+        }
+        if cost > self.bytes_left {
+            self.stopped = true;
+            return false;
+        }
+        self.bytes_left -= cost;
         let rejected = program_rejected(font);
         self.programs.insert(key, rejected);
         rejected
@@ -2135,6 +2161,46 @@ mod tests {
             read_bytes("x", many, None, true).unwrap().lost,
             ["fonts not in the file may be drawn in a stand-in font (the search for them stopped early)"]
         );
+    }
+
+    /// Fonts that differ only in their first character share one program but are each loaded,
+    /// and `hayro` decodes the program again on each load: each load spends what the program
+    /// decodes to, not its stored size, so a small program that inflates far can't be loaded
+    /// over and over within the bytes left.
+    #[test]
+    fn each_load_of_a_shared_program_spends_what_it_decodes_to() {
+        use std::io::Write as _;
+        const INFLATED: usize = 4 << 20;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&vec![0u8; INFLATED]).unwrap();
+        let deflated = encoder.finish().unwrap();
+        assert!(deflated.len() < INFLATED / 100, "{}", deflated.len());
+        // The program is object 5, font i object 6 + i, each with its own /FirstChar.
+        let fonts = 64;
+        let mut objects = vec![stream("/Filter /FlateDecode", &deflated)];
+        let (mut names, mut content) = (String::new(), String::from("BT "));
+        for i in 0..fonts {
+            objects.push(
+                format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Shared /FirstChar {i} /LastChar {i} /Widths [500] /FontDescriptor \
+                     << /Type /FontDescriptor /FontName /Shared /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 \
+                     /Descent -200 /CapHeight 700 /StemV 80 /FontFile 5 0 R >> >>"
+                )
+                .into_bytes(),
+            );
+            names.push_str(&format!("/E{i} {} 0 R ", 6 + i));
+            content.push_str(&format!("/E{i} 12 Tf (a) Tj "));
+        }
+        content.push_str("ET");
+        let pdf = pdf_of("0 0 72 36", &format!("/Resources << /Font << {names}>> >>"), content.as_bytes(), &objects);
+        let pdf = Pdf::new(pdf).unwrap();
+        let pages = pdf.pages();
+        let budget = 8 * INFLATED;
+        let found = substituted_fonts(pages.first().unwrap(), budget, 1_000_000).unwrap();
+        // Eight loads of 4 MiB spend the 32 MiB; the ninth stops the search.
+        assert_eq!((found.programs.len(), found.bytes_left, found.stopped), (8, 0, true));
+        // The program decoded once here, to learn its size.
+        assert_eq!(found.program_sizes.values().copied().collect::<Vec<_>>(), [INFLATED]);
     }
 
     /// A form, soft mask or tiling pattern `hayro` wouldn't draw isn't looked through: a form
