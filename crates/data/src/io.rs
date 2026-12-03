@@ -1581,8 +1581,6 @@ fn write_path_as(
             // Its spatial indexes would no longer match; another spelling of a part stays, and is
             // said. In a system no `.prj` can describe, none is written, and the old file's (in
             // any spelling) goes too, and is said: it would go on saying another system.
-            let mut stale: Vec<std::path::PathBuf> =
-                crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| files.spellings(e)).map(Path::to_path_buf).collect();
             let old_prj: Vec<std::path::PathBuf> = if shapefile_prj(crs).is_none() {
                 // Only a file says a system: a folder or a link to nothing there isn't one.
                 files.spellings("prj").into_iter().filter(|p| p.is_file()).map(Path::to_path_buf).collect()
@@ -1598,7 +1596,6 @@ fn write_path_as(
                     prj.display()
                 )));
             }
-            stale.extend(old_prj.iter().cloned());
             crate::progress::begin(ds.features.len());
             let (parts, left_out) = shapefile_parts_in(ds, crs)?;
             let exts: Vec<&str> = parts.iter().map(|(e, _)| *e).collect();
@@ -1619,17 +1616,38 @@ fn write_path_as(
                     moved.display()
                 )));
             }
+            // In a system no `.prj` can describe, one put there meanwhile would go on saying
+            // another system beside the file written.
+            let new_prj = if shapefile_prj(crs).is_none() {
+                again.spellings("prj").into_iter().find(|p| p.is_file() && !old_prj.iter().any(|o| o == p)).map(Path::to_path_buf)
+            } else {
+                None
+            };
+            if let Some(prj) = new_prj {
+                unstage(&staged);
+                return Err(DataError::Format(format!(
+                    "{}: {} appeared while it was written, and would go on saying another system, as {} has no .prj form; nothing was written",
+                    path.display(),
+                    prj.display(),
+                    crs.label()
+                )));
+            }
             let declaration_changes = if compare {
                 shapefile_declaration_changes(path, files.existing("dbf").or(files.unreadable("dbf")), &parts, &ds.fields)
             } else {
                 DeclarationChanges::Unchanged
             };
-            let kept = place_shapefile(files.file(), &staged, &stale)?;
-            let (removed_prj, kept_prj) = old_prj.into_iter().partition(|p| p.symlink_metadata().is_err());
+            // The spatial indexes there now, as found again, would no longer match.
+            let mut stale: Vec<std::path::PathBuf> =
+                crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| again.spellings(e)).map(Path::to_path_buf).collect();
+            stale.extend(old_prj.iter().cloned());
+            let (kept, stale_left) = place_shapefile(files.file(), &staged, &stale)?;
+            let (kept_prj, removed_prj) = old_prj.into_iter().partition(|p| stale_left.contains(p));
             let saved = ShapefileSaved { removed_prj, kept_prj, kept: files.duplicates_note() };
             let notes = unplaced
                 .into_iter()
                 .chain(kept_backups_note(path, &kept).map(crate::loss::Note::plain))
+                .chain(kept_indexes_note(path, &stale_left).map(crate::loss::Note::plain))
                 .chain(saved.notes(&path.display().to_string()).into_iter().map(crate::loss::Note::plain))
                 .collect();
             Ok((PathWritten { left_out, table: None, notes, declaration_changes }, placed))
@@ -1801,13 +1819,15 @@ pub(crate) fn unstage(staged: &[(std::path::PathBuf, std::path::PathBuf)]) {
 /// `.prj` in a system that has none).
 ///
 /// Returns the old parts that landed but couldn't be removed afterwards, each as the hidden copy
-/// that holds it ([`kept_backups_note`] says them). When a part fails to land and every old part is
-/// put back, the error names `path` and says nothing changed.
+/// that holds it ([`kept_backups_note`] says them), and the `stale` files still there because
+/// their removal failed ([`kept_indexes_note`], and a caller's own note for an old `.prj`): the
+/// caller must say both. When a part fails to land and every old part is put back, the error
+/// names `path` and says nothing changed.
 pub(crate) fn place_shapefile(
     path: &Path,
     staged: &[(std::path::PathBuf, std::path::PathBuf)],
     stale: &[std::path::PathBuf],
-) -> Result<Vec<std::path::PathBuf>> {
+) -> Result<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)> {
     let mut written: Vec<&(std::path::PathBuf, std::path::PathBuf)> = staged.iter().collect();
     written.sort_by_key(|(_, target)| target == path);
     let mut backups: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
@@ -1878,14 +1898,17 @@ pub(crate) fn place_shapefile(
     }
     // A copy that can't be removed is returned, to be said: it holds an old part beside the file.
     let left: Vec<std::path::PathBuf> = backups.into_iter().filter(|(bak, _)| remove_backup(bak).is_err()).map(|(bak, _)| bak).collect();
-    // A spatial index left from an older file of the same name would no longer match.
-    // One that can't be removed is left: a caller that replaces one it must say looks again.
-    for p in stale {
-        let _ = remove_stale(p);
-    }
+    // A spatial index left from an older file of the same name would no longer match. One still
+    // there after its removal failed is returned, to be said; a folder at the name is no index or
+    // `.prj` and is left as it is (a link, dangling too, is removed).
+    let stale_left: Vec<std::path::PathBuf> = stale
+        .iter()
+        .filter(|p| removable(p) && remove_stale(p).is_err() && p.symlink_metadata().is_ok() && !p.metadata().is_ok_and(|m| m.is_dir()))
+        .cloned()
+        .collect();
     // Every part is renamed within `path`'s folder.
     sync_folder(path);
-    Ok(left)
+    Ok((left, stale_left))
 }
 
 #[cfg(test)]
@@ -1893,6 +1916,17 @@ thread_local! {
     /// Makes [`remove_backup`] fail on this thread, for the tests of a copy that can't be removed
     /// (no permission does that alone: the folder must still take the renames).
     static KEEP_BACKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a stale file at `p` is one [`place_shapefile`] removes: a regular file, or a link to
+/// anything but a folder (one to nothing too). A folder, a link to one, or a named pipe, socket
+/// or device at the name is no index or `.prj` of the file's, and is left as it is.
+fn removable(p: &Path) -> bool {
+    match p.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => p.metadata().map_or(true, |t| !t.is_dir()),
+        Ok(m) => m.is_file(),
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -1931,6 +1965,29 @@ pub(crate) fn kept_backups_note(path: &Path, kept: &[std::path::PathBuf]) -> Opt
             copies.join(", ")
         )
     })
+}
+
+/// What is said of the spatial indexes (`.qix`, `.sbn`, `.sbx`) among the stale files of the
+/// Shapefile at `path` that [`place_shapefile`] couldn't remove (`stale_left`): they describe the
+/// old shapes, so another program reading them would search the wrong places. `None` when there
+/// are none.
+pub(crate) fn kept_indexes_note(path: &Path, stale_left: &[std::path::PathBuf]) -> Option<String> {
+    let kept: Vec<String> = stale_left
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| crate::sidecar::SHAPEFILE_INDEXES.iter().any(|i| e.eq_ignore_ascii_case(i))))
+        .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        .collect();
+    let (what, match_) = match kept.len() {
+        0 => return None,
+        1 => ("1 old spatial index".to_string(), "no longer matches"),
+        n => (format!("{n} old spatial indexes"), "no longer match"),
+    };
+    Some(format!(
+        "{}: {what} could not be removed and {match_} the file written ({}); remove {} by hand",
+        path.display(),
+        kept.join(", "),
+        if kept.len() == 1 { "it" } else { "them" }
+    ))
 }
 
 /// Makes a rename into `path`'s folder survive a power cut: on Linux and macOS a synced file can
@@ -7824,7 +7881,7 @@ mod tests {
         let parts = |tag: &str| vec![(shp.clone(), format!("{tag} shp").into_bytes()), (dbf.clone(), format!("{tag} dbf").into_bytes())];
 
         KEEP_BACKUPS.set(true);
-        let kept = place_shapefile(&shp, &stage_shapefile(&parts("new"))?, &[]);
+        let kept = place_shapefile(&shp, &stage_shapefile(&parts("new"))?, &[]).map(|(kept, _)| kept);
         KEEP_BACKUPS.set(false);
         let kept = kept?;
         assert_eq!(std::fs::read(&shp)?, b"new shp");
@@ -7838,7 +7895,7 @@ mod tests {
         }
 
         // Clean: nothing kept, nothing said, nothing left beside the file.
-        let kept = place_shapefile(&shp, &stage_shapefile(&parts("newer"))?, &[])?;
+        let (kept, _) = place_shapefile(&shp, &stage_shapefile(&parts("newer"))?, &[])?;
         assert!(kept.is_empty() && kept_backups_note(&shp, &kept).is_none());
         assert_eq!(entries()?, 2);
 

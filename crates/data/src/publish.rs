@@ -485,6 +485,35 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
                 ));
             }
         }
+        // A `.prj` the record couldn't speak for, then or now (one put there meanwhile, beside a
+        // file that had none), isn't counted as changed: its bytes are compared with those read,
+        // so one edited or added while the layer was written isn't written over or kept beside it.
+        let unverified_now = synced.files.unverified_among(&FileSync::parts_of(&again));
+        let prj_unverified = unverified_prj.iter().chain(&unverified_now).any(|n| n.to_ascii_lowercase().ends_with(".prj"));
+        let now_prj = if prj_unverified { read_part(&again.path("prj"), crate::io::shapefile_size_error)? } else { original.prj.clone() };
+        if now_prj != original.prj {
+            let prj = again.path("prj");
+            // The layer in another system writes a `.prj` of its own over whatever is there.
+            let written = targets.iter().any(|(t, _)| t.extension().is_some_and(|e| e.eq_ignore_ascii_case("prj")));
+            return Err(refused(
+                path,
+                match (&original.prj, &now_prj) {
+                    (None, _) if written => {
+                        format!("{} appeared while the layer was written, and writing the layer would overwrite it", prj.display())
+                    }
+                    (None, _) => format!(
+                        "{} appeared while the layer was written, and would be kept beside a file it doesn't describe",
+                        prj.display()
+                    ),
+                    (Some(_), None) => {
+                        format!("{} was removed while the layer was written, and writing the layer would undo that", prj.display())
+                    }
+                    (Some(_), Some(_)) => {
+                        format!("{} changed while the layer was written, and writing the layer would overwrite that", prj.display())
+                    }
+                },
+            ));
+        }
         Ok(again)
     })();
     let again = match checked {
@@ -496,8 +525,9 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     };
     // Its spatial indexes would no longer match; its other spellings of a part stay, as said.
     let stale: Vec<PathBuf> = crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| again.spellings(e)).map(Path::to_path_buf).collect();
-    let kept = crate::io::place_shapefile(files.file(), &staged, &stale)?;
+    let (kept, stale_left) = crate::io::place_shapefile(files.file(), &staged, &stale)?;
     notes.extend(crate::io::kept_backups_note(path, &kept));
+    notes.extend(crate::io::kept_indexes_note(path, &stale_left));
     Ok(Published { files: record, read: read_back, rows, native, features: ds.features.len(), notes })
 }
 
@@ -1413,6 +1443,208 @@ mod tests {
         assert_eq!(file_names(dir.path()), before);
         assert_eq!(std::fs::read(dir.path().join("ROADS.SHX")).unwrap().len(), 100 + 8);
         assert_eq!(crate::io::read_path(&path).unwrap().0.features.len(), 1);
+    }
+
+    /// A probe that runs `plant` on the folder once the parts are staged (a `.tmp` beside them),
+    /// as another program writing there meanwhile would.
+    struct OnStaged(PathBuf, fn(&Path), std::sync::atomic::AtomicBool);
+
+    impl crate::progress::Probe for OnStaged {
+        fn cancelled(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            let staged = std::fs::read_dir(&self.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+            if staged && !self.2.swap(true, Ordering::SeqCst) {
+                (self.1)(&self.0);
+            }
+            false
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+
+    /// Runs `f` with an [`OnStaged`] probe planting `plant` in `dir`, and says whether it planted.
+    fn planting<T>(dir: &Path, plant: fn(&Path), f: impl FnOnce() -> T) -> (T, bool) {
+        let probe = std::sync::Arc::new(OnStaged(dir.to_path_buf(), plant, std::sync::atomic::AtomicBool::new(false)));
+        let out = {
+            let _probe = crate::progress::install(Some(probe.clone()));
+            f()
+        };
+        (out, probe.2.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// A spatial index that can't be removed once a Shapefile is saved over or published is
+    /// said, as it no longer matches the file; one removed says nothing.
+    #[test]
+    fn a_spatial_index_that_cannot_be_removed_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let qix = dir.path().join("ROADS.QIX");
+        let mut ds = parcels();
+        let rows: Vec<_> = ds.features.iter().skip(1).cloned().collect();
+        ds.features = rows.into();
+        std::fs::write(&qix, b"old index").unwrap();
+        crate::io::KEEP_STALE.set(true);
+        let saved = crate::io::write_path_to(&ds, &path, Crs::LonLat, &Default::default());
+        crate::io::KEEP_STALE.set(false);
+        let (_, _, notes) = saved.unwrap();
+        assert!(qix.exists());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("1 old spatial index could not be removed and no longer matches the file written (ROADS.QIX)"),
+            "{notes:?}"
+        );
+        let (_, _, notes) = crate::io::write_path_to(&ds, &path, Crs::LonLat, &Default::default()).unwrap();
+        assert!(notes.is_empty() && !qix.exists(), "{notes:?}");
+        // Publishing.
+        std::fs::write(&qix, b"old index").unwrap();
+        let (mut ds, sync) = read(&path);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        crate::io::KEEP_STALE.set(true);
+        let published = shapefile(&ds, &path, &sync);
+        crate::io::KEEP_STALE.set(false);
+        let published = published.unwrap();
+        assert!(published.notes.iter().any(|n| n.contains("1 old spatial index could not be removed")), "{:?}", published.notes);
+        let (mut ds, sync) = read(&path);
+        ds.features.set_value(0, 0, Value::Text("Smith".into()));
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert!(published.notes.iter().all(|n| !n.contains("spatial index")) && !qix.exists(), "{:?}", published.notes);
+    }
+
+    /// In a system no `.prj` can describe, a `.prj` another program puts there while the file is
+    /// saved refuses the save, with nothing written; without one the save goes through.
+    #[test]
+    fn a_prj_that_appears_while_saving_without_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let gnomonic = Crs::parse("+proj=gnom +lat_0=35 +lon_0=-90 +datum=WGS84 +units=m +no_defs").unwrap();
+        let shp = std::fs::read(&path).unwrap();
+        let (saved, planted) = planting(
+            dir.path(),
+            |d| std::fs::write(d.join("ROADS.PRJ"), crate::io::WGS84_PRJ).unwrap(),
+            || crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default()),
+        );
+        assert!(planted);
+        let e = saved.expect_err("a .prj that appeared is refused").to_string();
+        assert!(e.contains("ROADS.PRJ appeared while it was written, and would go on saying another system"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), shp);
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// Beside a file with no `.prj`, a record from before #1958 names one missing in lower case;
+    /// a `.PRJ` another program puts there while the layer is published refuses the publish
+    /// rather than being kept beside a file it doesn't describe. Without one, the publish goes
+    /// through.
+    #[test]
+    fn a_prj_added_while_publishing_with_an_older_record_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let older = |sync: &mut Synced| {
+            sync.files.every_spelling = false;
+            let entry = sync.files.files.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case("ROADS.PRJ")).unwrap();
+            *entry = ("ROADS.prj".into(), None);
+        };
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        let shp = std::fs::read(&path).unwrap();
+        let (published, planted) =
+            planting(dir.path(), |d| std::fs::write(d.join("ROADS.PRJ"), crate::io::WGS84_PRJ).unwrap(), || shapefile(&ds, &path, &sync));
+        assert!(planted);
+        let e = published.err().expect("a .PRJ added meanwhile is refused").to_string();
+        assert!(e.contains("ROADS.PRJ appeared while the layer was written, and would be kept beside a file it doesn't describe"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), shp);
+        std::fs::remove_file(dir.path().join("ROADS.PRJ")).unwrap();
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        shapefile(&ds, &path, &sync).unwrap();
+        assert!(!dir.path().join("ROADS.PRJ").exists());
+    }
+
+    /// An index another program writes while a Shapefile is saved over is found again and
+    /// removed, as it wouldn't match; a folder named like one is left, and nothing is said.
+    #[test]
+    fn an_index_written_while_saving_is_removed_and_a_folder_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), None, |e| e.to_ascii_uppercase());
+        let (saved, planted) = planting(
+            dir.path(),
+            |d| std::fs::write(d.join("ROADS.QIX"), b"new index").unwrap(),
+            || crate::io::write_path_to(&parcels(), &path, Crs::LonLat, &Default::default()),
+        );
+        assert!(planted);
+        let (_, _, notes) = saved.unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(!dir.path().join("ROADS.QIX").exists());
+        std::fs::create_dir(dir.path().join("ROADS.SBN")).unwrap();
+        let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, Crs::LonLat, &Default::default()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(dir.path().join("ROADS.SBN").is_dir());
+        // A link at an index's name, dangling too, is removed as before.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("ROADS.QIX")).unwrap();
+            let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, Crs::LonLat, &Default::default()).unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(dir.path().join("ROADS.QIX").symlink_metadata().is_err());
+            // A link to a folder is no index: left as it is, and nothing said.
+            std::fs::remove_dir(dir.path().join("ROADS.SBN")).unwrap();
+            std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("ROADS.SBN")).unwrap();
+            let (_, _, notes) = crate::io::write_path_to(&parcels(), &path, Crs::LonLat, &Default::default()).unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(dir.path().join("ROADS.SBN").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()));
+        }
+    }
+
+    /// A `.prj` a record from before #1958 couldn't speak for, edited while the layer is
+    /// published, refuses the publish rather than being written over; left alone, the publish
+    /// goes through.
+    #[test]
+    fn a_legacy_prj_edited_while_publishing_is_refused() {
+        let older = |sync: &mut Synced| {
+            sync.files.every_spelling = false;
+            let entry = sync.files.files.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case("ROADS.PRJ")).unwrap();
+            *entry = ("ROADS.prj".into(), None);
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = roads(dir.path(), Some(Crs::parse("EPSG:32616").unwrap()), |e| e.to_ascii_uppercase());
+        let prj = std::fs::read(dir.path().join("ROADS.PRJ")).unwrap();
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        let (published, planted) = planting(
+            dir.path(),
+            |d| {
+                let mut bytes = std::fs::read(d.join("ROADS.PRJ")).unwrap();
+                bytes.push(b' ');
+                std::fs::write(d.join("ROADS.PRJ"), bytes).unwrap();
+            },
+            || shapefile(&ds, &path, &sync),
+        );
+        assert!(planted);
+        let e = published.err().expect("an edited .prj is refused").to_string();
+        assert!(e.contains("ROADS.PRJ changed while the layer was written"), "{e}");
+        std::fs::write(dir.path().join("ROADS.PRJ"), &prj).unwrap();
+        // Removed meanwhile, it is said to have been removed.
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        let (published, planted) =
+            planting(dir.path(), |d| std::fs::remove_file(d.join("ROADS.PRJ")).unwrap(), || shapefile(&ds, &path, &sync));
+        assert!(planted);
+        let e = published.err().expect("a removed .prj is refused").to_string();
+        assert!(e.contains("ROADS.PRJ was removed while the layer was written"), "{e}");
+        std::fs::write(dir.path().join("ROADS.PRJ"), &prj).unwrap();
+        let (mut ds, mut sync) = read(&path);
+        older(&mut sync);
+        ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+        shapefile(&ds, &path, &sync).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("ROADS.PRJ")).unwrap(), prj);
     }
 
     /// Where case is told apart, a part there under two spellings (`ROADS.dbf` beside
