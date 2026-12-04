@@ -32,7 +32,7 @@ fn bad(msg: impl std::fmt::Display) -> DataError {
 
 /// The number of records a Shapefile holds, from the size of its `.shx` (without reading it).
 pub fn record_count(path: &Path) -> Option<u64> {
-    let len = std::fs::metadata(crate::sidecar::find_one(path, "shx")?).ok()?.len();
+    let len = std::fs::metadata(crate::sidecar::Sidecars::shapefile(path).existing("shx")?).ok()?.len();
     Some(len.checked_sub(100)? / 8)
 }
 

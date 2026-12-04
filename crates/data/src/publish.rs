@@ -56,7 +56,7 @@ pub struct Published {
     /// ([`crate::sync::Synced::native`]).
     pub native: Option<u64>,
     pub features: usize,
-    pub notes: Vec<String>,
+    pub notes: crate::loss::Notes,
 }
 
 /// A refusal: nothing was written.
@@ -263,7 +263,7 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     let original = Original::read(&files)?;
     let crs = ds.crs.filter(|c| *c != Crs::LonLat);
     let written_crs = crs.unwrap_or(Crs::LonLat);
-    let mut notes: Vec<String> = files.duplicates_note().into_iter().collect();
+    let mut notes = crate::loss::Notes::default();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     let Some(table) = crate::dbf::raw_table(&original.dbf) else {
@@ -311,7 +311,7 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     // says is the layer as it was read, so one changed since is never written over unseen.
     if !unverified_prj.is_empty() {
         let (own, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, None, ds.dbf_encoding.as_deref())?;
-        if crate::sync::rows_digest(&own)? != synced.rows {
+        if synced.digest_of(&own)? != synced.digest() {
             return Err(refused(
                 path,
                 format!(
@@ -543,6 +543,7 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     // Its spatial indexes would no longer match; its other spellings of a part stay, as said.
     let stale: Vec<PathBuf> = crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| again.spellings(e)).map(Path::to_path_buf).collect();
     let (kept, stale_left) = crate::io::place_shapefile(files.file(), &staged, &stale)?;
+    notes.extend(again.duplicates_note());
     notes.extend(crate::io::kept_backups_note(path, &kept));
     notes.extend(crate::io::kept_indexes_note(path, &stale_left));
     Ok(Published { files: record, read: read_back, rows, native, features: ds.features.len(), notes })
@@ -1525,6 +1526,7 @@ mod tests {
         crate::io::KEEP_STALE.set(false);
         let (_, _, notes) = saved.unwrap();
         assert!(qix.exists());
+        assert_eq!(notes.first().and_then(|n| n.loss), Some(crate::loss::LossCode::ChangedStaleSidecar));
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains("1 old spatial index could not be removed and no longer matches the file written (ROADS.QIX)"),
@@ -1540,7 +1542,15 @@ mod tests {
         let published = shapefile(&ds, &path, &sync);
         crate::io::KEEP_STALE.set(false);
         let published = published.unwrap();
-        assert!(published.notes.iter().any(|n| n.contains("1 old spatial index could not be removed")), "{:?}", published.notes);
+        assert!(
+            published
+                .notes
+                .iter()
+                .any(|n| n.loss == Some(crate::loss::LossCode::ChangedStaleSidecar)
+                    && n.contains("1 old spatial index could not be removed")),
+            "{:?}",
+            published.notes
+        );
         let (mut ds, sync) = read(&path);
         ds.features.set_value(0, 0, Value::Text("Smith".into()));
         let published = shapefile(&ds, &path, &sync).unwrap();
@@ -2578,7 +2588,7 @@ mod tests {
         ds.features = rows.into();
         let published = shapefile(&ds, &path, &sync).unwrap();
         assert_eq!(published.notes.len(), 1, "{:?}", published.notes);
-        let note = &published.notes[0];
+        let note = published.notes[0].as_str();
         assert!(note.contains("1 date-time field was written as text (ISO 8601)") && note.contains("'OWNER'"), "{note}");
         assert!(note.contains(&path.display().to_string()), "{note}");
         assert_eq!(published.read.fields[0].ty, FieldType::Text);
@@ -2624,7 +2634,7 @@ mod tests {
         assert_eq!(published.read.fields[0].ty, FieldType::Integer);
         assert_eq!(published.read.features.first().unwrap().attrs[0], Value::Int(100));
         assert_eq!(published.notes.len(), 1, "{:?}", published.notes);
-        let note = &published.notes[0];
+        let note = published.notes[0].as_str();
         assert!(note.contains("1 double field read back as integer") && note.contains("'ID'"), "{note}");
         assert!(note.contains(&path.display().to_string()), "{note}");
     }
@@ -2648,7 +2658,7 @@ mod tests {
         assert_eq!(published.read.fields[1].ty, FieldType::Integer);
         assert_eq!(published.read.features.first().unwrap().attrs[1], Value::Int(100));
         assert_eq!(published.notes.len(), 1, "{:?}", published.notes);
-        let note = &published.notes[0];
+        let note = published.notes[0].as_str();
         assert!(note.contains("'ACRES' N(24,15) to N(24,0)"), "{note}");
         assert!(note.contains(&path.display().to_string()), "{note}");
     }
@@ -2824,7 +2834,7 @@ mod tests {
             assert!(off.is_empty() || off == [2], "{code}: unedited shapes changed: {off:?}");
             if !off.is_empty() {
                 assert_eq!(published.notes.len(), 1, "{code}: {:?}", published.notes);
-                let note = &published.notes[0];
+                let note = published.notes[0].as_str();
                 assert!(
                     note.contains("shapes with projection round-off: 1 (the first, feature 2)") && note.ends_with(" degrees"),
                     "{code}: {note}"
@@ -2928,7 +2938,7 @@ mod tests {
                 let off = differing(&ds, &back.in_lonlat().unwrap());
                 assert!(off.is_empty() || off == [2], "{code} {dy}: unedited shapes changed: {off:?}");
                 assert_eq!(published.notes.len(), usize::from(!off.is_empty()), "{code} {dy}: {:?}", published.notes);
-                if let Some(note) = published.notes.first() {
+                if let Some(note) = published.notes.first().map(crate::loss::Note::as_str) {
                     assert!(
                         note.contains("shapes with projection round-off: 1 (the first, feature 2)")
                             && note.ends_with(" degrees")

@@ -4163,12 +4163,11 @@ fn names_file(source: &str, destination: &std::path::Path) -> bool {
     let shapefile = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp"));
     let dbf = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf"));
     let companion = |ext: &str| source.with_extension(ext).canonicalize().is_ok_and(|p| p.as_path() == destination);
-    // The reader takes a `.shx` and `.prj` in any ASCII case (`Roads.Prj`): the destination's own
-    // spelling of one is tried.
-    let index_or_prj = destination
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ["shx", "prj"].iter().any(|e| ext.eq_ignore_ascii_case(e)) && companion(ext));
+    // Canonical destinations can have a different extension from a linked companion.
+    let index_or_prj = shapefile
+        && ["shx", "shX", "sHx", "sHX", "Shx", "ShX", "SHx", "SHX", "prj", "prJ", "pRj", "pRJ", "Prj", "PrJ", "PRj", "PRJ"]
+            .into_iter()
+            .any(companion);
     (shapefile && (rustgis_data::io::DBF_SPELLINGS.iter().any(|ext| companion(ext)) || index_or_prj))
         || ((shapefile || dbf) && rustgis_data::io::CPG_SPELLINGS.iter().any(|ext| companion(ext)))
 }
@@ -5256,6 +5255,13 @@ mod file_tests {
         assert!(names_file(&archive.join("roads.shp").display().to_string(), &archive_file));
         assert!(names_file(&root.join("roads.shp").display().to_string(), &companion_file));
         assert!(!names_file(&root.join("roads.dbf").display().to_string(), &archive_file));
+        #[cfg(unix)]
+        {
+            let target = root.join("crs.txt");
+            std::fs::write(&target, b"crs").unwrap();
+            std::os::unix::fs::symlink(&target, root.join("roads.PrJ")).unwrap();
+            assert!(names_file(&root.join("roads.shp").display().to_string(), &target.canonicalize().unwrap()));
+        }
         // All reader spellings are protected, including standalone table declarations.
         for extension in ["shp", "dbf"] {
             let source = root.join(format!("roads.{extension}"));

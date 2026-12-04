@@ -1466,15 +1466,18 @@ pub(crate) struct ShapefileSaved {
 
 impl ShapefileSaved {
     /// What to say of it, each note naming `path`.
-    pub(crate) fn notes(&self, path: &str) -> Vec<String> {
-        let mut notes: Vec<String> = self.kept.iter().cloned().collect();
+    pub(crate) fn notes(&self, path: &str) -> crate::loss::Notes {
+        let mut notes: crate::loss::Notes = self.kept.iter().cloned().collect();
         if !self.removed_prj.is_empty() {
             let names: Vec<String> =
                 self.removed_prj.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-            notes.push(format!(
-                "{path}: {} removed: {} the old file's system, and the one written has no .prj form",
-                names.join(", "),
-                if names.len() == 1 { "it said" } else { "they said" }
+            notes.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedCrsName,
+                format!(
+                    "{path}: {} removed: {} the old file's system, and the one written has no .prj form",
+                    names.join(", "),
+                    if names.len() == 1 { "it said" } else { "they said" }
+                ),
             ));
         }
         if !self.kept_prj.is_empty() {
@@ -1484,11 +1487,11 @@ impl ShapefileSaved {
                 1 => ("1 old .prj".to_string(), "still says"),
                 n => (format!("{n} old .prj files"), "still say"),
             };
-            notes.push(format!(
+            notes.push(crate::loss::Note::loss(crate::loss::LossCode::ChangedStaleSidecar, format!(
                 "{path}: {what} could not be removed and {says} the old file's system, though the one written has no .prj form ({}); remove {} by hand",
                 names.join(", "),
                 if names.len() == 1 { "it" } else { "them" }
-            ));
+            )));
         }
         notes
     }
@@ -1660,12 +1663,12 @@ fn write_path_as(
             stale.extend(old_prj.iter().cloned());
             let (kept, stale_left) = place_shapefile(files.file(), &staged, &stale)?;
             let (kept_prj, removed_prj) = old_prj.into_iter().partition(|p| stale_left.contains(p));
-            let saved = ShapefileSaved { removed_prj, kept_prj, kept: files.duplicates_note() };
+            let saved = ShapefileSaved { removed_prj, kept_prj, kept: again.duplicates_note() };
             let notes = notes()
                 .into_iter()
                 .chain(kept_backups_note(path, &kept).map(crate::loss::Note::plain))
-                .chain(kept_indexes_note(path, &stale_left).map(crate::loss::Note::plain))
-                .chain(saved.notes(&path.display().to_string()).into_iter().map(crate::loss::Note::plain))
+                .chain(kept_indexes_note(path, &stale_left))
+                .chain(saved.notes(&path.display().to_string()))
                 .collect();
             Ok((PathWritten { left_out, table: None, notes, declaration_changes }, placed))
         }
@@ -1988,7 +1991,7 @@ pub(crate) fn kept_backups_note(path: &Path, kept: &[std::path::PathBuf]) -> Opt
 /// Shapefile at `path` that [`place_shapefile`] couldn't remove (`stale_left`): they describe the
 /// old shapes, so another program reading them would search the wrong places. `None` when there
 /// are none.
-pub(crate) fn kept_indexes_note(path: &Path, stale_left: &[std::path::PathBuf]) -> Option<String> {
+pub(crate) fn kept_indexes_note(path: &Path, stale_left: &[std::path::PathBuf]) -> Option<crate::loss::Note> {
     let kept: Vec<String> = stale_left
         .iter()
         .filter(|p| p.extension().is_some_and(|e| crate::sidecar::SHAPEFILE_INDEXES.iter().any(|i| e.eq_ignore_ascii_case(i))))
@@ -1999,11 +2002,14 @@ pub(crate) fn kept_indexes_note(path: &Path, stale_left: &[std::path::PathBuf]) 
         1 => ("1 old spatial index".to_string(), "no longer matches"),
         n => (format!("{n} old spatial indexes"), "no longer match"),
     };
-    Some(format!(
-        "{}: {what} could not be removed and {match_} the file written ({}); remove {} by hand",
-        path.display(),
-        kept.join(", "),
-        if kept.len() == 1 { "it" } else { "them" }
+    Some(crate::loss::Note::loss(
+        crate::loss::LossCode::ChangedStaleSidecar,
+        format!(
+            "{}: {what} could not be removed and {match_} the file written ({}); remove {} by hand",
+            path.display(),
+            kept.join(", "),
+            if kept.len() == 1 { "it" } else { "them" }
+        ),
     ))
 }
 
