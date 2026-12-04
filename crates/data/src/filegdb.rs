@@ -442,7 +442,7 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
         &left_out,
         ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
     ) {
-        report.messages.push(format!("{name}: {note}"));
+        report.messages.push(note.map_text(|text| format!("{name}: {text}")));
     }
     let patches = table.shape == Shape::Multipatch;
     // A multipatch's lowest and highest Z, and the difference (what an extrusion stands it up by),

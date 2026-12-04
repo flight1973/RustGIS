@@ -286,6 +286,15 @@ pub struct MapSeries {
     pub page: usize,
 }
 
+/// What a map series' frame shows of a page's feature extent `e` (longitude/latitude): it with
+/// `margin` of its width and height on each side. A lone point, which has no size to take a
+/// margin of, gets 0.01° around it; a feature of any size gets its margin alone, however small it
+/// is.
+pub fn series_extent(e: &rustgis_geom::Extent, margin: f64) -> rustgis_geom::Extent {
+    let point = e.width() <= 0.0 && e.height() <= 0.0;
+    e.padded(margin, if point { 0.01 } else { 0.0 })
+}
+
 /// The index layer currently cannot resolve map series rows.
 #[derive(Clone, Debug)]
 pub struct IncompleteSeriesIndex<'a> {
@@ -675,6 +684,7 @@ impl Layout {
                     exclude,
                     layer_order,
                     column_breaks,
+                    one_row,
                     columns,
                     labels,
                     text_size,
@@ -684,8 +694,14 @@ impl Layout {
                     show_counts,
                     subtitle,
                     sizes,
+                    patch_width,
+                    patch_height,
                     ..
                 } => {
+                    *patch_width = finite_or(*patch_width, LEGEND_PATCH_WIDTH_PT)
+                        .clamp(*LEGEND_PATCH_WIDTH_RANGE.start(), *LEGEND_PATCH_WIDTH_RANGE.end());
+                    *patch_height = finite_or(*patch_height, LEGEND_PATCH_HEIGHT_PT)
+                        .clamp(*LEGEND_PATCH_HEIGHT_RANGE.start(), *LEGEND_PATCH_HEIGHT_RANGE.end());
                     let end = subtitle.char_indices().nth(MAX_LEGEND_SUBTITLE_CHARS).map_or(subtitle.len(), |(i, _)| i);
                     cut |= end < subtitle.len();
                     subtitle.truncate(end);
@@ -715,6 +731,16 @@ impl Layout {
                     column_breaks.truncate(MAX_LEGEND_COLUMNS - 1);
                     cut |= column_breaks.len() < broken;
                     *columns = legend_columns_in_range(*columns);
+                    // One row sets the columns: what the commands refuse beside it goes.
+                    if *one_row {
+                        *columns = 1;
+                        column_breaks.clear();
+                        *fit = match *fit {
+                            LegendFit::AdjustColumns => LegendFit::Manual,
+                            LegendFit::AdjustColumnsAndSize => LegendFit::AdjustSize,
+                            kept => kept,
+                        };
+                    }
                     // The same for the names labelled; a label is cut to its length, and a blank
                     // one shows the name, as it would without.
                     labels.retain(|_, label| !label.trim().is_empty());

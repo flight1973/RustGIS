@@ -154,6 +154,12 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
     let mut ds = s.project.tables.get(s.table_index(p)?).ok_or("no such table")?.dataset.clone();
     let (sort, limit) = options(&ds, p)?;
     let download = s.download_room()?;
+    // The browser downloads the file: nothing is written over a source.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let own = super::Own { kind: "table", name: &ds.name, files: ds.source.as_deref().into_iter().collect(), table: None };
+        super::refuse_own_source(s, &path, &gpkg, download.is_some(), &own)?;
+    }
     Ok(Box::new(move || {
         let omitted = ordered(&mut ds, &sort, limit)?;
         let default = ds.name.clone();
@@ -161,7 +167,6 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
         let mut notes = rustgis_data::export_notes([(&ds, ds.lonlat_extent())], &path, rustgis_data::raster::Crs::LonLat);
         if matches!(ext.as_str(), "shp" | "zip") {
             notes.extend(rustgis_data::io::shapefile_names_note(&ds.fields, &path));
-            notes.extend(rustgis_data::io::shapefile_values_notes(&ds, &path));
             notes.extend(rustgis_data::io::shapefile_geometry_notes(&ds, &path, rustgis_data::raster::Crs::LonLat));
         }
         if matches!(ext.as_str(), "parquet" | "geoparquet") {
@@ -185,7 +190,6 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
             rustgis_data::io::write_path_compared(&ds, Path::new(&path), crs, &gpkg).map_err(|e| e.to_string())?
         };
         let super::PathWritten { left_out, table, notes: placed, declaration_changes } = written;
-        // Old parts of a Shapefile written over that couldn't be removed.
         notes.extend(placed);
         if let Some(note) = rustgis_data::io::left_out_note(&path, &ext, left_out) {
             notes.insert(0, note);

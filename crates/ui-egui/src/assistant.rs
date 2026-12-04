@@ -16,12 +16,15 @@
 //! Requests go out off the frame: on a thread on the desktop, through `Services::http` (the
 //! browser's fetch) on the web. Their replies are taken in by [`RustGisApp::logic`] each frame.
 
-use rustgis_assistant::{Agent, Config, Entry, HttpRequest, HttpResponse, Step, chatgpt, provider};
+use rustgis_assistant::{Agent, AssistantAccess, Config, Entry, HttpRequest, HttpResponse, Step, chatgpt, provider};
+use rustgis_engine::policy::NoProjectFolder;
 
 use crate::{RustGisApp, Slot};
 
 /// The desktop pane's pieces another interface draws the conversation with.
 pub use crate::assistantpane::{approval_details, error, reply};
+
+type PointRead = (u64, Slot<Result<rustgis_engine::cmd::reads::Read, String>>, std::sync::Arc<rustgis_engine::analysis::control::Control>);
 
 /// Where a response lands.
 pub(crate) type Reply = Slot<Result<HttpResponse, rustgis_assistant::Error>>;
@@ -54,6 +57,7 @@ pub struct AssistantState {
     pub(crate) late_pictures: usize,
     /// The request out: its generation and where its response lands.
     pub(crate) inflight: Option<(u64, Reply)>,
+    point_read: Option<PointRead>,
     /// The pieces of the request out's reply, as they stream in (desktop).
     pub(crate) chunks: Option<(u64, Chunks)>,
     /// The settings form is open.
@@ -83,6 +87,10 @@ pub struct AssistantState {
     pub(crate) history_pos: Option<usize>,
     /// "Allow for this conversation" in the approval card.
     pub(crate) always: bool,
+    /// The approval [`Self::always`] was ticked for.
+    pub(crate) always_for: Option<rustgis_assistant::Asking>,
+    /// Show the start of the details when Review it opens the full approval card.
+    pub(crate) reset_approval_scroll: bool,
     pub(crate) loaded: bool,
     /// Settings changed and not yet saved: they are saved once no settings field is being typed in.
     pub(crate) unsaved: bool,
@@ -108,12 +116,23 @@ pub struct AssistantState {
     pub(crate) retry: Option<(u64, web_time::Instant)>,
     /// The user lets the assistant hand tasks to local agents (Claude Code, Codex).
     pub(crate) local_agents: bool,
+    /// What the assistant runs without asking ([`set_access`]). Full access is never saved.
+    access: AssistantAccess,
+    /// Whether the project saved at this path gives Project folder access a folder, looked up
+    /// when the path changes rather than each frame.
+    folder: Option<(Option<std::path::PathBuf>, Result<(), NoProjectFolder>)>,
+    /// The tokens a message took are left out of the conversation (shown unless the user says).
+    pub(crate) hide_tokens: bool,
+    /// Each call has a line of its own instead of sharing one ([`lines`]).
+    pub(crate) every_step: bool,
     /// Agent threads on this computer: their processes, windows and requests (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) threads: crate::agentthreads::Threads,
     /// The user lets agents' requests through without asking (off unless chosen).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) agents_auto: bool,
+    pub(crate) agents_access: AssistantAccess,
+    #[cfg(not(target_arch = "wasm32"))]
+    agents_access_upgrade_checked: bool,
     /// The saved ChatGPT registrations, read once (the file is locked across processes) and
     /// again after a sign-in, sign-out or selection.
     #[cfg(not(target_arch = "wasm32"))]
@@ -141,6 +160,28 @@ impl AssistantState {
     /// what came back, errors and notes.
     pub fn messages(&self) -> &[Entry] {
         self.agent.as_ref().map_or(&[], |a| a.transcript.as_slice())
+    }
+
+    /// A line of the tokens the last message took so far, "at least" when some of its requests
+    /// didn't say; `None` when none did, or when the user turned the line off.
+    pub fn usage_line(&self) -> Option<String> {
+        if self.hide_tokens {
+            return None;
+        }
+        let usage = self.agent.as_ref().and_then(Agent::usage)?;
+        // Digits in threes, apart by a space, which reads the same in every language.
+        let count = |n: u64| {
+            let digits = n.to_string();
+            let threes: Vec<String> = digits.as_bytes().rchunks(3).rev().map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+            threes.join(" ")
+        };
+        let counts = [("input", count(usage.input)), ("output", count(usage.output))];
+        let counts = counts.each_ref().map(|(k, v)| (*k, v.as_str()));
+        Some(if usage.partial {
+            crate::i18n::fmt("Tokens for this message: at least {input} in, {output} out (some requests didn't say)", &counts)
+        } else {
+            crate::i18n::fmt("Tokens for this message: {input} in, {output} out", &counts)
+        })
     }
 
     /// The text so far of a reply still streaming in.
@@ -246,9 +287,194 @@ fn typing(ctx: &egui::Context) -> bool {
     ctx.memory(|m| FIELDS.iter().any(|f| m.has_focus(egui::Id::unique(f))))
 }
 
+/// What the assistant in the pane runs without asking.
+pub fn access(app: &RustGisApp) -> AssistantAccess {
+    app.assistant.access
+}
+
+/// The preference that remembers Ask or Project folder ("project"). Full access is not one.
+const ACCESS_PREF: &str = "assistant_access";
+
+/// The level a launch starts at: Project folder where that was the choice, else Ask. A value
+/// this version doesn't know asks, and is kept until another choice is made.
+fn remembered_access(app: &RustGisApp) -> AssistantAccess {
+    match pref(app, ACCESS_PREF).as_deref() {
+        Some("project") if !cfg!(target_arch = "wasm32") => AssistantAccess::ProjectFolder,
+        _ => AssistantAccess::Ask,
+    }
+}
+
+/// Chooses what the assistant runs without asking, from its next call on, and remembers a choice
+/// other than full access. Only the user's own controls call this: it is no command, so nothing
+/// the assistant or an agent runs can widen it. It leaves connected agents and agent threads as
+/// their settings have them.
+pub fn set_access(app: &mut RustGisApp, access: AssistantAccess) {
+    match access {
+        AssistantAccess::Ask => save_pref(app, ACCESS_PREF, "ask"),
+        AssistantAccess::ProjectFolder => save_pref(app, ACCESS_PREF, "project"),
+        AssistantAccess::Full => {}
+    }
+    apply_access(app, access);
+}
+
+/// [`set_access`] without remembering it.
+fn apply_access(app: &mut RustGisApp, access: AssistantAccess) {
+    app.assistant.access = access;
+    if let Some(agent) = app.assistant.agent.as_mut() {
+        agent.set_access(access);
+    }
+}
+
+/// The access levels offered, with their names. A browser has no project folder.
+pub fn access_choices() -> Vec<(AssistantAccess, &'static str)> {
+    let mut choices = vec![(AssistantAccess::Ask, tl!("Ask"))];
+    if !cfg!(target_arch = "wasm32") {
+        choices.push((AssistantAccess::ProjectFolder, tl!("Project folder")));
+    }
+    choices.push((AssistantAccess::Full, tl!("Full access, for this session")));
+    choices
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const AGENT_WINDOWS_ACCESS: &str = "assistant_agent_windows_access";
+
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_AGENTS_AUTO: &str = "assistant_agents_auto";
+
+/// The remembered level: Ask or Project folder. Unknown or missing levels act as Ask, and Full
+/// access is never restored, as for the built-in assistant.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn outside_access(app: &RustGisApp, key: &str) -> AssistantAccess {
+    match pref(app, key).as_deref() {
+        Some("project") => AssistantAccess::ProjectFolder,
+        _ => AssistantAccess::Ask,
+    }
+}
+
+/// Remembers Ask or Project folder. Full access lasts until RustGIS closes, so it leaves the
+/// remembered level as it was.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_outside_access(app: &RustGisApp, key: &str, level: AssistantAccess) {
+    if key == AGENT_WINDOWS_ACCESS {
+        // The old switch meant a different grant. A downgrade must not revive it.
+        save_pref(app, LEGACY_AGENTS_AUTO, "off");
+    }
+    match level {
+        AssistantAccess::Ask => save_pref(app, key, "ask"),
+        AssistantAccess::ProjectFolder => save_pref(app, key, "project"),
+        AssistantAccess::Full => {}
+    }
+}
+
+/// Tells users about the retired automatic-approval switch when they reach agent windows.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn notice_agent_access_upgrade(app: &mut RustGisApp) {
+    if std::mem::replace(&mut app.assistant.agents_access_upgrade_checked, true)
+        || pref(app, AGENT_WINDOWS_ACCESS).is_some()
+        || pref(app, LEGACY_AGENTS_AUTO).as_deref() != Some("on")
+    {
+        return;
+    }
+    app.session.notify(
+        tl!("Agent windows now start at Ask. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
+        false,
+    );
+    save_pref(app, LEGACY_AGENTS_AUTO, "off");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn outside_access_picker(ui: &mut egui::Ui, label: &str, level: AssistantAccess) -> Option<AssistantAccess> {
+    let folder_hint = tl!("Also opens supported files and creates new exports in the saved project's folder.");
+    let full_hint = tl!(
+        "Also uses files, the internet, scripts and installed plugins until RustGIS closes. Protected files, SQL and changes to app settings still ask."
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        let mut picked = None;
+        for (value, name, hint) in [
+            (AssistantAccess::Ask, tl!("Ask"), tl!("Project edits run. Files, the internet, SQL, scripts and plugins ask.")),
+            (AssistantAccess::ProjectFolder, tl!("Project folder"), folder_hint),
+            (AssistantAccess::Full, tl!("Full access"), full_hint),
+        ] {
+            let response = ui.selectable_label(level == value, name).on_hover_text(hint);
+            if response.clicked() {
+                picked = Some(value);
+            }
+        }
+        picked
+    })
+    .inner
+}
+
+/// Why the chosen level acts as Ask just now, if it does: Project folder without a folder.
+pub fn access_note(app: &mut RustGisApp) -> Option<&'static str> {
+    if app.assistant.access != AssistantAccess::ProjectFolder {
+        return None;
+    }
+    if app.assistant.folder.as_ref().is_none_or(|(path, _)| *path != app.session.path) {
+        let found = app.session.assistant_project_folder().map(|_| ());
+        app.assistant.folder = Some((app.session.path.clone(), found));
+    }
+    match app.assistant.folder.as_ref()?.1 {
+        Ok(()) => None,
+        Err(NoProjectFolder::Unsaved) => Some(tl!("This project isn't saved, so it has no folder: the assistant asks, as at Ask.")),
+        Err(NoProjectFolder::TooBroad) => {
+            Some(tl!("The project is saved in your home folder or above it, so the assistant asks, as at Ask."))
+        }
+    }
+}
+
+/// What a level lets run without asking, for the control's explanation.
+pub fn access_explanation(access: AssistantAccess) -> &'static str {
+    match access {
+        AssistantAccess::Ask => {
+            tl!("Project edits run without asking. Files, the internet, SQL, scripts and plugins wait for your approval.")
+        }
+        AssistantAccess::ProjectFolder => tl!(
+            "Adding data from files in the saved project's folder, and exporting maps, layers and tables to new files there, run without asking. It still asks before overwriting a file, using files elsewhere or hidden ones, the internet, SQL, scripts and plugins. The assistant is told the folder's path. This choice is remembered."
+        ),
+        #[cfg(not(target_arch = "wasm32"))]
+        AssistantAccess::Full => tl!(
+            "The assistant can use files, the internet, scripts and installed plugins without asking. It still asks about protected or unidentified file paths, SQL queries, plugin installs, connections, sign-ins, saved credentials, app settings and replacing the project. It lasts until RustGIS closes."
+        ),
+        #[cfg(target_arch = "wasm32")]
+        AssistantAccess::Full => tl!(
+            "The internet, downloads of exported files, scripts and installed plugins run without asking. It still asks before installing plugins, changing connections, sign-ins, saved credentials or app settings, and replacing the project. It lasts until you close or reload this page."
+        ),
+    }
+}
+
 /// Reads a nonempty preference, including legacy keys awaiting migration.
 pub(crate) fn pref(app: &RustGisApp, key: &str) -> Option<String> {
     app.services.load_pref.as_ref().and_then(|l| l(key)).filter(|v| !v.is_empty())
+}
+
+/// The preference that hides the tokens a message took ("off"), shown otherwise.
+const TOKENS_PREF: &str = "assistant_show_tokens";
+
+/// Shows or hides the tokens each message took, and remembers it.
+pub fn show_tokens(app: &mut RustGisApp, show: bool) {
+    app.assistant.hide_tokens = !show;
+    save_pref(app, TOKENS_PREF, if show { "on" } else { "off" });
+}
+
+/// Whether the tokens each message took are shown.
+pub fn showing_tokens(app: &RustGisApp) -> bool {
+    !app.assistant.hide_tokens
+}
+
+/// The preference that gives each call the assistant makes a line of its own ("on").
+const EVERY_STEP_PREF: &str = "assistant_show_every_step";
+
+/// Gives each call a line of its own, or groups them ([`lines`]), and remembers it.
+pub fn show_every_step(app: &mut RustGisApp, every: bool) {
+    app.assistant.every_step = every;
+    save_pref(app, EVERY_STEP_PREF, if every { "on" } else { "off" });
+}
+
+/// Whether each call the assistant makes has a line of its own.
+pub fn showing_every_step(app: &RustGisApp) -> bool {
+    app.assistant.every_step
 }
 
 /// Saves a preference through the platform hook.
@@ -256,6 +482,11 @@ pub(crate) fn save_pref(app: &RustGisApp, key: &str, value: &str) {
     if let Some(s) = &app.services.save_pref {
         s(key, value);
     }
+}
+
+/// The preference that keeps when a provider's runs pause.
+fn pause_pref(provider: &str) -> String {
+    format!("assistant_pause_{provider}")
 }
 
 /// A provider's settings: its defaults and the environment, then what the user saved.
@@ -269,6 +500,12 @@ fn load_config(app: &mut RustGisApp, provider: &str, ctx: &egui::Context) -> Con
     }
     if provider == "openrouter" {
         c.openrouter_private = pref(app, provider::OPENROUTER_PRIVATE_PREF).as_deref() != Some("off");
+    }
+    if let Some(effort) = pref(app, &format!("assistant_effort_{provider}")).filter(|_| c.login()) {
+        c.effort = effort;
+    }
+    if let Some(pause) = pref(app, &pause_pref(provider)) {
+        c.pause = provider::Pause::from_pref(Some(&pause));
     }
     if !c.login() {
         let legacy = pref(app, &format!("assistant_key_{provider}"));
@@ -328,14 +565,31 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     let mut agent = Agent::new(cfg, &app.session);
     app.assistant.local_agents = pref(app, "assistant_local_agents").as_deref() == Some("on");
+    app.assistant.hide_tokens = pref(app, TOKENS_PREF).as_deref() == Some("off");
+    app.assistant.every_step = pref(app, EVERY_STEP_PREF).as_deref() == Some("on");
+    // A pause set in the environment that isn't one is said, as the command line says it.
+    if let Ok(asked) = std::env::var(provider::PAUSE_ENV)
+        && !asked.trim().is_empty()
+        && !provider::Pause::understood(&asked)
+    {
+        app.session.notify(
+            crate::i18n::fmt(
+                "{name} is {value}, not a number of steps or off: the default is used.",
+                &[("name", provider::PAUSE_ENV), ("value", &asked)],
+            ),
+            true,
+        );
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        app.assistant.agents_auto = pref(app, "assistant_agents_auto").as_deref() == Some("on");
+        app.assistant.agents_access = outside_access(app, AGENT_WINDOWS_ACCESS);
     }
     // The skills switched on (the plugins' too), and the local agents the user allows (desktop).
     agent.set_skills(rustgis_assistant::skills::installed());
+    app.assistant.access = remembered_access(app);
+    agent.set_access(app.assistant.access);
     #[cfg(not(target_arch = "wasm32"))]
-    agent.set_agents_auto(app.assistant.agents_auto);
+    agent.set_agents_auto(app.assistant.agents_access == AssistantAccess::Full);
     app.assistant.skills_rev = rustgis_engine::plugins::revision();
     #[cfg(not(target_arch = "wasm32"))]
     if app.assistant.local_agents {
@@ -356,6 +610,12 @@ pub(crate) fn toggle_settings(app: &mut RustGisApp) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.assistant.settings_pending = None;
+        // Asked for from the connect view: the settings show, whether or not they were open
+        // under it.
+        if std::mem::take(&mut app.connect.view) {
+            app.assistant.settings = true;
+            return;
+        }
     }
     app.assistant.settings = !app.assistant.settings;
 }
@@ -510,9 +770,22 @@ pub(crate) fn save_config(app: &mut RustGisApp, c: &Config, ctx: &egui::Context)
     if c.provider == "openrouter" {
         save_pref(app, provider::OPENROUTER_PRIVATE_PREF, provider::remember_key_value(c.openrouter_private));
     }
+    // The environment's choice stays there, unless another was made here.
+    // A value this RustGIS doesn't read (a newer one's) stays as it is unless another is chosen.
+    let stored = pref(app, &pause_pref(&c.provider));
+    let unread = stored.as_deref().is_some_and(|v| !provider::Pause::understood(v));
+    let keep = unread && c.pause == provider::Pause::ByBilling;
+    if !keep && (c.pause != Config::from_env(&c.provider).pause || stored.is_some()) {
+        save_pref(app, &pause_pref(&c.provider), &c.pause.to_pref());
+    }
     // A key from the environment stays there; a sign-in's tokens live in their own file.
     let from_env = Config::from_env(&c.provider).key;
     if c.login() {
+        let name = format!("assistant_effort_{}", c.provider);
+        // The environment's choice stays there, unless another was made here.
+        if c.effort != Config::from_env(&c.provider).effort || pref(app, &name).is_some() {
+            save_pref(app, &name, &c.effort);
+        }
         return;
     }
     let pref_key = format!("assistant_key_{}", c.provider);
@@ -663,6 +936,9 @@ pub(crate) fn apply_config(app: &mut RustGisApp, cfg: Config) {
 
 /// Forgets the request out: its response, the pieces of it and a retry waiting.
 fn drop_request(state: &mut AssistantState) {
+    if let Some((_, _, control)) = state.point_read.take() {
+        control.cancel();
+    }
     state.inflight = None;
     state.chunks = None;
     state.retry = None;
@@ -733,6 +1009,38 @@ pub(crate) fn follow(app: &mut RustGisApp, step: Step, ctx: &egui::Context) {
     if !app.session.extensions().is_on(rustgis_engine::extensions::ASSISTANT.id) {
         return;
     }
+    if step == Step::Read {
+        let Some(agent) = &mut app.assistant.agent else {
+            return;
+        };
+        let generation = agent.generation();
+        let Some(ahead) = agent.take_read() else {
+            return;
+        };
+        let control = rustgis_engine::analysis::control::Control::stoppable();
+        let slot = Slot::default();
+        let out = slot.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ctl = control.clone();
+            let diagnostics = app.session.diagnostics.capture();
+            crate::work_off_frame("assistant-identify", &slot, move || {
+                let _diagnostics = diagnostics.enter();
+                *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ahead.run(&ctl));
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let wake = ctx.clone();
+            ahead.run_async(Box::new(move |answer| {
+                *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+                wake.request_repaint();
+            }));
+        }
+        app.assistant.point_read = Some((generation, slot, control));
+        ctx.request_repaint();
+        return;
+    }
     if let Step::Retry(after) = step {
         let generation = app.assistant.agent.as_ref().map_or(0, Agent::generation);
         app.assistant.retry = Some((generation, web_time::Instant::now() + after));
@@ -782,6 +1090,11 @@ pub(crate) fn turned_off(app: &mut RustGisApp) {
     let signing_in = false;
     // A message not sent yet stays in the message box.
     app.assistant.hold();
+    // Full access ends with the assistant: turned on again, it is back at the remembered level.
+    let had_full = app.assistant.access == AssistantAccess::Full;
+    if had_full {
+        apply_access(app, remembered_access(app));
+    }
     if let Some(agent) = app.assistant.agent.as_mut() {
         agent.suspend();
     }
@@ -792,6 +1105,9 @@ pub(crate) fn turned_off(app: &mut RustGisApp) {
         || !app.assistant.input.trim().is_empty()
         || app.assistant.pictures.any();
     let mut said = Vec::new();
+    if had_full {
+        said.push(tl!("The AI Assistant's full access ended.").to_string());
+    }
     if busy {
         said.push(tl!("The AI Assistant's running request was stopped; what it had already done stays.").to_string());
     }
@@ -888,6 +1204,18 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             app.session.notify(tl!("The assistant is busy; stop it or wait for it to finish."), true);
         }
     }
+    if let Some((generation, slot, _)) = &app.assistant.point_read {
+        let generation = *generation;
+        let answer = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(answer) = answer {
+            app.assistant.point_read = None;
+            if let Some(step) = with_agent(app, |agent, s| agent.finish_read(generation, answer, s)) {
+                follow(app, step, ctx);
+            }
+        } else {
+            ctx.request_repaint_after(web_time::Duration::from_millis(100));
+        }
+    }
     // The reply's text so far, as it streams in.
     if let Some((generation, chunks)) = &app.assistant.chunks {
         let generation = *generation;
@@ -934,9 +1262,14 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                 if catalog.is_empty() {
                     return Err("No models are available for this account.".into());
                 }
+                let mut dropped = None;
                 if let Some(a) = app.assistant.agent.as_mut() {
                     provider::use_catalog(&mut a.config, &catalog, false);
                     app.assistant.unsaved = true;
+                    dropped = Some(a.config.clone());
+                }
+                if let Some(cfg) = dropped {
+                    say_dropped_effort(app, &cfg);
                 }
                 let ids = catalog.iter().map(|m| m.id.clone()).collect();
                 app.assistant.catalog = catalog;
@@ -1076,6 +1409,177 @@ fn send_from(app: &mut RustGisApp, text: String, from_box: bool, ctx: &egui::Con
     follow(app, step, ctx);
 }
 
+/// A tool call in plain words: the command's name and the layer it is given, or what the tool does.
+/// In logical order: the caller puts the line it goes into in display form once.
+pub fn plain_call(app: &RustGisApp, name: &str, summary: &str) -> String {
+    use crate::i18n::fmt_raw;
+    use serde_json::Value;
+    const LONGEST: usize = 60;
+    // A subagent's calls are marked as its.
+    let (mark, summary) = match summary.strip_prefix("↳ ") {
+        Some(rest) => ("↳ ", rest),
+        None => ("", summary),
+    };
+    let first = summary.split_whitespace().next().unwrap_or_default();
+    // The summary's parameters, unless they were too long for it.
+    let args: Value = summary.split_once(' ').and_then(|(_, json)| serde_json::from_str(json).ok()).unwrap_or_default();
+    // A text, or a number (a table's id), as it was given.
+    let arg = |path: &str| {
+        let text = match args.pointer(path) {
+            Some(Value::String(t)) => Some(t.trim().to_string()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        text.filter(|t| !t.is_empty()).map(|t| rustgis_assistant::tools::clip(&t, LONGEST))
+    };
+    let words = match name {
+        "run_command" => {
+            let label = match app.session.registry.get(first) {
+                // Without the dots of a label that opens a dialog: here it ran.
+                Some(spec) => tl_raw!(spec.label).trim_end_matches('…').to_string(),
+                None => rustgis_assistant::tools::clip(first, LONGEST),
+            };
+            match arg("/layer") {
+                Some(layer) => format!("{label} · {layer}"),
+                None => label,
+            }
+        }
+        "run_tool" => match arg("/tool") {
+            Some(tool) => fmt_raw("Ran the tool {tool}", &[("tool", &tool)]),
+            None => tl_raw!("Ran a tool").to_string(),
+        },
+        "run" => {
+            // The commands of each line, by name, from the whole script; the line is cut after.
+            let script = args.pointer("/script").and_then(Value::as_str).unwrap_or_default();
+            let named: Vec<String> = script
+                .lines()
+                .filter_map(|l| l.split_whitespace().next().filter(|w| !w.starts_with('#')))
+                .map(|id| app.session.registry.get(id).map_or(id.to_string(), |s| tl_raw!(s.label).trim_end_matches('…').to_string()))
+                .collect();
+            match named.as_slice() {
+                [] => tl_raw!("Ran several commands").to_string(),
+                names => fmt_raw("Ran {commands}", &[("commands", &rustgis_assistant::tools::clip(&names.join(", "), LONGEST))]),
+            }
+        }
+        "list_layers" => tl_raw!("Looked at the layers").to_string(),
+        "view_map" => tl_raw!("Looked at the map").to_string(),
+        "search_commands" => tl_raw!("Looked for a command").to_string(),
+        "search_tools" => tl_raw!("Looked for a tool").to_string(),
+        "describe_tool" => tl_raw!("Read about a tool").to_string(),
+        // A table, when given, is what is read (as read_features takes it).
+        "read_features" => match arg("/table").or_else(|| arg("/layer")) {
+            Some(layer) => fmt_raw("Read features of {layer}", &[("layer", &layer)]),
+            None => tl_raw!("Read features").to_string(),
+        },
+        "search_docs" | "read_doc" => tl_raw!("Read the user guide").to_string(),
+        "load_skill" => tl_raw!("Loaded a skill").to_string(),
+        "delegate" => tl_raw!("Handed a task to a subagent").to_string(),
+        _ => rustgis_assistant::tools::clip(summary, LONGEST),
+    };
+    let query = if matches!(name, "search_commands" | "search_tools" | "search_docs") {
+        arg("/query")
+    } else {
+        arg("/tool").filter(|_| name == "describe_tool")
+    };
+    match query {
+        Some(query) => format!("{mark}{words}: {query}"),
+        None => format!("{mark}{words}"),
+    }
+}
+
+/// A line of the conversation as it is drawn ([`lines`]), each entry with its place in
+/// [`AssistantState::messages`].
+pub enum Line<'a> {
+    /// A message, a note, an error, or a call on a line of its own.
+    Entry(usize, &'a Entry),
+    /// Calls that share a line.
+    Steps(Steps<'a>),
+}
+
+/// Two or more calls that share a line, which opens to show each.
+pub struct Steps<'a> {
+    /// The calls ([`Entry::Tool`]), oldest first.
+    pub calls: Vec<(usize, &'a Entry)>,
+    /// More may still join them: the run they are part of goes on.
+    pub running: bool,
+}
+
+/// The conversation as it is drawn. Unless every step is asked for ([`showing_every_step`]), the
+/// calls between one message, note or error and the next share a line, which stands where the
+/// latest of them was made: what the model said between them comes before it, and what it said
+/// after them (its reply) comes after. Messages, notes (a pause, a stop, a retry) and errors are
+/// never part of it.
+pub fn lines(app: &RustGisApp) -> Vec<Line<'_>> {
+    let entries = app.assistant.messages();
+    if app.assistant.every_step {
+        return entries.iter().enumerate().map(|(i, e)| Line::Entry(i, e)).collect();
+    }
+    let mut lines = Vec::new();
+    let mut calls = Vec::new();
+    // What the model said since the last call: before the calls' line if another call follows.
+    let mut said = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        match e {
+            Entry::Tool { .. } => {
+                lines.append(&mut said);
+                calls.push((i, e));
+            }
+            Entry::Assistant(_) if !calls.is_empty() => said.push(Line::Entry(i, e)),
+            Entry::Assistant(_) => lines.push(Line::Entry(i, e)),
+            Entry::User(_) | Entry::Note(_) | Entry::Error(_) => {
+                share_line(&mut lines, &mut calls, false);
+                lines.append(&mut said);
+                lines.push(Line::Entry(i, e));
+            }
+        }
+    }
+    share_line(&mut lines, &mut calls, app.assistant.busy());
+    lines.append(&mut said);
+    lines
+}
+
+/// Puts the calls gathered on one line of [`lines`]; one call alone keeps its own.
+fn share_line<'a>(lines: &mut Vec<Line<'a>>, calls: &mut Vec<(usize, &'a Entry)>, running: bool) {
+    if calls.len() > 1 {
+        lines.push(Line::Steps(Steps { calls: std::mem::take(calls), running }));
+    } else {
+        lines.extend(calls.drain(..).map(|(i, e)| Line::Entry(i, e)));
+    }
+}
+
+/// What the line of calls that share one says: how many, how many of them failed or were
+/// declined, and while the run goes on, the latest in words ([`plain_call`]). In display form.
+pub fn steps_line(app: &RustGisApp, steps: &Steps<'_>) -> String {
+    use crate::i18n::fmt_raw;
+    let (mut failed, mut declined) = (0, 0);
+    for (_, e) in &steps.calls {
+        if let Entry::Tool { result, error: true, .. } = e {
+            if result == rustgis_assistant::DECLINED {
+                declined += 1;
+            } else {
+                failed += 1;
+            }
+        }
+    }
+    let count = steps.calls.len().to_string();
+    let count = [("count", count.as_str())];
+    // "Actions", not "steps": a step, as the pause settings count them, may make several.
+    let mut parts =
+        vec![if steps.running { fmt_raw("{count} actions so far", &count) } else { fmt_raw("Worked through {count} actions", &count) }];
+    if failed > 0 {
+        parts.push(fmt_raw("{count} failed", &[("count", &failed.to_string())]));
+    }
+    if declined > 0 {
+        parts.push(fmt_raw("{count} declined", &[("count", &declined.to_string())]));
+    }
+    if steps.running
+        && let Some((_, Entry::Tool { name, summary, error, .. })) = steps.calls.last()
+    {
+        parts.push(format!("{} {}", if *error { "✗" } else { "✓" }, plain_call(app, name, summary)));
+    }
+    crate::i18n::display(&parts.join(" · "))
+}
+
 /// An action waiting for the user's approval.
 #[derive(Clone)]
 pub struct Approval {
@@ -1117,8 +1621,37 @@ pub fn stop(app: &mut RustGisApp) {
     if let Some(a) = app.assistant.agent.as_mut() {
         a.stop();
     }
+    app.assistant.always = false;
     drop_request(&mut app.assistant);
     app.assistant.hold();
+}
+
+/// Whether the run paused and [`resume`] goes on with it.
+pub fn can_continue(app: &RustGisApp) -> bool {
+    app.assistant.agent.as_ref().is_some_and(Agent::can_continue) && !key_loading(app)
+}
+
+/// Goes on with a paused run. With `never`, the provider's runs no longer pause by their steps,
+/// which is remembered. A message being written stays in the box.
+pub fn resume(app: &mut RustGisApp, never: bool, ctx: &egui::Context) {
+    if !can_continue(app) {
+        return;
+    }
+    if never && let Some(agent) = app.assistant.agent.as_mut() {
+        agent.config.pause = provider::Pause::Never;
+        let name = pause_pref(&agent.config.provider);
+        save_pref(app, &name, &provider::Pause::Never.to_pref());
+    }
+    if let Some(step) = with_agent(app, |a, s| a.resume(s)) {
+        follow(app, step, ctx);
+    }
+}
+
+/// The steps after which the provider's runs pause, as the user changes it in a settings form;
+/// `None` for never. Called on an edit, not each time the form is drawn. The choice is kept as
+/// made, even where it matches the default: only Default goes back to pausing by billing.
+pub fn pause_choice(cfg: &mut Config, after: Option<u32>) {
+    cfg.pause = after.map_or(provider::Pause::Never, provider::Pause::After);
 }
 
 /// Puts a message that isn't being sent into the input box: as the draft when the box is empty
@@ -1135,9 +1668,14 @@ fn to_box(state: &mut AssistantState, text: &str) {
 /// be sent ([`AssistantState::sending_when_ready`]) isn't sent into the new one: it stays in the
 /// box.
 pub fn new_conversation(app: &mut RustGisApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.connect.view = false;
+    }
     if let Some(a) = app.assistant.agent.as_mut() {
         a.clear();
     }
+    app.assistant.always = false;
     app.assistant.hold();
     drop_request(&mut app.assistant);
     end_threads(app);
@@ -1202,6 +1740,18 @@ pub fn choose_provider(app: &mut RustGisApp, cfg: &mut Config, id: &str, ctx: &e
     }
 }
 
+/// Says that the effort chosen isn't sent, because the model doesn't list it, and which is, as
+/// the command line says it. Nothing when it is sent.
+fn say_dropped_effort(app: &mut RustGisApp, cfg: &Config) {
+    if cfg.effort_dropped() {
+        let text = crate::i18n::fmt(
+            "The effort {effort} isn't offered for {model}; {used} is used.",
+            &[("effort", cfg.effort.trim()), ("model", &cfg.model), ("used", cfg.effort_sent())],
+        );
+        app.session.notify(text, false);
+    }
+}
+
 /// Applies what a settings form made of the provider's settings and of "Remember the key"; `before`
 /// is what the form started from. Nothing changes when they are the same.
 pub fn apply_settings(app: &mut RustGisApp, mut cfg: Config, before: (Config, bool), ctx: &egui::Context) {
@@ -1210,6 +1760,12 @@ pub fn apply_settings(app: &mut RustGisApp, mut cfg: Config, before: (Config, bo
     }
     if (cfg.clone(), app.assistant.remember_key) == before {
         return;
+    }
+    // Another model, or another level, that leaves the one chosen unsent is said, and so is
+    // another level used in its place.
+    let changed = cfg.model != before.0.model || cfg.effort != before.0.effort;
+    if changed && (!before.0.effort_dropped() || before.0.effort_sent() != cfg.effort_sent()) {
+        say_dropped_effort(app, &cfg);
     }
     if app.assistant.remember_key != before.1 {
         save_pref(app, provider::REMEMBER_KEY_PREF, provider::remember_key_value(app.assistant.remember_key));
@@ -1373,4 +1929,23 @@ pub(crate) fn peer_replaced(app: &mut RustGisApp) {
     // Not sent into the peer's project: it stays in the box.
     app.assistant.hold();
     app.assistant.always = false;
+}
+
+#[cfg(test)]
+mod point_read_tests {
+    use super::*;
+
+    #[test]
+    fn identify_pending_point_read_uses_bounded_polling() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.assistant.point_read = Some((0, crate::Slot::default(), rustgis_engine::analysis::control::Control::stoppable()));
+        let ctx = egui::Context::default();
+        let mut delay = std::time::Duration::ZERO;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| poll(&mut app, ui.ctx()));
+            output.textures_delta.clear();
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(delay >= std::time::Duration::from_millis(50) && delay <= std::time::Duration::from_millis(100), "{delay:?}");
+    }
 }

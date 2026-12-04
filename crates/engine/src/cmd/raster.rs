@@ -38,7 +38,7 @@ pub fn commands() -> Vec<C> {
             .inputs(crate::cmd::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view()
             .params(r#"{"layer"?:name|id}"#),
         C::new("layer.addDataBytes", "Add Data (from file contents)", "Home › Add", add_bytes::<MAX_UPLOAD_BYTES>).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"? (as layer.addData)}"#),
+            .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.dbf|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData)}"#),
         C::new("raster.symbology", "Symbology", "Style › Rendering", symbology).when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: 1.., "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?, "azimuth"?, "altitude"?, "zFactor"?, "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "generalize"?: 0..10000|null (shadedRelief: generalisation, in metres: the lights read from the slopes (sun, fill light, rock) are worked out from the heights smoothed with a Gaussian of that size, so small landforms fade and large ones stay; the colour ramp keeps each cell's own height; left out, kept; outside 0 to 10000, refused; null or 0, the default: none), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light, from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "grey"?: bool (shadedRelief without its colour ramp)}"#,
         ),
@@ -87,7 +87,7 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_raster)
         .params(r#"{"layer"?, "brightness"?: -100..100, "contrast"?: -100..100, "gamma"?: 0.1..10}"#),
-        C::new("raster.setDefaultStyle", "Save as Default Raster Style", "Style › Rendering", set_default_style).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+        C::new("raster.setDefaultStyle", "Save as Default Raster Style", "Style › Rendering", set_default_style).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(
             r#"{"fromLayer"?: bool (the active or named layer's colour ramp stretch; the settings apply to every raster added later that would be a grey stretch, opened files and analysis results alike), "layer"?, "ramp"?, "invert"?: bool, "stretch"?: "none"|"minMax"|"percentClip"|"standardDeviation"|"histogramEqualize", "low"?, "high"?: %, "n"?: deviations, "resampling"?: "nearest"|"bilinear", "reset"?: bool (back to the black-to-white grey stretch)}"#,
         ),
         C::new("raster.info", "Raster Information", "Data › Information", info).view().when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?}"#),
@@ -164,7 +164,7 @@ fn channel_range(rl: &RasterLayer, r: &Raster, i: usize) -> Option<(f64, f64)> {
     let band = *rl.style.renderer.bands().get(i)?;
     let masked = rl.masked_stats();
     let stats = masked.as_ref().and_then(|m| m.get(i)).or_else(|| r.bands.get(band).map(|b| &b.stats))?;
-    let n = Normalizer::for_channel(rl.style.stretch, i, stats, &r.data_type);
+    let n = Normalizer::drawn(&rl.style, r, i, stats);
     Some((n.lo, n.hi))
 }
 
@@ -355,8 +355,11 @@ pub fn add_raster(s: &mut Session, name: &str, layer: RasterLayer) -> CmdResult 
 pub(crate) fn add_raster_after(s: &mut Session, name: &str, mut layer: RasterLayer, zoom: Option<bool>) -> CmdResult {
     // A scan has no coordinates: it is laid over what the view shows, and says so.
     let mut laid = None;
+    // A placement given (a PDF's layers) is said by the caller, once for them all.
+    let given = layer.placement.is_some();
     if let Some(d) = layer.data.as_mut().filter(|d| !d.georeferenced) {
-        let bbox = scan_box(s, d.width, d.height);
+        // Where it is to lie when given (a PDF's layers all lie where the first does).
+        let bbox = layer.placement.unwrap_or_else(|| scan_box(s, d.width, d.height));
         Arc::make_mut(d).place(bbox).map_err(|e| format!("{name}: {e}"))?;
         layer.placement = Some(bbox);
         laid = Some(bbox);
@@ -386,7 +389,9 @@ pub(crate) fn add_raster_after(s: &mut Session, name: &str, mut layer: RasterLay
     let mut v = json!({"layer": id, "width": w, "height": h, "bands": n});
     if let Some(bbox) = laid {
         let note = "it has no coordinates, so it is drawn over the current view until it is georeferenced";
-        s.notify(format!("{unique}: {note}"), false);
+        if !given {
+            s.notify(format!("{unique}: {note}"), false);
+        }
         v["georeferenced"] = json!(false);
         v["placedOver"] = json!(bbox);
         v["note"] = json!(note);
@@ -594,10 +599,24 @@ pub(crate) fn loss_lines(losses: Vec<(String, rustgis_data::loss::Note)>) -> Vec
 /// Opens a raster file by path; `ignored` is said with what reading it lost (options given that
 /// don't apply to it).
 pub fn add_path(s: &mut Session, path: &str, name: Option<&str>, page: Option<&str>, scan: bool, ignored: Option<String>) -> CmdResult {
-    let (mut r, tiled) = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan)) {
+    let read = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan)) {
         Some(r) => r,
         None => read_raster_as(path, page, scan),
-    }?;
+    };
+    add_path_read(s, path, name, page, scan, ignored, read)
+}
+
+/// [`add_path`], with the file read.
+fn add_path_read(
+    s: &mut Session,
+    path: &str,
+    name: Option<&str>,
+    page: Option<&str>,
+    scan: bool,
+    ignored: Option<String>,
+    read: RasterRead,
+) -> CmdResult {
+    let (mut r, tiled) = read?;
     r.lost.extend(ignored);
     if scan {
         r = r.into_scan().map_err(|e| format!("{path}: {e}"))?;
@@ -611,6 +630,134 @@ pub fn add_path(s: &mut Session, path: &str, name: Option<&str>, page: Option<&s
     // A PDF's page, kept so the project opens the same page again.
     rl.subdataset = page.map(str::to_string);
     add_raster(s, &name, rl)
+}
+
+/// Whether `layer.addData` opens the PDF at `path` as its PDF layers (#3442): a page placed by its
+/// coordinates, unless `"pdfLayers": false`, or one of its layers is asked for ("1#Rios").
+pub(crate) fn wants_pdf_layers(path: &str, p: &Value, page: Option<&str>, scan: bool) -> Result<bool, String> {
+    if !raster::PDF_PAGES || !raster::is_pdf_name(path) {
+        return Ok(false);
+    }
+    let wanted = match p.get("pdfLayers") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or("\"pdfLayers\" must be true or false")?,
+    };
+    Ok(wanted && !scan && !page.is_some_and(|p| p.contains(raster::PDF_LAYER_MARK)))
+}
+
+/// A PDF's page read for [`add_pdf`]: its PDF layers, and the page as one picture when it has
+/// none or they can't be read.
+pub(crate) type PdfRead = (Result<raster::PdfLayers, String>, Option<RasterRead>);
+
+/// Reads the PDF at `path` for [`add_pdf`] (ahead, off the frame, in the app).
+pub(crate) fn read_pdf(path: &str, page: Option<&str>) -> PdfRead {
+    let layers = raster::read_pdf_layers(Path::new(path), page);
+    // Cancel ends the read: the page isn't read again as one picture.
+    let cancelled = matches!(layers, Err(rustgis_data::DataError::Cancelled));
+    let mut layers = layers.map_err(|e| e.to_string());
+    // A page without layers comes as one picture from the same read of the file.
+    let picture = layers.as_mut().ok().and_then(|l| l.picture.take()).map(|r| Ok((r, false)));
+    let drawn = cancelled || layers.as_ref().is_ok_and(|l| !l.layers.is_empty());
+    let picture = picture.or_else(|| (!drawn).then(|| read_raster_as(path, page, false)));
+    (layers, picture)
+}
+
+/// The key [`read_pdf`]'s read ahead is kept by.
+pub(crate) fn pdf_key(path: &str, page: Option<&str>) -> String {
+    format!("pdf-layers:{}", read_key(path, page, false))
+}
+
+/// Opens the PDF at `path` (its `page`) as a group of its PDF layers, or as one picture when it
+/// has none, saying why when they couldn't be read.
+pub(crate) fn add_pdf(s: &mut Session, path: &str, name: Option<&str>, page: Option<&str>, ignored: Option<String>) -> CmdResult {
+    let (lost, picture) = match super::reads::take::<PdfRead>(s, &pdf_key(path, page)).unwrap_or_else(|| read_pdf(path, page)) {
+        (Ok(all), None) => return add_pdf_layers(s, PdfFile::Path(path), name, all, ignored, None),
+        (Ok(all), Some(picture)) => (all.lost, picture),
+        (Err(e), Some(picture)) => (vec![format!("{e}: the page is read as one picture")].into(), picture),
+        (Err(e), None) => return Err(format!("{path}: {e}")),
+    };
+    let picture = picture.map(|(mut r, tiled)| {
+        r.lost.extend(lost);
+        (r, tiled)
+    });
+    add_path_read(s, path, name, page, false, ignored, picture)
+}
+
+/// Where a PDF's layers are read again from: its file, or its contents (an upload or a download)
+/// and their file name.
+pub(crate) enum PdfFile<'a> {
+    Path(&'a str),
+    Bytes(&'a str, &'a std::sync::Arc<Vec<u8>>),
+}
+
+/// Adds a PDF page's layers as a group named `name` or after the file: the PDF's first on top,
+/// each shown or hidden as the PDF opens it, and what was read of them said, with `ignored` (the
+/// options given that don't apply to it). `zoom` is the adding command's.
+fn add_pdf_layers(
+    s: &mut Session,
+    file: PdfFile<'_>,
+    name: Option<&str>,
+    mut all: raster::PdfLayers,
+    ignored: Option<String>,
+    zoom: Option<bool>,
+) -> CmdResult {
+    if s.map().groups.len() >= rustgis_map::MAX_GROUPS {
+        return Err(format!("a map holds at most {} groups", rustgis_map::MAX_GROUPS));
+    }
+    let (path, full) = match file {
+        PdfFile::Path(path) => (path, std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string())),
+        PdfFile::Bytes(file_name, _) => (file_name, file_name.to_string()),
+    };
+    let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("PDF");
+    // Cut to MAX_LAYER_NAME characters and said. layer.rename refuses a longer name instead (#1817).
+    let mut title = name.unwrap_or(stem).to_string();
+    let most = super::layer::MAX_LAYER_NAME;
+    if title.chars().count() > most {
+        title = format!("{}\u{2026}", title.chars().take(most - 1).collect::<String>());
+        all.lost.push(format!("the group's name is cut to {most} characters"));
+    }
+    all.lost.extend(ignored);
+    let names: Vec<String> = all.layers.iter().map(|l| l.name.clone()).collect();
+    let mut ids = Vec::with_capacity(names.len());
+    // A page without coordinates: its layers laid over one part of the view, though the first
+    // frames an empty map.
+    let laid = all.layers.first().filter(|l| !l.raster.georeferenced).map(|l| scan_box(s, l.raster.width, l.raster.height));
+    // The bottom first, so that each lies over those under it, as in the PDF.
+    for l in all.layers.into_iter().rev() {
+        let mut rl = match file {
+            PdfFile::Path(_) => RasterLayer::from_path(l.raster, full.clone()),
+            PdfFile::Bytes(file_name, bytes) => RasterLayer::from_shared(l.raster, file_name, bytes.clone()),
+        };
+        rl.subdataset = Some(l.subdataset);
+        rl.placement = laid;
+        let id = add_raster_after(s, &l.name, rl, zoom)?["layer"]
+            .as_u64()
+            .and_then(|i| u32::try_from(i).ok())
+            .ok_or("the layer wasn't added")?;
+        if let Some(layer) = s.map_mut().layer_mut(id) {
+            layer.visible = l.visible;
+        }
+        ids.push(id);
+    }
+    // Top first, as the map draws them.
+    ids.reverse();
+    let mut group = rustgis_map::LayerGroup::new(title.as_str());
+    group.children = ids.clone();
+    let group_id = s.map_mut().add_group(group);
+    for note in all.lost {
+        s.say(note.prefixed(&title));
+    }
+    let more = names.len().saturating_sub(20);
+    let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+    let shown = names.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+    s.notify(format!("{title}: added {} PDF layers ({shown}{tail})", names.len()), false);
+    if laid.is_some() {
+        s.notify(
+            format!("{title}: it has no coordinates, so its layers are drawn over the current view until they are georeferenced"),
+            false,
+        );
+    }
+    Ok(json!({"group": group_id, "layers": ids}))
 }
 
 /// The page `"layer"` asks for when `path` is a PDF's: its number, given as text or as a whole
@@ -632,11 +779,12 @@ pub(crate) fn pdf_page(path: &str, p: &Value) -> Result<Option<String>, String> 
 
 /// Whether a whole file downloaded from `url` is read off the frame before it is added
 /// (`layer.addDownload` with `p`): a PDF's page to draw, or a GRIB file (whose fields can be
-/// many). Its file name, page and whether it is placed by its coordinates (not `"as": "scan"`).
+/// many). Its file name, page, whether it is placed by its coordinates (not `"as": "scan"`), and
+/// whether a PDF's page is read as its PDF layers (#3442).
 /// `None` for anything else, or a page that can't be read here, which `layer.addDownload` reads
 /// (or refuses) as it adds it.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Option<String>, bool)> {
+pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Option<String>, bool, bool)> {
     let plain = ["service", "coverage", "geolibreProject", "geolibreLayer"]
         .iter()
         .all(|k| p.get(k).is_none_or(|v| v.is_null() || v.as_bool() == Some(false)));
@@ -645,18 +793,75 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
     }
     let name = super::layer::url_file_name(url, bytes)
         .ok()
-        .filter(|n| (raster::PDF_PAGES && raster::is_pdf_name(n)) || raster::grib::is_grib_name(n))?;
+        .filter(|n| (raster::PDF_PAGES && raster::is_pdf_name(n)) || raster::grib::is_grib_name(n) || super::layer::is_parquet_name(n))?;
     let page = pdf_page(&name, p).ok()?;
     let scan = wants_scan(p, &name).ok()?;
-    Some((name, page, !scan))
+    let layers = wants_pdf_layers(&name, p, page.as_deref(), scan).ok()?;
+    Some((name, page, !scan, layers))
 }
 
-/// Draws a downloaded PDF's page, or reads a downloaded GRIB file, off the frame
-/// ([`download_page`]), for [`crate::Session::download_landed_page`]: from bytes its retry or
-/// landing state already shares, without copying a PDF.
+/// A downloaded file read off the frame ([`read_download_shared_page`]): a page as one picture
+/// (or a GRIB file's field), or a PDF page's layers (#3442); or a Parquet file's rows
+/// ([`read_download_rows`], #3539), `None` for a GeoParquet read in place.
+pub enum DownloadRead {
+    Page(Raster),
+    Layers(raster::PdfLayers),
+    Rows(Option<Box<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>>),
+}
+
+/// Whether a download named `name` is read off the frame by [`read_download_rows`] rather than
+/// [`read_download_shared_page`]: a Parquet file.
+pub fn reads_rows(name: &str) -> bool {
+    super::layer::is_parquet_name(name)
+}
+
+/// A downloaded Parquet file's rows, read off the frame as `layer.addDownload` with `p` would read
+/// them (#3539): a standalone table whole, with its "fields"; a GeoParquet whole unless it is read
+/// in place. Its opening is let go, so the command opens it again from the bytes (its footer).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn read_download_shared_page(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: Option<&str>, place: bool) -> Result<Raster, String> {
-    raster::read_shared_page(name, bytes, page, place).map_err(|e| format!("{name}: {e}"))
+pub fn read_download_rows(name: &str, bytes: std::sync::Arc<Vec<u8>>, p: &Value) -> Result<DownloadRead, String> {
+    let fields = super::layer::chosen_fields(p)?;
+    let (_, whole) = super::layer::open_read(name, bytes, fields.as_deref(), b(p, "stream")).map_err(|e| format!("{name}: {e}"))?;
+    Ok(DownloadRead::Rows(whole.map(Box::new)))
+}
+
+/// Draws a downloaded PDF's page (as its PDF layers when `layers`), or reads a downloaded GRIB
+/// file, off the frame ([`download_page`]), for [`crate::Session::download_landed_page`]: from
+/// bytes its retry or landing state already shares, without copying a PDF.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_download_shared_page(
+    name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    page: Option<&str>,
+    place: bool,
+    layers: bool,
+) -> Result<DownloadRead, String> {
+    if layers {
+        return read_shared_pdf(name, bytes, page);
+    }
+    raster::read_shared_page(name, bytes, page, place).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
+}
+
+/// A PDF's contents named `name` read as [`read_pdf`] reads its file: its page's PDF layers, or
+/// the page as one picture when it has none, or they can't be read (said); Cancel ends the read.
+pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: Option<&str>) -> Result<DownloadRead, String> {
+    let picture = |lost: rustgis_data::loss::Notes, r: Option<Raster>| -> Result<DownloadRead, String> {
+        let mut r = match r {
+            Some(r) => r,
+            None => raster::read_shared_page(name, bytes.clone(), page, true).map_err(|e| format!("{name}: {e}"))?,
+        };
+        r.lost.extend(lost);
+        Ok(DownloadRead::Page(r))
+    };
+    match raster::read_shared_pdf_layers(name, bytes.clone(), page) {
+        Ok(all) if !all.layers.is_empty() => Ok(DownloadRead::Layers(all)),
+        Ok(mut all) => {
+            let r = all.picture.take();
+            picture(all.lost, r)
+        }
+        Err(e @ rustgis_data::DataError::Cancelled) => Err(format!("{name}: {e}")),
+        Err(e) => picture(vec![format!("{e}: the page is read as one picture")].into(), None),
+    }
 }
 
 /// The raster at `path` (a PDF's `page`), read whole, or for a large tiled GeoTIFF on this
@@ -827,16 +1032,80 @@ pub(crate) fn bytes_is_jpeg2000(p: &Value) -> bool {
 /// Imports base64 file contents, applying the platform's upload cap before decoding.
 fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     use base64::Engine;
+    let encoding = super::layer::dbf_encoding(p)?;
     let raw_name = ps(p, "fileName").ok_or("fileName is required")?;
     let name = bytes_file_name(raw_name).ok_or("fileName is required")?.to_string();
     let data = ps(p, "data").ok_or("data is required")?;
     // Base64 is 4 characters per 3 bytes; refuse files past the upload limit before decoding.
-    let padding = if data.ends_with("==") { 2 } else { usize::from(data.ends_with('=')) };
-    if (data.len() / 4 * 3).saturating_sub(padding) > LIMIT {
+    if decoded_len(data) > LIMIT {
         return Err(rustgis_data::io::file_size_error(&name, LIMIT as u64));
     }
+    // A Parquet file the desktop app read ahead (#3539): its bytes, its opening and its rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(read) = super::reads::take::<ParquetBytes>(s, &bytes_key(&name)) {
+        let (bytes, opened) = read?;
+        super::layer::dbf_encoding_ignored(s, encoding.as_deref());
+        wants_scan(p, &name)?;
+        let (source, whole) = opened?;
+        return super::layer::add_source_read(s, p, super::layer::Origin::Bytes(&name, bytes), Some(source), whole, b(p, "zoom"));
+    }
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
-    add_named_bytes(s, p, name, bytes, b(p, "zoom"))
+    add_named_bytes_read(s, p, name, bytes, b(p, "zoom"), ByteRead { encoding: encoding.as_deref(), ..Default::default() })
+}
+
+/// The bytes base64 `data` decodes to, from its length (4 characters per 3 bytes, less padding).
+fn decoded_len(data: &str) -> usize {
+    let padding = if data.ends_with("==") { 2 } else { usize::from(data.ends_with('=')) };
+    (data.len() / 4 * 3).saturating_sub(padding)
+}
+
+/// What `layer.addDataBytes` reads of a Parquet file ahead ([`add_bytes_ahead`]): its bytes (or
+/// the decoding's error), then its opening (or its error) and its rows when they are read whole.
+#[cfg(not(target_arch = "wasm32"))]
+type ParquetBytes = Result<(Arc<Vec<u8>>, Result<super::layer::OpenedRead, String>), String>;
+
+/// The key of `layer.addDataBytes`'s read of `name` made ahead (see [`super::reads`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn bytes_key(name: &str) -> String {
+    format!("bytes:{name}")
+}
+
+/// `layer.addDataBytes`'s read of a Parquet file, made ahead on a thread of its own in the desktop
+/// app (#3539): its contents decoded and opened, and read whole when they are a standalone table
+/// or a GeoParquet the command loads rather than reads in place. Other files, files past the
+/// upload limit and a "fields" that isn't a list are left to the command, which reads or refuses
+/// them as it runs (the command line, Python and the browser read where the command runs too).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
+    let name = bytes_file_name(ps(p, "fileName")?)?.to_string();
+    let data = ps(p, "data")?;
+    // A scan asked of a Parquet file is refused by the command at once, with nothing read.
+    if !super::layer::is_parquet_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES || wants_scan(p, &name).is_err() {
+        return None;
+    }
+    let fields = super::layer::chosen_fields(p).ok()?;
+    let (data, stream, key) = (data.to_string(), b(p, "stream"), bytes_key(&name));
+    Some(super::reads::ahead("Add Data", key, move || -> ParquetBytes {
+        use base64::Engine;
+        let bytes = Arc::new(base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?);
+        drop(data);
+        let opened = super::layer::open_read(&name, bytes.clone(), fields.as_deref(), stream).map_err(|e| format!("{name}: {e}"));
+        Ok((bytes, opened))
+    }))
+}
+
+/// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet
+/// file's contents, unless the command refuses them at once (a scan). The queue reads them ahead
+/// ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't a list, which the
+/// command then refuses as it runs.
+pub fn reads_bytes_ahead(p: &Value) -> bool {
+    ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| super::layer::is_parquet_name(name) && wants_scan(p, name).is_ok())
+}
+
+/// Without threads, `layer.addDataBytes` reads where it runs.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn add_bytes_ahead(_: &Value) -> Option<super::reads::ReadWork> {
+    None
 }
 
 /// The system a WCS coverage was asked for in, for an answer that doesn't say its own: the one
@@ -885,7 +1154,7 @@ pub(crate) fn coverage_system(s: &mut Session, p: &Value, url: &str) -> Option<r
 /// drops are read by path on the read queue, so a caller here is the command line, Python or a
 /// script, with no window to hold.
 pub(crate) fn add_named_bytes(s: &mut Session, p: &Value, name: String, bytes: Vec<u8>, zoom: Option<bool>) -> CmdResult {
-    add_named_bytes_read(s, p, name, bytes, zoom, None, None)
+    add_named_bytes_read(s, p, name, bytes, zoom, ByteRead::default())
 }
 
 /// [`add_named_bytes`] of a WCS coverage's answer asked for in `asked`, its own system: a GeoTIFF
@@ -898,21 +1167,34 @@ pub(crate) fn add_coverage_bytes(
     bytes: Vec<u8>,
     asked: Option<rustgis_data::raster::Crs>,
 ) -> CmdResult {
-    add_named_bytes_read(s, p, name, bytes, None, None, asked)
+    add_named_bytes_read(s, p, name, bytes, None, ByteRead { asked, ..Default::default() })
 }
 
-/// [`add_named_bytes`], with a PDF's page drawn already off the frame (a download's,
-/// [`read_download_shared_page`]) instead of here, and a WCS coverage's own system it was asked
-/// for in (`asked`, for an answer that doesn't say it).
+/// Options supplied by the command that imports these bytes.
+#[derive(Default)]
+pub(crate) struct ByteRead<'a> {
+    pub drawn: Option<DownloadRead>,
+    pub asked: Option<rustgis_data::raster::Crs>,
+    pub encoding: Option<&'a str>,
+}
+
+/// Like [`add_named_bytes`], also accepts a PDF page drawn off the frame, a WCS coverage's
+/// requested CRS for an answer that doesn't say it, and an explicit dBASE encoding.
 pub(crate) fn add_named_bytes_read(
     s: &mut Session,
     p: &Value,
     name: String,
     bytes: Vec<u8>,
     zoom: Option<bool>,
-    drawn: Option<Raster>,
-    asked: Option<rustgis_data::raster::Crs>,
+    ByteRead { drawn, asked, encoding }: ByteRead<'_>,
 ) -> CmdResult {
+    if !super::layer::takes_dbf_encoding(&name) {
+        super::layer::dbf_encoding_ignored(s, encoding);
+    }
+    // A downloaded file of another kind would be read whole, its "fields" unheard (#3539).
+    if super::layer::fields_given(p).is_some() && !super::layer::is_parquet_name(&name) {
+        return Err(format!("{name}: {}", super::layer::ONLY_PARQUET_TABLES));
+    }
     // A geotagged photo (an upload, a drop): a point in the photo layer, so several uploads
     // gather in one.
     let scan = wants_scan(p, &name)?;
@@ -931,6 +1213,20 @@ pub(crate) fn add_named_bytes_read(
         let bytes = std::sync::Arc::new(bytes);
         // A PDF's page, kept so the project reads the same page from its copy again.
         let page = pdf_page(&name, p)?;
+        // A PDF with layers: a group of them (#3442), read again from this copy.
+        let drawn = match drawn {
+            None if wants_pdf_layers(&name, p, page.as_deref(), scan)? => Some(read_shared_pdf(&name, bytes.clone(), page.as_deref())?),
+            drawn => drawn,
+        };
+        let ignored = raster::elevation_ignores(&name, ps(p, "layer"), ps(p, "crs"));
+        let drawn = match drawn {
+            Some(DownloadRead::Layers(all)) => {
+                let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
+                return add_pdf_layers(s, PdfFile::Bytes(&name, &bytes), title, all, ignored, zoom);
+            }
+            Some(DownloadRead::Page(r)) => Some(r),
+            Some(DownloadRead::Rows(_)) | None => None,
+        };
         let mut r = match drawn {
             Some(r) => r,
             // A WCS coverage asked for in its own system (#2032): an answer that doesn't say its
@@ -944,7 +1240,7 @@ pub(crate) fn add_named_bytes_read(
                 None => raster::read_shared_page(&name, bytes.clone(), page.as_deref(), !scan).map_err(|e| format!("{name}: {e}"))?,
             },
         };
-        r.lost.extend(raster::elevation_ignores(&name, ps(p, "layer"), ps(p, "crs")));
+        r.lost.extend(ignored);
         if scan {
             r = r.into_scan().map_err(|e| format!("{name}: {e}"))?;
         }
@@ -968,7 +1264,12 @@ pub(crate) fn add_named_bytes_read(
     }
     // Files of several layers: zipped Shapefiles, KML/KMZ, GPX, GeoRSS, LandXML, CityJSON, CityGML.
     if rustgis_data::io::is_multi_layer_name(&name) {
-        return super::layer::add_layers(s, p, &name, &bytes, zoom, false);
+        return super::layer::add_layers(s, p, &name, &bytes, zoom, false, encoding);
+    }
+    // A downloaded Parquet file read off the frame (#3539): added with its rows.
+    if let Some(DownloadRead::Rows(whole)) = drawn {
+        let whole = whole.map(|w| *w);
+        return super::layer::add_source_read(s, p, super::layer::Origin::Bytes(&name, std::sync::Arc::new(bytes)), None, whole, zoom);
     }
     // GeoParquet and FlatGeobuf uploads (binary vector files).
     if rustgis_data::source::is_source_name(&name) {
@@ -976,7 +1277,7 @@ pub(crate) fn add_named_bytes_read(
     }
     // A standalone dBASE table is binary too, and uses the usual non-spatial table path.
     if name.to_ascii_lowercase().ends_with(".dbf") {
-        let read = rustgis_data::io::read_bytes(&name, &bytes).map_err(|e| e.to_string())?;
+        let read = rustgis_data::io::read_bytes_with_encoding(&name, &bytes, encoding).map_err(|e| e.to_string())?;
         return super::layer::add_read(s, p, read, zoom);
     }
     if name.to_ascii_lowercase().ends_with(".gz") && !rustgis_data::io::is_gzip_text_name(&name) {
@@ -1485,6 +1786,9 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
     if !note.is_empty() {
         s.notify(format!("Exported {}.tif{note}", r.name), false);
     }
+    if let Some(note) = r.copyright.as_deref().and_then(raster::tag_text_loss) {
+        s.say(note.prefixed(&format!("{}.tif", r.name)));
+    }
     Ok((r.name.clone(), bytes))
 }
 
@@ -1622,11 +1926,16 @@ fn wrote_geotiff(
     if let (Some(o), Some(c)) = (v.as_object_mut(), cog) {
         o.insert("cog".into(), json!({"overviews": c.levels.len().saturating_sub(1), "bigTiff": c.big, "bytes": c.bytes}));
     }
+    let mut notes = rustgis_data::loss::Notes::new();
+    if let Some(note) = r.copyright.as_deref().and_then(raster::tag_text_loss) {
+        notes.push(note.prefixed(path));
+    }
+    notes.push(format!("Exported {path}{note}"));
     Ok(super::exports::Wrote {
         answer: v,
         diagnostics: Vec::new(),
         refused_notes: Vec::new(),
-        notes: [format!("Exported {path}{note}")].into_iter().collect(),
+        notes,
         written_path: Some(path.to_string()),
         download: None,
         then: None,
@@ -1679,15 +1988,18 @@ fn geotiff_note(r: &Raster, bi: usize, cog: bool, band_hint: &str) -> Result<Str
     if !unnamed.is_empty() {
         note.push_str(&format!("; the class names of band(s) {} aren't written: a GeoTIFF keeps the first band's", unnamed.join(", ")));
     }
-    // Who holds the rights goes into a tag that holds ASCII only: what that changed is said.
-    if let Some(said) = r.copyright.as_deref().and_then(raster::tag_text_note) {
-        note.push_str(&format!("; {said}"));
-    }
     let spaced = raster::gdal_metadata_changed(r, &bands);
     if spaced > 0 {
         note.push_str(&format!("; {spaced} band or class name(s) held control characters, written as spaces"));
     }
     Ok(note)
+}
+
+/// A pixel's value in full, as the shortest text that reads back the same `f32`: not a legend's
+/// rounded number, which gave 10602 as "11K" (#2761). One too large or too small to read as plain
+/// digits has an exponent.
+pub(super) fn pixel_text(v: f32) -> String {
+    if v == 0.0 || (1e-5..1e16).contains(&v.abs()) { v.to_string() } else { format!("{v:e}") }
 }
 
 /// Pixel values of the topmost visible raster under a longitude/latitude point.
@@ -1699,6 +2011,8 @@ pub fn identify(s: &Session, lon: f64, lat: f64) -> Option<Value> {
 /// a value there, with the raster's index in the map's layers, the one drawn on top first (the
 /// map's drawing order, a higher depth priority above whatever the order); with `first`, the
 /// topmost raster's alone. Identify ranks them with the features by that order (#2488).
+/// Identify reports what the file holds, including infinities as text; spectral reads use
+/// `Raster::value` and exclude non-finite measurements from their numeric results.
 pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::Layer) -> bool, first: bool) -> Vec<(usize, Value)> {
     let scale = s.scale();
     let c = rustgis_geom::Coord::new(lon, lat);
@@ -1710,13 +2024,25 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
     let pixels = drawn.filter(|(_, l)| l.is_raster() && keep(l) && map.draws_at(l, scale)).filter_map(|(i, l)| {
         let r = l.raster.as_ref()?.data.as_ref()?;
         let (col, row) = r.pixel_at(c)?;
-        let vals: Vec<Option<f32>> = (0..r.band_count()).map(|b| r.value(b, col, row)).collect();
+        if l.raster.as_ref().is_some_and(|r| r.reads_in_place()) {
+            return Some((i, json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"})));
+        }
+        let vals: Vec<Option<f32>> = r
+            .bands
+            .iter()
+            .map(|b| {
+                b.data
+                    .get(row as usize * r.width as usize + col as usize)
+                    .copied()
+                    .filter(|v| !v.is_nan() && r.nodata.is_none_or(|d| *v != d as f32))
+            })
+            .collect();
         if vals.iter().all(Option::is_none) {
             return None;
         }
         let mut attrs = serde_json::Map::new();
         for (b, v) in r.bands.iter().zip(&vals) {
-            attrs.insert(b.name.clone(), json!(v.map(|v| rustgis_map::symbology::fmt_num(v as f64)).unwrap_or_else(|| "NoData".into())));
+            attrs.insert(b.name.clone(), json!(v.map(pixel_text).unwrap_or_else(|| "NoData".into())));
         }
         attrs.insert("Pixel".into(), json!(format!("{col}, {row}")));
         Some((i, json!({"layer": l.name, "layerId": l.id, "raster": true, "attributes": attrs})))
@@ -1742,6 +2068,29 @@ fn like_name(p: &Value) -> Result<Option<&str>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Identify gives each band's value in full, whatever its size (#2761).
+    #[test]
+    fn identify_gives_pixel_values_in_full() {
+        let values = [10_602.0, 65_535.0, 1_234_567.0, 0.1, 273.153, -0.004, 0.0, 1e-30, -3.4e38];
+        let r = rustgis_data::raster::Raster::new(
+            "dn",
+            1,
+            1,
+            values.iter().map(|v| vec![*v]).collect(),
+            rustgis_data::raster::GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 1.0, pixel_height: -1.0 },
+            rustgis_data::raster::Crs::LonLat,
+            None,
+            rustgis_data::raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_raster("dn", RasterLayer::from_path(r, "dn.tif"));
+        let v = identify(&s, 10.5, 45.5).unwrap();
+        let got: Vec<&str> = (1..=values.len()).map(|b| v["attributes"][format!("Band {b}")].as_str().unwrap()).collect();
+        assert_eq!(got, ["10602", "65535", "1234567", "0.1", "273.153", "-0.004", "0", "1e-30", "-3.4e38"]);
+    }
 
     /// The last padded quartet must count only the bytes it will decode into.
     #[test]

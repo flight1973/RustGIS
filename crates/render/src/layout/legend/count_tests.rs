@@ -136,10 +136,13 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &LABELS,
         class_labels: &NO_CLASS_LABELS,
         show_counts,
         sizes: Default::default(),
+        patch: (16.0, 9.0),
+        font: Default::default(),
     }
 }
 
@@ -153,7 +156,8 @@ fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
                 LegendRow::Class(_, e) => e.label.clone(),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
-                LegendRow::Break => "break".into(),
+                LegendRow::Break | LegendRow::OneRow => "break".into(),
+                LegendRow::Under => "under".into(),
             })
             .collect()
     })
@@ -391,6 +395,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             exclude: Vec::new(),
             layer_order: Default::default(),
             column_breaks: Default::default(),
+            one_row: false,
             columns: 1,
             labels: BTreeMap::new(),
             color: None,
@@ -401,6 +406,10 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             show_counts: rustgis_map::layout::FeatureCounts::from_shown(true),
             subtitle: Default::default(),
             sizes: Default::default(),
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            font: Default::default(),
+            font_name: None,
         },
     );
     page

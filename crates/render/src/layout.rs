@@ -10,8 +10,8 @@ use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
     ArrowStyle, COLORBAR_TEXT_PT, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK, LAYOUT_TEXT_SIZE,
     LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle,
-    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TextAlign, TextCase, TextVAlign, TickSide, UnitLabelPosition, frame_camera,
-    layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign, TickSide,
+    UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -22,6 +22,7 @@ use crate::{View, paint, point_marks, text};
 mod chart;
 mod colorbar;
 mod coverage;
+mod credit;
 mod dynamic_text;
 mod frame;
 mod grid;
@@ -39,6 +40,7 @@ mod textbox;
 pub use chart::*;
 pub use colorbar::*;
 pub use coverage::*;
+pub use credit::*;
 pub use dynamic_text::*;
 pub use frame::*;
 pub use grid::*;
@@ -51,7 +53,7 @@ pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
 use table::*;
-pub use table::{TableCut, table_cut_notice, tables_cut};
+pub use table::{TableCut, table_cut, table_notices, tables_cut};
 pub use textbox::*;
 
 /// Page values for dynamic text.
@@ -196,8 +198,16 @@ pub struct PagePending {
 /// [`render`], and whether a frame or legend was drawn while content was still on its way.
 /// The Layout view never waits for legend pictures or cast shadows still being worked out.
 /// Its caller redraws once the missing content lands, on desktop as well as in the browser.
+/// It refuses no cancelled drawing: a table or chart stops reading at a Cancel, so it is not for
+/// a run that installs one.
 pub fn render_pending(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo) -> Result<(Pixmap, PagePending), String> {
     render_page(layout, maps, dpi, info, false, None)
+}
+
+/// [`render_pending`], its frames drawn with the tiles that have come rather than waiting for the
+/// others, which `frames` says: a publication preview, drawn while the window waits.
+pub fn render_preview(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo) -> Result<(Pixmap, PagePending), String> {
+    crate::without_tile_wait(|| render_pending(layout, maps, dpi, info))
 }
 
 /// [`render_pending`], its frames waiting for cast shadows when `wait_shadows` (an export), of
@@ -292,15 +302,51 @@ fn render_drawing_inner(
 
 /// Page pixel dimensions and the shared millimetre scale, capped to the renderer's budget.
 pub(crate) fn page_geometry(layout: &Layout, dpi: f64) -> (u32, u32, f64) {
-    let ppp = (if dpi.is_finite() { dpi } else { 96.0 } / 96.0).clamp(0.25, 8.0);
-    let k = PT_PER_MM * ppp;
+    let k = asked_scale(dpi);
     let k = k.min((MAX_PIXELS / (layout.width * layout.height).max(1.0)).sqrt());
     let (w, h) = ((layout.width * k).clamp(1.0, MAX_SIDE), (layout.height * k).clamp(1.0, MAX_SIDE));
     (w as u32, h as u32, k.min(w / layout.width).min(h / layout.height))
 }
 
-/// One element on transparency, allocating only its on-page pixel bounds.
-/// Outer `None` means rendering failed; inner `None` means the element is off-page.
+/// The pixels a millimetre `dpi` asks for, as a page is drawn at it before its budget cuts it.
+fn asked_scale(dpi: f64) -> f64 {
+    PT_PER_MM * (if dpi.is_finite() { dpi } else { 96.0 } / 96.0).clamp(0.25, 8.0)
+}
+
+/// What a page's budget ([`MAX_SIDE`], `MAX_PIXELS`) does to an export of `format` ("PNG", "PDF" or
+/// "SVG") at `dpi` (#3463): `None` when the page is drawn at the resolution asked, else the
+/// notice that it is drawn at a lower one, with that dpi. A page that can't be drawn at all is an
+/// error where it is drawn, so it has none.
+pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<String> {
+    let asked = asked_scale(dpi);
+    let (w, h, k) = page_geometry(layout, dpi);
+    // Not `k < asked`: the side limits give `k` back an ulp short on every ordinary page.
+    if !(k.is_finite() && k > 0.0 && k < asked * (1.0 - 1e-6)) {
+        return None;
+    }
+    let dpi_of = |k: f64| k * 96.0 / PT_PER_MM;
+    // The dpi drawn at is floored, as Capture To Clipboard says it; the one asked is rounded.
+    let (drawn, wanted) = (dpi_of(k).floor(), dpi_of(asked).round());
+    let limits = format!("a page holds at most {MAX_SIDE:.0} pixels a side and {:.0} million pixels in all", MAX_PIXELS / 1e6);
+    Some(if format == "PNG" {
+        format!("The PNG is drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}, so it is {w} × {h} pixels")
+    } else {
+        format!("The {format}'s pictures and the detail of its vectors are drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}")
+    })
+}
+
+/// How far beyond its box, in millimetres, an element is first drawn for a picture
+/// ([`render_element`]), besides half its longer side: past where labels and halos reach, so one
+/// drawing is enough for most.
+const PICTURE_MARGIN_MM: f64 = 50.0;
+
+/// One element on transparency, cut to the on-page pixel bounds of its box and of whatever it
+/// draws past it (a turned north arrow, a halo, labels wider than their box), so the picture can be
+/// larger than the box (#3673). It is drawn with a margin round its box, and again with more while
+/// it draws far into that margin ([`with_room`]). The first margin is [`PICTURE_MARGIN_MM`] plus
+/// half the box's longer side, which holds whatever is turned about the box's middle, joined to the
+/// rest or not (a compass's `N` over a tall box stands clear of its rose).
+/// Outer `None` means rendering failed; inner `None` means the element's box is off the page.
 /// A fatal source error is retained for the composed SVG's revision check and error report.
 pub(crate) fn render_element(
     layout: &Layout,
@@ -310,9 +356,65 @@ pub(crate) fn render_element(
     page: (&PageInfo, &Env),
     source_error: &mut Option<String>,
 ) -> Option<Option<(Pixmap, [f64; 4])>> {
-    let Some((bounds, k, mm)) = element_bounds(layout, id, dpi)? else { return Some(None) };
-    let pm = draw_page(layout, maps, page, k, bounds, Some(id), None, (&mut PagePending::default(), true), source_error)?.into_pixmap();
-    Some(Some((pm, mm)))
+    let Some((own, k, _)) = element_bounds(layout, id, dpi)? else { return Some(None) };
+    let (w, h, _) = page_geometry(layout, dpi);
+    let longer = layout.element(id).map_or(0.0, |e| e.w.max(e.h));
+    let margin = ((PICTURE_MARGIN_MM + longer / 2.0) * k).ceil() as i32;
+    let (pm, area, ink) = with_room(own, (w as i32, h as i32), margin, |area| {
+        let pm = draw_page(layout, maps, page, k, area, Some(id), None, (&mut PagePending::default(), true), source_error)?.into_pixmap();
+        let box_on_area = tiny_skia::IntRect::from_xywh(own.x() - area.x(), own.y() - area.y(), own.width(), own.height())?;
+        let found = with_ink(&pm, box_on_area)?;
+        let on_page = tiny_skia::IntRect::from_xywh(found.x() + area.x(), found.y() + area.y(), found.width(), found.height())?;
+        Some((pm, on_page))
+    })?;
+    let cut = pm.as_ref().clone_rect(tiny_skia::IntRect::from_xywh(ink.x() - area.x(), ink.y() - area.y(), ink.width(), ink.height())?)?;
+    let mm = [f64::from(ink.x()) / k, f64::from(ink.y()) / k, f64::from(ink.width()) / k, f64::from(ink.height()) / k];
+    Some(Some((cut, mm)))
+}
+
+/// Draws the box `own` of a `w` × `h` page with `margin` pixels round it, as far as the page goes:
+/// `draw` is given that area and gives back what it drew and where on the page the box and its ink
+/// are. While the ink reaches into the outer half of a side of the margin the page goes on past,
+/// where more of it could lie beyond, it is drawn again with twice the margin, one drawing held at
+/// a time. Gives the last drawing, its area and the ink's place.
+pub(crate) fn with_room<T>(
+    own: tiny_skia::IntRect,
+    (w, h): (i32, i32),
+    mut margin: i32,
+    mut draw: impl FnMut(tiny_skia::IntRect) -> Option<(T, tiny_skia::IntRect)>,
+) -> Option<(T, tiny_skia::IntRect, tiny_skia::IntRect)> {
+    loop {
+        let area = tiny_skia::IntRect::from_ltrb(
+            own.left().saturating_sub(margin).max(0),
+            own.top().saturating_sub(margin).max(0),
+            own.right().saturating_add(margin).min(w),
+            own.bottom().saturating_add(margin).min(h),
+        )?;
+        let (drawn, ink) = draw(area)?;
+        let outer_half = margin / 2;
+        let beyond = (area.left() > 0 && ink.left() < area.left() + outer_half)
+            || (area.top() > 0 && ink.top() < area.top() + outer_half)
+            || (area.right() < w && ink.right() > area.right() - outer_half)
+            || (area.bottom() < h && ink.bottom() > area.bottom() - outer_half);
+        if !beyond {
+            return Some((drawn, area, ink));
+        }
+        margin = margin.saturating_mul(2).max(2);
+    }
+}
+
+/// `own` widened to every pixel of `pm` that isn't clear.
+fn with_ink(pm: &Pixmap, own: tiny_skia::IntRect) -> Option<tiny_skia::IntRect> {
+    let (mut left, mut top, mut right, mut bottom) = (own.left(), own.top(), own.right(), own.bottom());
+    let inked = |p: &tiny_skia::PremultipliedColorU8| p.alpha() > 0;
+    for (y, row) in (0..).zip(pm.pixels().chunks_exact(pm.width() as usize)) {
+        if let Some(first) = row.iter().position(inked) {
+            let last = row.iter().rposition(inked).unwrap_or(first);
+            (left, right) = (left.min(first as i32), right.max(last as i32 + 1));
+            (top, bottom) = (top.min(y), bottom.max(y + 1));
+        }
+    }
+    tiny_skia::IntRect::from_ltrb(left, top, right, bottom)
 }
 
 /// [`render_element`] kept as vectors (see [`render_drawing`]): the element alone, recorded in
@@ -436,6 +538,7 @@ fn draw_page(
         }
     }
     for e in layout.elements.iter().filter(visible) {
+        let _glyph_element = crate::approximations::GlyphElement::new(layout, e);
         // Each element is a layer of the recording, named after it (#1815) and identified by its
         // id: the same layer on every page of a series, whatever other elements draw there.
         pm.layer_with_id(if e.name.trim().is_empty() { e.kind.code() } else { &e.name }, u64::from(e.id));
@@ -462,10 +565,25 @@ fn draw_page(
                 let grid = grid.as_ref().map(|g| (g, layout.decimal_comma));
                 let sections: Vec<_> =
                     sections.iter().filter_map(|s| Some((s, section_ends(map, &cam, (fw, fh), shape, s.line).ok()?))).collect();
-                let over = FrameOver { grid, sections: &sections };
+                let over = FrameOver { grid, sections: &sections, shape: Some(shape) };
                 let mut failed_source = None;
-                let Some(mut frame_pm) = frame_canvas(map, &view, pm.is_recording(), &mut pending.frames, over, &mut failed_source, env)
-                else {
+                let mut cut_here = false;
+                let drawn = match frame_canvas(
+                    map,
+                    &view,
+                    pm.is_recording(),
+                    (&mut pending.frames, &mut cut_here),
+                    over,
+                    &mut failed_source,
+                    env,
+                ) {
+                    Ok(drawn) => drawn,
+                    Err(why) => {
+                        *source_error = Some(why);
+                        return None;
+                    }
+                };
+                let Some(mut frame_pm) = drawn else {
                     if frame_requires_complete(map, &view) {
                         *source_error = failed_source_error(map, failed_source);
                         return None;
@@ -477,14 +595,24 @@ fn draw_page(
                 // drawn as a picture instead.
                 let too_large =
                     frame_pm.overflowed() || pm.recorded_cost().saturating_add(frame_pm.recorded_cost()) > crate::vector::max_cost();
-                if frame_pm.is_recording()
-                    && too_large
-                    && let Some(pixels) = frame_canvas(map, &view, false, &mut pending.frames, over, &mut None, env)
-                {
-                    frame_pm = pixels;
-                    if let Some(list) = record.as_deref_mut() {
-                        list.push((e.id, e.name.clone()));
+                if frame_pm.is_recording() && too_large {
+                    match frame_canvas(map, &view, false, (&mut pending.frames, &mut cut_here), over, &mut None, env) {
+                        Ok(Some(pixels)) => {
+                            frame_pm = pixels;
+                            if let Some(list) = record.as_deref_mut() {
+                                list.push((e.id, e.name.clone()));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(why) => {
+                            *source_error = Some(why);
+                            return None;
+                        }
                     }
+                }
+                // Its credits' ends cut off, for an export to say ([`cut_credits`]).
+                if cut_here {
+                    credit_cut(e.id, &e.name, &layout.name);
                 }
                 // The extent indicators, in order, a later one over an earlier one.
                 let mut numbers = Vec::new();
@@ -530,10 +658,17 @@ fn draw_page(
                 // colour draws none, as it draws no outline, rather than a halo alone.
                 let (cw, ch) = (frame_pm.width(), frame_pm.height());
                 let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
-                for (n, color, (nx, ny)) in numbers {
-                    if color.a() > 0 && on_frame(mask.as_ref(), (cw, ch), (nx, ny)) {
-                        text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
-                    }
+                // Numbers that would fall on one another (outlines with one centre) are set apart
+                // in a row there, so each outline keeps one that can be told apart (#3528); a row
+                // the frame can't hold whole isn't used. A clear outline, or one whose middle is
+                // off the frame (inside its shape), has no number and no place in a row.
+                let on = |at| on_frame(mask.as_ref(), (cw, ch), at);
+                let drawn: Vec<_> = numbers.into_iter().filter(|&(_, color, was)| color.a() > 0 && on(was)).collect();
+                // A row place fits where the number's whole width is on the frame, not only its centre.
+                let fits = |(x, y): (f32, f32)| on((x, y)) && on((x - 0.6 * size, y)) && on((x + 0.6 * size, y));
+                let apart = set_apart(&drawn.iter().map(|n| n.2).collect::<Vec<_>>(), size, fits);
+                for ((n, color, _), (nx, ny)) in drawn.into_iter().zip(apart) {
+                    text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
                 }
                 if !frame_pm.is_recording()
                     && let Some(m) = &mask
@@ -570,10 +705,11 @@ fn draw_page(
                     );
                 }
             }
-            ElementKind::NorthArrow { frame: f, style, fill, outline } => {
+            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {
                 // Turned with its frame's map.
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
-                north_arrow(&mut pm, r, *style, *fill, *outline, ppp, bearing)
+                let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
+                north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
             }
             ElementKind::ScaleBar { frame: f, color, fill, .. } => {
                 if let Some(&(_, mi, cam, _, _)) = frame(*f)
@@ -592,6 +728,7 @@ fn draw_page(
                 exclude,
                 layer_order,
                 column_breaks,
+                one_row,
                 columns,
                 labels,
                 color,
@@ -602,6 +739,10 @@ fn draw_page(
                 show_counts,
                 subtitle,
                 sizes,
+                patch_width,
+                patch_height,
+                font,
+                font_name,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -631,6 +772,7 @@ fn draw_page(
                         exclude,
                         layer_order,
                         column_breaks,
+                        one_row: *one_row,
                         labels,
                         class_labels,
                         counts: show_counts.shown().then(|| Counts {
@@ -641,6 +783,8 @@ fn draw_page(
                         size,
                         text_size: *text_size,
                         sizes: *sizes,
+                        patch: Patch::new(*patch_width, *patch_height),
+                        face: legend_face(*font, font_name.as_deref()),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -734,12 +878,17 @@ fn draw_page(
                 }
                 None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
             },
-            ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header } => {
-                let ds = frame(*f).and_then(|fr| maps.get(fr.1)).and_then(|m| m.layer_by_name(layer)).map(|l| &l.dataset);
-                match ds {
-                    Some(ds) => {
-                        let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header };
-                        table(&mut pm, r, ds, look, *color, ppp)
+            ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header, sort, descending, selected_only } => {
+                // Its rows are read at the frame's scale and on this page, as the frame draws them.
+                let shown = frame(*f).and_then(|&(_, mi, cam, _, _)| {
+                    let m = maps.get(mi)?;
+                    Some((m.layer_by_name(layer)?, frame_style_env(m, &cam, env)))
+                });
+                match shown {
+                    Some((shown, on_frame)) => {
+                        let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
+                        let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
+                        table(&mut pm, r, (shown, &on_frame), look, *color, ppp)
                     }
                     None => placeholder(&mut pm, r, "Table", ppp),
                 }
@@ -1110,6 +1259,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             exclude: Vec::new(),
             layer_order: Default::default(),
             column_breaks: Default::default(),
+            one_row: false,
             columns,
             labels: BTreeMap::new(),
             color: None,
@@ -1120,6 +1270,10 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            font: Default::default(),
+            font_name: None,
         };
         f(&mut kind);
         l.add("Legend", at, kind);
@@ -1300,3 +1454,7 @@ mod tests;
 #[cfg(test)]
 #[path = "layout/extent_tests.rs"]
 mod extent_tests;
+
+#[cfg(test)]
+#[path = "layout/page_scale_tests.rs"]
+mod page_scale_tests;

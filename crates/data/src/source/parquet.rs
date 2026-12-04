@@ -12,6 +12,9 @@
 //! downloaded whole instead.
 
 mod declared;
+mod table;
+
+pub use table::{OVER_BUDGET, ParquetTable, TABLE_FORMAT};
 
 use super::remote::{self, Remote};
 use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit};
@@ -85,12 +88,12 @@ impl Budget {
     fn refusal(&self, column: &str, bytes: u64) -> DataError {
         if bytes > self.limit {
             return DataError::Format(format!(
-                "GeoParquet: a value of {bytes} bytes in column '{column}' of row group {} exceeds the {} byte decoded-column budget by itself; simplify or split the value before writing the file",
+                "Parquet: a value of {bytes} bytes in column '{column}' of row group {} exceeds the {} byte decoded-column budget by itself; simplify or split the value before writing the file",
                 self.group, self.limit
             ));
         }
         DataError::Format(format!(
-            "GeoParquet: row group {} exceeds the {} byte decoded-column budget in column '{column}'; smaller row groups help only if each row's values fit the budget together, otherwise reduce or split the values of that row before writing the file",
+            "Parquet: row group {} exceeds the {} byte decoded-column budget in column '{column}'; smaller row groups help only if each row's values fit the budget together, otherwise reduce or split the values of that row before writing the file",
             self.group, self.limit
         ))
     }
@@ -192,7 +195,12 @@ impl ParquetSource {
     /// place ([`remote::READ_WHOLE`]).
     pub fn open_remote(file: Arc<Remote>, name: &str) -> Result<Self> {
         let reader = remote_reader(&file)?;
-        let src = Self::new(reader, name, Some(file))?;
+        // A table (no geometry column) is read whole: by range only its columns, through
+        // [`read_table_now`] (#3539), or downloaded.
+        let src = Self::new(reader, name, Some(file)).map_err(|e| match declared::no_geometry(&e) {
+            true => DataError::Unsupported(format!("{TABLE_BY_ADDRESS} {}", remote::READ_WHOLE)),
+            false => e,
+        })?;
         if src.covering.is_none() {
             return Err(DataError::Unsupported(format!("a GeoParquet without a bbox covering {}", remote::READ_WHOLE)));
         }
@@ -205,6 +213,7 @@ impl ParquetSource {
     pub fn with_columns(mut self, paths: &[&str]) -> Self {
         let reader = self.reader.clone();
         let schema = reader.metadata().file_metadata().schema_descr();
+        let said = rounded_decimals_note(reader.metadata(), &self.info.fields, &self.field_cols);
         for p in paths.iter().take(64) {
             if self.info.fields.iter().any(|f| f.name == *p) {
                 continue;
@@ -218,6 +227,11 @@ impl ParquetSource {
                 self.info.fields.push(Field::new(p.to_string(), ty));
                 self.field_cols.push(i);
             }
+        }
+        // A nested decimal column added may be rounded too.
+        self.info.notes.retain(|n| Some(n) != said.as_ref());
+        if let Some(note) = rounded_decimals_note(reader.metadata(), &self.info.fields, &self.field_cols) {
+            self.info.notes.push(note);
         }
         self
     }
@@ -247,6 +261,51 @@ impl ParquetSource {
         self.exact = true;
         self
     }
+}
+
+/// Opens a Parquet file: a GeoParquet as a layer's source, and one with no geometry column at all
+/// as a standalone table's ([`ParquetTable`], #3539).
+pub fn open_any_path(path: &Path, name: &str) -> Result<Box<dyn FeatureSource>> {
+    match ParquetSource::open_path(path, name) {
+        Err(e) if declared::no_geometry(&e) => {
+            let reader = SerializedFileReader::new(crate::provenance::open(path)?).map_err(err)?;
+            Ok(Box::new(ParquetTable::new(Arc::new(reader), name, Some(path))))
+        }
+        opened => Ok(Box::new(opened?)),
+    }
+}
+
+/// [`open_any_path`], for a file held in memory.
+pub fn open_any_shared(bytes: super::Shared, name: &str) -> Result<Box<dyn FeatureSource>> {
+    match ParquetSource::open_shared(bytes.clone(), name) {
+        Err(e) if declared::no_geometry(&e) => {
+            let reader = SerializedFileReader::new(Bytes::from_owner(bytes)).map_err(err)?;
+            Ok(Box::new(ParquetTable::new(Arc::new(reader), name, None)))
+        }
+        opened => Ok(Box::new(opened?)),
+    }
+}
+
+/// What opening a Parquet table by its web address as a layer says: it is read whole instead,
+/// by range ([`read_table_now`]) or downloaded.
+pub const TABLE_BY_ADDRESS: &str = "a Parquet file with no geometry column (a table)";
+
+/// A Parquet file by its web address with no geometry column, read whole as a table by range: its
+/// footer, then only the chunks of the columns `fields` names (all without), #3539. `None` for a
+/// file with a geometry column, which is a layer. Fails with [`remote::NEED`] until fetched.
+pub fn read_table_now(file: &Arc<Remote>, name: &str, fields: Option<&[String]>) -> Result<Option<(crate::Dataset, crate::ReadReport)>> {
+    let reader = remote_reader(file)?;
+    // A declaration that names no column (or a version not read) says so, as for a layer.
+    match declared::Column::find(reader.metadata()) {
+        Err(e) if declared::no_geometry(&e) => {}
+        Err(e) => return Err(e),
+        Ok(_) => return Ok(None),
+    }
+    let mut table = ParquetTable::by_address(reader, name, file.clone());
+    if let Some(names) = fields {
+        table.keep_fields(names)?;
+    }
+    super::materialize(&table).map(Some)
 }
 
 /// The metadata of a file by its web address, from its footer: fails with [`remote::NEED`] until
@@ -371,6 +430,9 @@ impl ParquetSource {
             &left_out,
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
+        if let Some(note) = rounded_decimals_note(md, &info.fields, &field_cols) {
+            info.notes.push(note);
+        }
         // An empty file loses nothing.
         if zm && count != Some(0) {
             info.drop_zm(if all_zm { count } else { None });
@@ -1296,6 +1358,7 @@ fn column_reader_within(rg: &dyn RowGroupReader, col: usize, limit: u64) -> Resu
         chunk_values: u64::try_from(chunk.num_values()).ok().filter(|&n| n > 0).unwrap_or(u64::MAX),
         note: note.clone(),
         column: desc.path().string(),
+        dictionary: Dictionary::default(),
     };
     Ok((parquet::column::reader::get_column_reader(desc, Box::new(pages)), note))
 }
@@ -1421,6 +1484,16 @@ struct CheckedPages {
     note: Arc<PageNote>,
     /// The column's name (its path), which a refusal names.
     column: String,
+    dictionary: Dictionary,
+}
+
+/// What has become of a column's dictionary page.
+#[derive(Default)]
+struct Dictionary {
+    /// It has been handed over.
+    given: bool,
+    /// The one a skip passed over, held until it is asked for.
+    skipped: Option<parquet::column::page::Page>,
 }
 
 impl Iterator for CheckedPages {
@@ -1470,6 +1543,67 @@ impl CheckedPages {
         Ok(len)
     }
 
+    /// Refuses a data page of indices into a dictionary the column doesn't have, which the crate's
+    /// decoder panics on (`parquet` 60.2.0 `ColumnValueDecoderImpl::set_data`). The crate asks for one a
+    /// skip passed over only once it has the page, so it is taken here and held for then.
+    fn check_dictionary(&mut self, page: &parquet::column::page::Page) -> parquet::errors::Result<()> {
+        use parquet::column::page::{Page, PageReader};
+        match page {
+            Page::DictionaryPage { .. } => self.dictionary.given = true,
+            Page::DataPage { encoding, .. } | Page::DataPageV2 { encoding, .. } => {
+                if !matches!(encoding, Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY) || self.dictionary.given {
+                    return Ok(());
+                }
+                if self.dictionary.skipped.is_none() {
+                    self.dictionary.skipped = self.take_deferred_dictionary()?;
+                }
+                if self.dictionary.skipped.is_none() {
+                    return Err(parquet::errors::ParquetError::General(
+                        "a page uses a dictionary, which its column chunk doesn't have".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a data page whose levels are longer than it is: the crate slices the page by their
+    /// lengths (`parquet` 60.2.0 `read_new_page`, `parse_v1_level`). A version 1 page's RLE levels, whose
+    /// length the crate checks, are walked to find where the bit-packed ones start.
+    fn check_levels(&self, page: &parquet::column::page::Page) -> parquet::errors::Result<()> {
+        use parquet::column::page::Page;
+        let (bytes, len) = match page {
+            Page::DataPage { buf, num_values, def_level_encoding, rep_level_encoding, .. } => {
+                #[expect(deprecated, reason = "BIT_PACKED levels are deprecated but still read")]
+                let packed = Encoding::BIT_PACKED;
+                // A stream's place is known from those in front of it. One whose length is cut off is an
+                // error of the crate's, unless those in front already run past the page.
+                let mut at = 0u64;
+                for (max, encoding) in [(self.max_rep, rep_level_encoding), (self.max_def, def_level_encoding)] {
+                    if max <= 0 {
+                        continue;
+                    }
+                    if *encoding == packed {
+                        at = at.saturating_add(packed_levels(max, *num_values));
+                    } else {
+                        let prefix = usize::try_from(at).ok().and_then(|at| buf.get(at..at.checked_add(4)?));
+                        let Some(prefix) = prefix.and_then(|b| <[u8; 4]>::try_from(b).ok()) else { break };
+                        at = at.saturating_add(4).saturating_add(u64::from(u32::from_le_bytes(prefix)));
+                    }
+                }
+                (at, buf.len())
+            }
+            Page::DataPageV2 { buf, def_levels_byte_len, rep_levels_byte_len, .. } => {
+                (u64::from(*def_levels_byte_len).saturating_add(u64::from(*rep_levels_byte_len)), buf.len())
+            }
+            Page::DictionaryPage { .. } => return Ok(()),
+        };
+        if bytes > u64::try_from(len).unwrap_or(u64::MAX) {
+            return Err(parquet::errors::ParquetError::General(format!("a page's levels take {bytes} bytes, more than its {len}")));
+        }
+        Ok(())
+    }
+
     /// Refuses a DELTA_BYTE_ARRAY or DELTA_LENGTH_BYTE_ARRAY data page whose streams say they hold
     /// more values than the page or the column chunk does, or whose arrays the decoder would make
     /// for them (4 bytes a value for each stream, `parquet` 60.2.0 `set_data`) are more than the
@@ -1496,9 +1630,7 @@ impl CheckedPages {
                         let len = prefix.map(u32::from_le_bytes).and_then(|n| usize::try_from(n).ok());
                         len.and_then(|n| n.checked_add(4)).ok_or_else(|| delta_err("its levels are cut off"))?
                     } else if *level_encoding == bit_packed {
-                        let bits = u64::from(u64::BITS - u64::try_from(max).unwrap_or(0).leading_zeros());
-                        let bytes = (u64::from(*num_values).saturating_mul(bits)).div_ceil(8);
-                        usize::try_from(bytes).map_err(|_| delta_err("its levels are cut off"))?
+                        usize::try_from(packed_levels(max, *num_values)).map_err(|_| delta_err("its levels are cut off"))?
                     } else {
                         return Err(delta_err(&format!("its levels are in the {level_encoding} encoding, which a page can't have")));
                     };
@@ -1548,6 +1680,12 @@ impl CheckedPages {
         }
         Ok(())
     }
+}
+
+/// The bytes of a version 1 page's BIT_PACKED levels of up to `max`, one for each value.
+fn packed_levels(max: i16, values: u32) -> u64 {
+    let bits = u64::from(u64::BITS - u64::try_from(max).unwrap_or(0).leading_zeros());
+    u64::from(values).saturating_mul(bits).div_ceil(8)
 }
 
 fn delta_err(what: &str) -> parquet::errors::ParquetError {
@@ -1711,7 +1849,9 @@ impl parquet::column::page::PageReader for CheckedPages {
                     "a page uses the {encoding} encoding, which its column chunk doesn't list"
                 ))));
             }
+            self.check_dictionary(page).map_err(|e| self.named(e))?;
             self.check_delta(page).map_err(|e| self.named(e))?;
+            self.check_levels(page).map_err(|e| self.named(e))?;
             if let parquet::column::page::Page::DataPage { num_values, .. } | parquet::column::page::Page::DataPageV2 { num_values, .. } =
                 page
             {
@@ -1765,6 +1905,10 @@ impl parquet::column::page::PageReader for CheckedPages {
     /// The dictionary a skip passed over, checked as a dictionary page read in turn is, now that a
     /// page needs it.
     fn take_deferred_dictionary(&mut self) -> parquet::errors::Result<Option<parquet::column::page::Page>> {
+        if let Some(page) = self.dictionary.skipped.take() {
+            self.dictionary.given = true;
+            return Ok(Some(page));
+        }
         let page = self.pages.take_deferred_dictionary()?;
         if let Some(page) = &page {
             self.check_size(page)?;
@@ -1910,6 +2054,46 @@ fn decimal_scale(c: &ColumnDescPtr) -> Option<i32> {
         _ if c.converted_type() == ConvertedType::DECIMAL => Some(c.type_scale()),
         _ => None,
     }
+}
+
+/// The note for the decimal fields a Double may round (#3539): those stored as 64-bit integers
+/// whose values, before the scale, pass 2^53 in a row group's statistics, or may (a row group
+/// without them, and a precision of more than 15 digits). `cols` holds each field's leaf column.
+/// `None` when no field may be rounded.
+pub(super) fn rounded_decimals_note(md: &ParquetMetaData, fields: &[Field], cols: &[usize]) -> Option<crate::loss::Note> {
+    const EXACT: u64 = 1 << 53;
+    let schema = md.file_metadata().schema_descr();
+    let counts: Vec<usize> = cols
+        .iter()
+        .map(|&col| {
+            let c = schema.column(col);
+            if c.physical_type() != Physical::INT64 || decimal_scale(&c).is_none() {
+                return 0;
+            }
+            let precision = match c.logical_type_ref() {
+                Some(LogicalType::Decimal(d)) => d.precision,
+                _ => c.type_precision(),
+            };
+            let past = |rg: &parquet::file::metadata::RowGroupMetaData| match rg.columns().get(col).and_then(|m| m.statistics()) {
+                Some(Statistics::Int64(v)) => match (v.min_opt(), v.max_opt()) {
+                    (Some(lo), Some(hi)) => lo.unsigned_abs() > EXACT || hi.unsigned_abs() > EXACT,
+                    _ => precision > 15,
+                },
+                _ => precision > 15,
+            };
+            usize::from(md.row_groups().iter().any(past))
+        })
+        .collect();
+    let n: usize = counts.iter().sum();
+    if n == 0 {
+        return None;
+    }
+    let text = format!(
+        "{n} decimal column{} may be read rounded ({}): a number field holds whole numbers exactly only up to 2^53 (9007199254740992), before the decimal point is placed",
+        if n == 1 { "" } else { "s" },
+        crate::io::named_fields(fields, &counts),
+    );
+    Some(crate::loss::Note::loss(crate::loss::LossCode::ChangedRounded, text))
 }
 
 /// What a top-level column not read as a field holds, for the note saying it was left out: a
@@ -2072,6 +2256,8 @@ fn read_column_with<T: PqType>(
     let mut values = Vec::new();
     let mut i = 0;
     while i < take.len() && out.len() < wanted {
+        // Cancel is looked at between runs and between calls, not only between row groups.
+        crate::progress::check()?;
         let on = take.get(i).copied().unwrap_or(false);
         let mut j = i;
         while j < take.len() && take.get(j).copied().unwrap_or(false) == on {
@@ -2081,6 +2267,8 @@ fn read_column_with<T: PqType>(
         i = j;
         if !on {
             while left > 0 {
+                // One call may pass over a whole run (#2913): Cancel is looked at before each.
+                crate::progress::check()?;
                 let asked = pace.skip(left);
                 #[cfg(test)]
                 LARGEST_SKIP.with(|largest| largest.set(largest.get().max(asked)));
@@ -2094,6 +2282,7 @@ fn read_column_with<T: PqType>(
             continue;
         }
         while left > 0 {
+            crate::progress::check()?;
             defs.clear();
             values.clear();
             let (records, _, levels) = r.read_records(pace.take(left), Some(&mut defs), None, &mut values).map_err(|e| err_in(place, e))?;
@@ -2393,7 +2582,7 @@ const MAX_VECTOR_VALUES: usize = if cfg!(target_arch = "wasm32") { 8 << 20 } els
 fn whole_group(g: usize, rows: i64, cap: usize) -> Result<usize> {
     usize::try_from(rows).ok().filter(|rows| *rows <= cap).ok_or_else(|| {
         DataError::Format(format!(
-            "GeoParquet: row group {g} has {rows} rows, more than the {cap} read from one: write it again with smaller row groups"
+            "Parquet: row group {g} has {rows} rows, more than the {cap} read from one: write it again with smaller row groups"
         ))
     })
 }
@@ -3101,6 +3290,7 @@ mod tests {
             chunk_values: u64::MAX,
             note: Arc::new(PageNote::default()),
             column: "height".into(),
+            dictionary: Dictionary::default(),
         }
         .get_next_page()
     }
@@ -3124,6 +3314,191 @@ mod tests {
             let error = checked(data_page(11, Encoding::PLAIN), chunk, 10, false).unwrap_err().to_string();
             assert!(error.contains("a page holds 11 bytes, more than the 10 byte decoded-column budget"), "{error}");
             assert!(checked(data_page(10, Encoding::PLAIN), chunk, 10, false).unwrap().is_some());
+        }
+    }
+
+    /// A page of indices needs a dictionary: the column's own, or one a skip passed over, which is
+    /// handed over when it is asked for. (A fuzzed GeoParquet's page said it was one, #3309.)
+    #[test]
+    fn checked_pages_refuse_a_page_of_indices_without_a_dictionary() {
+        /// Pages whose dictionary a skip has passed over.
+        struct Skipped(Pages, Option<Page>);
+        impl Iterator for Skipped {
+            type Item = parquet::errors::Result<Page>;
+            fn next(&mut self) -> Option<Self::Item> {
+                self.0.next()
+            }
+        }
+        impl PageReader for Skipped {
+            fn get_next_page(&mut self) -> parquet::errors::Result<Option<Page>> {
+                self.0.get_next_page()
+            }
+            fn peek_next_page(&mut self) -> parquet::errors::Result<Option<PageMetadata>> {
+                Ok(None)
+            }
+            fn skip_next_page(&mut self) -> parquet::errors::Result<()> {
+                Ok(())
+            }
+            fn take_deferred_dictionary(&mut self) -> parquet::errors::Result<Option<Page>> {
+                Ok(self.1.take())
+            }
+        }
+        let dictionary =
+            || Page::DictionaryPage { buf: Bytes::from(vec![0u8; 4]), num_values: 1, encoding: Encoding::PLAIN, is_sorted: false };
+        let read = |pages: Vec<Page>, skipped: Option<Page>| CheckedPages {
+            pages: Box::new(Skipped(Pages(pages.into_iter()), skipped)),
+            bits: 32,
+            limit: u64::MAX,
+            chunk_bytes: None,
+            delta_listed: [false; 2],
+            max_def: 0,
+            max_rep: 0,
+            chunk_values: u64::MAX,
+            note: Arc::new(PageNote::default()),
+            column: "height".into(),
+            dictionary: Dictionary::default(),
+        };
+        for encoding in [Encoding::PLAIN_DICTIONARY, Encoding::RLE_DICTIONARY] {
+            for page in [data_page(4, encoding), data_page_v2(4, encoding)] {
+                let error = read(vec![page.clone()], None).get_next_page().unwrap_err().to_string();
+                assert!(error.contains("column height: a page uses a dictionary, which its column chunk doesn't have"), "{error}");
+                let mut pages = read(vec![dictionary(), page.clone(), page.clone()], None);
+                assert!((0..3).all(|_| pages.get_next_page().unwrap().is_some()));
+                let mut pages = read(vec![page.clone(), page.clone()], Some(dictionary()));
+                assert!(pages.get_next_page().unwrap().is_some());
+                assert!(matches!(pages.take_deferred_dictionary().unwrap(), Some(Page::DictionaryPage { .. })));
+                assert!(pages.take_deferred_dictionary().unwrap().is_none());
+                assert!(pages.get_next_page().unwrap().is_some());
+            }
+        }
+    }
+
+    /// The same of a whole file: an error, where the decoder panicked.
+    #[test]
+    fn a_file_whose_page_needs_a_dictionary_it_lacks_is_an_error() {
+        use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
+        let column: ArrayRef = Arc::new(BinaryArray::from(vec![&b"aa"[..], b"bb", b"aa"]));
+        let batch = RecordBatch::try_from_iter([("g", column)]).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = ::parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let reader = SerializedFileReader::new(Bytes::from(bytes)).unwrap();
+        let chunk = reader.metadata().row_group(0).column(0);
+        assert!(chunk.dictionary_page_offset().is_some());
+        let rg = reader.get_row_group(0).unwrap();
+        let mut pages = rg.get_column_page_reader(0).unwrap();
+        // The file's pages without its dictionary.
+        assert!(matches!(pages.get_next_page().unwrap(), Some(Page::DictionaryPage { .. })));
+        let checked = CheckedPages {
+            pages,
+            bits: 32,
+            limit: u64::MAX,
+            chunk_bytes: None,
+            delta_listed: [false; 2],
+            max_def: 1,
+            max_rep: 0,
+            chunk_values: 3,
+            note: Arc::new(PageNote::default()),
+            column: "g".into(),
+            dictionary: Dictionary::default(),
+        };
+        let ColumnReader::ByteArrayColumnReader(mut r) =
+            parquet::column::reader::get_column_reader(chunk.column_descr_ptr(), Box::new(checked))
+        else {
+            panic!("bytes")
+        };
+        let error = read_column(&mut r, &[true; 3], 1).unwrap_err().to_string();
+        assert!(error.contains("a page uses a dictionary"), "{error}");
+    }
+
+    /// Levels said to be longer than their page, which the crate slices by what is said.
+    #[test]
+    fn checked_pages_refuse_levels_longer_than_their_page() {
+        #[expect(deprecated, reason = "BIT_PACKED levels are deprecated but still read")]
+        let packed = Encoding::BIT_PACKED;
+        let v1 = |num_values| Page::DataPage {
+            buf: Bytes::from(vec![0u8; 4]),
+            num_values,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: packed,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        let v2 = |def_levels_byte_len, rep_levels_byte_len| Page::DataPageV2 {
+            buf: Bytes::from(vec![0u8; 4]),
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            num_nulls: 0,
+            num_rows: 1,
+            def_levels_byte_len,
+            rep_levels_byte_len,
+            is_compressed: false,
+            statistics: None,
+        };
+        for long in [v1(33), v1(u32::MAX), v2(5, 0), v2(2, 3), v2(u32::MAX, 2)] {
+            let error = checked_in(long, 1, u64::MAX, u64::MAX).unwrap_err().to_string();
+            assert!(error.contains("a page's levels take"), "{error}");
+        }
+        for fits in [v1(32), v2(4, 0), v2(2, 2)] {
+            assert!(checked_in(fits, 1, u64::MAX, u64::MAX).unwrap().is_some());
+        }
+        // A column with repetition levels too, in front of the definition levels.
+        let both = |buf: Vec<u8>, num_values, rep, def| {
+            CheckedPages {
+                pages: Box::new(Pages(
+                    vec![Page::DataPage {
+                        buf: Bytes::from(buf),
+                        num_values,
+                        encoding: Encoding::PLAIN,
+                        def_level_encoding: def,
+                        rep_level_encoding: rep,
+                        statistics: None,
+                    }]
+                    .into_iter(),
+                )),
+                bits: 32,
+                limit: u64::MAX,
+                chunk_bytes: None,
+                delta_listed: [false; 2],
+                max_def: 3,
+                max_rep: 1,
+                chunk_values: u64::MAX,
+                note: Arc::new(PageNote::default()),
+                column: "c".into(),
+                dictionary: Dictionary::default(),
+            }
+            .get_next_page()
+        };
+        let rle = Encoding::RLE;
+        for (buf, n, rep, def) in [
+            // Packed repetition levels past the page, where the length after them would be.
+            (vec![0; 4], 33, packed, rle),
+            // An RLE length past the page, and packed definition levels that don't fit after one.
+            (vec![9, 0, 0, 0], 1, rle, packed),
+            (vec![1, 0, 0, 0, 0, 0], 8, rle, packed),
+        ] {
+            let error = both(buf, n, rep, def).unwrap_err().to_string();
+            assert!(error.contains("a page's levels take"), "{error}");
+        }
+        // One byte of each fits; a length that is cut off is left to the crate, which refuses it.
+        assert!(both(vec![1, 0, 0, 0, 0, 0], 4, rle, packed).unwrap().is_some());
+        for cut in [vec![0; 2], vec![0; 4]] {
+            let descr = std::sync::Arc::new(parquet::schema::types::ColumnDescriptor::new(
+                std::sync::Arc::new(parquet::schema::types::Type::primitive_type_builder("c", Physical::INT32).build().unwrap()),
+                3,
+                1,
+                parquet::schema::types::ColumnPath::from("c"),
+            ));
+            let page = both(cut, 1, rle, rle).unwrap().unwrap();
+            let ColumnReader::Int32ColumnReader(mut r) =
+                parquet::column::reader::get_column_reader(descr, Box::new(Pages(vec![page].into_iter())))
+            else {
+                panic!("numbers")
+            };
+            let (mut defs, mut reps, mut values) = (vec![], vec![], vec![]);
+            let error = r.read_records(1, Some(&mut defs), Some(&mut reps), &mut values).unwrap_err().to_string();
+            assert!(error.contains("not enough data to read levels"), "{error}");
         }
     }
 
@@ -3182,6 +3557,7 @@ mod tests {
             chunk_values: u64::MAX,
             note: Arc::new(PageNote::default()),
             column: "height".into(),
+            dictionary: Dictionary::default(),
         }
         .get_next_page()
     }
@@ -3255,6 +3631,7 @@ mod tests {
                 chunk_values: u64::MAX,
                 note: note.clone(),
                 column: "c".into(),
+                dictionary: Dictionary::default(),
             };
             assert!(pages.get_next_page().unwrap().is_some());
             assert_eq!((note.page.load(Ordering::Relaxed), note.in_page.load(Ordering::Relaxed)), (40, 1));
@@ -3382,6 +3759,7 @@ mod tests {
             chunk_values,
             note,
             column: "c".into(),
+            dictionary: Dictionary::default(),
         }
         .get_next_page()
     }
@@ -3668,6 +4046,7 @@ mod tests {
             chunk_values: u64::MAX,
             note: Arc::new(PageNote::default()),
             column: "c".into(),
+            dictionary: Dictionary::default(),
         };
         assert!(pages.get_next_page().unwrap().is_some());
     }
@@ -3716,6 +4095,7 @@ mod tests {
             chunk_values: u64::MAX,
             note: note.clone(),
             column: "c".into(),
+            dictionary: Dictionary::default(),
         };
         let budget = Budget::new(1 << 20, 0);
         let pace = Pace { watch: Some((&note, &budget)) };

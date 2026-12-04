@@ -781,7 +781,7 @@ struct PutAside {
     #[cfg(not(target_arch = "wasm32"))]
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
-    landed_pages: Vec<(u64, rustgis_data::raster::Raster)>,
+    landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
     plugin_retries: Vec<cmd::plugins::fetch::Retry>,
     url_waits: cmd::plugins::fetch::UrlWaits,
     /// A style of the project still loading, which mustn't move the next one's view.
@@ -1025,10 +1025,10 @@ pub struct Session {
     /// Models made in this session (lower-cased names); the steps of others may not touch files.
     trusted_models: policy::Trust,
     /// What the last model run did, node by node (`model::RunReport`), kept even when the run
-    /// failed and the project was restored, so ModelBuilder can show which node stopped it.
+    /// failed and the project was restored, so Model Designer can show which node stopped it.
     pub model_run: Option<model::RunReport>,
     /// Counts the projects started in this session (new, open): front ends holding state about
-    /// the project (ModelBuilder's canvas) drop it when this changes.
+    /// the project (Model Designer's canvas) drop it when this changes.
     pub project_starts: u64,
     /// Notebooks made in this session (lower-cased names); the cells of others may not touch files.
     trusted_notebooks: policy::Trust,
@@ -1133,7 +1133,7 @@ pub struct Session {
     /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
     /// for `layer.addDownload` too (#2336).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) landed_pages: Vec<(u64, rustgis_data::raster::Raster)>,
+    pub(crate) landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
     /// Downloads a command asked for where nothing may wait (the browser): the parameters of
     /// `layer.addUrl` calls, for the front end to fetch and add (see [`Session::take_url_requests`]).
     pub(crate) url_requests: Vec<UrlRequest>,
@@ -1240,7 +1240,6 @@ pub struct Session {
     /// Where the requests a copy of the session makes for a model's run ahead go
     /// ([`cmd::workflows::ahead_on_copy`]): the session's own Diagnostics, as when they're made
     /// there. Its notices stay its own: the run there says them.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) requests_into: Option<rustgis_data::diagnostics::Capture>,
     /// A QGIS project's import prepared for the read about to run it on a copy, its logins opened
     /// before the read recorded the accounts (#2476): taken at once by that read.
@@ -1673,7 +1672,6 @@ impl Session {
             grids_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             zones_ahead: None,
-            #[cfg(not(target_arch = "wasm32"))]
             requests_into: None,
             #[cfg(not(target_arch = "wasm32"))]
             import_opened: None,
@@ -1769,11 +1767,11 @@ impl Session {
         landed
     }
 
-    /// Hands over a PDF download's bytes with its page drawn off the frame
+    /// Hands over a PDF download's bytes with its page (or its PDF layers) drawn off the frame
     /// ([`cmd::raster::read_download_shared_page`]), for `layer.addDownload {"id"}` as
     /// [`Session::download_landed`] does.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: rustgis_data::raster::Raster) -> bool {
+    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: cmd::raster::DownloadRead) -> bool {
         let landed = self.landed(id);
         if landed {
             self.downloaded.push((id, bytes));
@@ -2082,10 +2080,7 @@ impl Session {
     pub(crate) fn command_epilogue(&mut self, id: &str, params: &Value, run: impl FnOnce(&mut Self) -> CmdResult) -> CmdResult {
         let outermost = self.depth == 0;
         let _inputs = (outermost && self.log.on()).then(rustgis_data::provenance::Capture::start);
-        #[cfg(not(target_arch = "wasm32"))]
         let _diagnostic_scope = self.requests_into.as_ref().map_or_else(|| self.diagnostics.enter(), |c| c.enter());
-        #[cfg(target_arch = "wasm32")]
-        let _diagnostic_scope = self.diagnostics.enter();
         let source = self.registry.get(id).map(|spec| spec.id).or_else(|| id.starts_with(rustgis_plugins::PREFIX).then_some("Plugin"));
         // Restored on every path, including panics outside `guarded`, so a later notice is not
         // attributed to an aborted command. Mirrors the capture scope's restore-on-drop.
@@ -2404,8 +2399,12 @@ impl Session {
         layer: Option<u32>,
         table: Option<u32>,
     ) -> Result<Option<RoomMade>, String> {
-        // Paste Special makes a layer of its own: it copies none of the active one's rows.
-        if !(mutates && edits_features(id)) || id == "edit.pasteSpecial" || self.depth > 0 || self.undo_memory.memory.is_none() {
+        // Paste Special makes its own layer; an alias changes only fields. Neither copies rows.
+        if !(mutates && edits_features(id))
+            || matches!(id, "edit.pasteSpecial" | "edit.fieldAlias")
+            || self.depth > 0
+            || self.undo_memory.memory.is_none()
+        {
             return Ok(None);
         }
         let target = match table {
@@ -3586,9 +3585,7 @@ impl Session {
     /// restarts, an address it has no record of is read only from the internet, so the user's own
     /// on this computer or the local network is refused.
     fn say_public_only_full(&mut self) {
-        // A copy run ahead (`requests_into`, desktop only) leaves it for the session that takes
-        // its results.
-        #[cfg(not(target_arch = "wasm32"))]
+        // A copy run ahead (`requests_into`) leaves it for the session that takes its results.
         if self.requests_into.is_some() {
             return;
         }
@@ -4489,8 +4486,7 @@ impl Session {
     }
 
     /// Takes another session's extension choices (a copy that runs a model or script ahead, on
-    /// the desktop only).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// the desktop, or draws a publication preview).
     pub(crate) fn set_extensions(&mut self, state: extensions::State) {
         self.extensions = state;
     }

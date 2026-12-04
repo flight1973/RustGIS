@@ -4113,6 +4113,7 @@ fn geoparquet_columns_not_kept_or_read_as_numbers_are_said() {
     // Read in place: the source's notes, which adding the layer gives as notices.
     let src = open_path(&path, None).unwrap();
     let info = src.info();
+    assert_eq!(info.notes[0].loss, Some(crate::loss::LossCode::DroppedColumn));
     assert_eq!(info.notes.texts().collect::<Vec<_>>(), vec![left_out.to_string()]);
     let names: Vec<&str> = info.fields.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["name", "seen", "logged", "day"]);
@@ -4161,6 +4162,7 @@ fn flatgeobuf_binary_columns_are_said_and_left_out() {
     let note = "1 column of a type RustGIS has no field for was left out: blob (binary)";
     let src = open_path(&path, None).unwrap();
     assert_eq!(src.info().notes.texts().collect::<Vec<_>>(), vec![note.to_string()]);
+    assert_eq!(src.info().notes[0].loss, Some(crate::loss::LossCode::DroppedColumn));
     let names: Vec<&str> = src.info().fields.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["name", "value"]);
     let (ds, report) = materialize(src.as_ref()).unwrap();
@@ -4195,7 +4197,10 @@ fn geopackage_blob_columns_are_said_and_left_out() {
         let bytes = Shared(Arc::new(std::fs::read(path).unwrap()));
         let mem = gpkg_mem::GpkgMemSource::open_shared(bytes, None).unwrap();
         let sql = open_path(path, None).unwrap();
-        let said = |s: &dyn FeatureSource| s.info().notes.texts().map(str::to_string).collect::<Vec<_>>();
+        let said = |s: &dyn FeatureSource| {
+            assert!(s.info().notes.iter().all(|n| n.loss == Some(crate::loss::LossCode::DroppedColumn)));
+            s.info().notes.texts().map(str::to_string).collect::<Vec<_>>()
+        };
         assert_eq!(said(&mem), said(sql.as_ref()), "the browser's reader says what the desktop's does");
         let fields: Vec<String> = sql.info().fields.iter().map(|f| f.name.clone()).collect();
         assert_eq!(mem.info().fields, sql.info().fields);
@@ -6602,6 +6607,40 @@ fn geoparquet_field_range_refuses_unsigned_and_missing_statistics() {
     assert!(i128::from(big) <= hi as i128 && lo as i128 <= -i128::from(big), "{lo} {hi}");
 }
 
+/// A GeoParquet's decimal attribute whose values pass 2^53 before the scale is said to be read
+/// rounded; one within says nothing (#3539).
+#[test]
+fn geoparquet_decimals_past_2_53_are_said_to_be_read_rounded() {
+    use ::parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use ::parquet::file::writer::SerializedFileWriter;
+    let rounded = |values: [i64; 2]| -> Vec<String> {
+        let schema =
+            ::parquet::schema::parser::parse_message_type("message m { REQUIRED BINARY geometry; REQUIRED INT64 price (DECIMAL(18,2)); }")
+                .unwrap();
+        let mut bytes = Vec::new();
+        let mut w = SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::default()).unwrap();
+        let mut rg = w.next_row_group().unwrap();
+        let geom = ByteArray::from(wkb::encode(&Geometry::Point(Coord::new(0.0, 0.0))));
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<ByteArrayType>().write_batch(&[geom.clone(), geom], None, None).unwrap();
+        col.close().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int64Type>().write_batch(&values, None, None).unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+        w.close().unwrap();
+        let source = parquet::ParquetSource::open_bytes(bytes, "m").unwrap();
+        source.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::ChangedRounded)).map(|n| n.text.clone()).collect()
+    };
+    assert_eq!(
+        rounded([-(1 << 53) - 1, 5]),
+        [
+            "1 decimal column may be read rounded ('price'): a number field holds whole numbers exactly only up to 2^53 (9007199254740992), before the decimal point is placed"
+        ]
+    );
+    assert_eq!(rounded([12_345, -50]), Vec::<String>::new());
+}
+
 /// Row groups whose statistics hold their smallest and largest value in order are joined; one that
 /// gives them reversed leaves the range unknown, whatever the others give.
 #[test]
@@ -6840,4 +6879,77 @@ fn a_streamed_geopackage_loads_its_index_in_runs() {
     let placed: Vec<i64> = (1..=2500).filter(|i| (i - 1) % 10 != 0).collect();
     assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), placed, "one entry for each feature with a place");
     assert_eq!(nodes, read(&files[1]).1, "the same layer builds the same index");
+}
+
+/// The plain table of #3539: a code, a rate, a name, a flag, a day and a moment, with no geometry.
+fn plain_parquet_table(rows: i64) -> Dataset {
+    let fields = vec![
+        Field::new("code", FieldType::Integer),
+        Field::new("rate", FieldType::Double),
+        Field::new("name", FieldType::Text),
+        Field::new("open", FieldType::Boolean),
+        Field::new("day", FieldType::Date),
+        Field::new("at", FieldType::DateTime),
+    ];
+    let mut ds = Dataset::new("srag", crate::GeometryType::None, fields);
+    for i in 0..rows {
+        let attrs = vec![
+            Value::Int(3_106_200 + i),
+            Value::Float(0.5 * i as f64),
+            Value::Text(format!("m{i}")),
+            Value::Bool(i % 2 == 0),
+            Value::Date(crate::Date::from_days(20_727 + i).unwrap()),
+            Value::DateTime(crate::DateTime::local(1_790_856_000_000_000 + i * 1_000_000).unwrap()),
+        ];
+        ds.features.push(crate::Feature { id: i as u64 + 1, geometry: None, attrs });
+    }
+    ds
+}
+
+/// A Parquet file with no geometry column opens as a standalone table: no geometry, every
+/// column with its type and every row (#3539).
+#[test]
+fn parquet_without_a_geometry_column_opens_as_a_table() {
+    let ds = plain_parquet_table(5);
+    let bytes = parquet::write(&ds).unwrap();
+    let src = open_bytes("srag.parquet", bytes, None).unwrap();
+    assert_eq!(src.info().geometry_type, crate::GeometryType::None);
+    assert_eq!(src.info().fields, ds.fields);
+    assert_eq!(src.info().count, Some(5));
+    let (table, _) = materialize(src.as_ref()).unwrap();
+    assert_eq!(table.geometry_type, crate::GeometryType::None);
+    assert_eq!(table.fields, ds.fields);
+    let rows: Vec<&Vec<Value>> = table.features.iter().map(|f| &f.attrs).collect();
+    assert_eq!(rows, ds.features.iter().map(|f| &f.attrs).collect::<Vec<_>>());
+    assert!(table.features.iter().all(|f| f.geometry.is_none()));
+}
+
+/// A file whose GeoParquet metadata names a geometry column it hasn't still fails as it did, and a
+/// GeoParquet still opens as a layer (#3539).
+#[test]
+fn parquet_naming_a_missing_geometry_column_still_fails() {
+    use ::parquet::data_type::Int64Type;
+    use ::parquet::file::metadata::KeyValue;
+    use ::parquet::file::{properties::WriterProperties, writer::SerializedFileWriter};
+    let schema = ::parquet::schema::parser::parse_message_type("message m { REQUIRED INT64 code; }").unwrap();
+    let geo = r#"{"version":"1.1.0","primary_column":"geom","columns":{"geom":{"encoding":"WKB"}}}"#;
+    let props = WriterProperties::builder().set_key_value_metadata(Some(vec![KeyValue::new("geo".into(), geo.to_string())])).build();
+    let mut bytes = Vec::new();
+    let mut w = SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::new(props)).unwrap();
+    let mut rg = w.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    col.typed::<Int64Type>().write_batch(&[1, 2], None, None).unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    w.close().unwrap();
+    let error = open_bytes("named.parquet", bytes, None).err().expect("a missing named geometry column is an error").to_string();
+    assert!(error.contains("no column 'geom'"), "{error}");
+
+    let mut points = Dataset::new("pts", crate::GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    points.features.push(crate::Feature { id: 1, geometry: Some(Geometry::Point(Coord::new(1.0, 2.0))), attrs: vec![Value::Int(7)] });
+    let src = open_bytes("pts.parquet", parquet::write(&points).unwrap(), None).unwrap();
+    assert_eq!((src.info().format, src.info().geometry_type), ("GeoParquet", crate::GeometryType::Point));
+    let batch = src.read(&Request::all()).unwrap();
+    assert_eq!(batch.features[0].attrs, [Value::Int(7)]);
+    assert!(batch.features[0].geometry.is_some());
 }

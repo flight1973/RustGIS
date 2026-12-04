@@ -88,6 +88,7 @@ pub const CAPABILITIES: &[&str] = &[
     "terrain-block-walls-top",
     "shaded-relief-effects",
     "normalized-legend-urls",
+    "tile-style-file",
     "field-origin",
     "slope-percent",
     "shaded-relief-light",
@@ -101,6 +102,7 @@ pub const CAPABILITIES: &[&str] = &[
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
+    "raster-shared-files",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -111,7 +113,12 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-chart-facing",
     "layout-chart-outline",
     "layout-table-look",
+    "layout-table-rows",
     "layout-colorbar-labels",
+    "layout-north-arrow-font",
+    "layout-scale-bar-font",
+    "layout-scale-bar-halo",
+    "layout-north-arrow-halo",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -128,12 +135,16 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-class-labels",
     "layout-legend-counts",
     "layout-legend-subtitle",
+    "layout-legend-patch-size",
+    "layout-legend-font",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
     "layout-legend-order",
     "layout-legend-column-breaks",
+    "layout-legend-one-row",
     "layout-picture-source",
+    DBF_ENCODING,
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -143,6 +154,7 @@ pub const CAPABILITIES: &[&str] = &[
     "svg-markers",
     "label-duplicates",
     "layer-raster-mask",
+    "layer-credit",
     "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
@@ -156,6 +168,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-publication-crs",
     "shaded-relief-generalize",
     PROJECT_OPEN_LAYOUT,
+    "label-obstacles",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -170,6 +183,8 @@ pub(crate) const PROJECT_CRS: &str = "project-crs";
 /// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
 /// save it again without it.
 pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
+/// A layer or table keeping the explicit encoding used to read its dBASE text.
+pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// The most entries a document's `requires` may list: past it the document is refused without
@@ -622,6 +637,8 @@ struct TableFile {
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
+    dbf_encoding: Option<String>,
+    #[serde(default)]
     crs: Option<rustgis_data::raster::Crs>,
     #[serde(default)]
     crs_incomplete: bool,
@@ -635,7 +652,7 @@ struct TableFile {
 impl From<TableFile> for Table {
     /// Loads stored data under a fresh runtime identity, never one supplied by the file.
     fn from(t: TableFile) -> Self {
-        let TableFile { id, name, geometry_type, fields, features, source, crs, crs_incomplete, zm_dropped, held_in } = t;
+        let TableFile { id, name, geometry_type, fields, features, source, dbf_encoding, crs, crs_incomplete, zm_dropped, held_in } = t;
         Table {
             id,
             instance_id: next_table_instance(),
@@ -645,6 +662,7 @@ impl From<TableFile> for Table {
                 fields,
                 features: features.into(),
                 source,
+                dbf_encoding,
                 crs,
                 crs_incomplete,
                 zm_dropped,
@@ -935,7 +953,7 @@ pub struct ProjectedCells {
 }
 
 /// A model: geoprocessing steps run in order. A parameter value `%n` stands for the output layer
-/// of step n (1-based). A model drawn in ModelBuilder keeps its `graph` too, which is what runs;
+/// of step n (1-based). A model drawn in Model Designer keeps its `graph` too, which is what runs;
 /// `steps` then holds the same tools in run order, for older versions and web tools.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -947,7 +965,7 @@ pub struct Model {
     pub graph: Option<ModelGraph>,
 }
 
-/// A model as ModelBuilder draws it: input, tool and output nodes joined by edges from an output
+/// A model as Model Designer draws it: input, tool and output nodes joined by edges from an output
 /// port to an input port (see `crate::model`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1624,6 +1642,7 @@ impl Project {
                 repairs.push((l.name.clone(), r));
             }
         }
+        let mut added_fields: Vec<String> = Vec::new();
         let mut notices: Vec<(ReadPart, NoticeText)> =
             layout_notices(&self.name, when, layouts_dropped, &repairs).into_iter().map(|n| (ReadPart::Layouts, n.into())).collect();
         let mut done = Repaired::default();
@@ -1754,7 +1773,7 @@ impl Project {
             // The time slider's window and dated tile addresses, before the addresses are checked.
             m.apply_time();
             for t in &mut m.tiles {
-                if let Some(f) = t.archive_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
+                if let Some(f) = t.local_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
                     t.error = Some(rustgis_map::paths::unknown_folder(f));
                 }
             }
@@ -1850,12 +1869,12 @@ impl Project {
                 // before): reading a project fetches nothing with another session's keys.
                 if let Some(src) = &mut l.source {
                     l.dataset.windowed = true;
-                    if !src.is_open()
-                        && src.error.is_none()
-                        && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
-                        && let Err(e) = src.open()
-                    {
-                        log::warn!("{}: {e}", l.name);
+                    if !src.is_open() && src.error.is_none() && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed) {
+                        match l.open_saved_source() {
+                            Ok(Some(note)) => added_fields.push(note.prefixed(&l.name).text.to_string()),
+                            Ok(None) => {}
+                            Err(e) => log::warn!("{}: {e}", l.name),
+                        }
                     }
                 }
                 l.normalize_selection();
@@ -1868,6 +1887,13 @@ impl Project {
                 l.touch_geometry();
             }
             read_in_place(m);
+        }
+        // One notice, however many layers gained fields: the first few of them by name.
+        if !added_fields.is_empty() {
+            let more = added_fields.len().saturating_sub(5);
+            added_fields.truncate(5);
+            let more = if more > 0 { format!("; and {more} more layer(s)") } else { String::new() };
+            notices.push((ReadPart::Maps, format!("{}{more}", added_fields.join("; ")).into()));
         }
         notices.extend(done.notices(&self.name, when));
         notices
@@ -2857,7 +2883,7 @@ pub(crate) fn layout_notices(
     let adjusted = total(|r| r.elements_adjusted);
     if adjusted > 0 {
         notices.push(format!(
-            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator or a background on a map frame repaired {when} (in {})",
+            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame or columns beside a legend's one row repaired {when} (in {})",
             layout_names(repairs, |r| r.elements_adjusted)
         ));
     }
@@ -3022,6 +3048,7 @@ impl Durable for Table {
             fields: _,
             features: _,
             source: provenance,
+            dbf_encoding: _,
             crs: _,
             crs_incomplete: _,
             zm_dropped: _,

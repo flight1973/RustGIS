@@ -1,12 +1,15 @@
 //! A legend's Format rows.
 
-use super::checklist::{Details, Pick, Row, Spec, checklist};
+use super::checklist::{Details, Mark, Pick, Row, Spec, checklist};
+use super::legend_breaks::{break_change, break_mark, one_row_change};
 use super::*;
 use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::Drawn;
-use rustgis_engine::map::layout::{Element, ElementKind, Layout, LegendFit, LegendSizes, MAX_LEGEND_COLUMNS};
+use rustgis_engine::map::layout::{
+    Element, ElementKind, LEGEND_PATCH_HEIGHT_RANGE, LEGEND_PATCH_WIDTH_RANGE, Layout, LegendFit, LegendSizes, MAX_LEGEND_COLUMNS,
+};
 use rustgis_engine::render::layout::{class_row_labels, legend_lists, legend_place};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -21,11 +24,17 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         hide_other,
         show_no_data,
         columns,
+        column_breaks,
+        one_row,
         text_size,
         fit,
         show_layer_names,
         show_counts,
         sizes,
+        patch_width,
+        patch_height,
+        font,
+        font_name,
         ..
     } = &e.kind
     else {
@@ -65,21 +74,49 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     let input_label = ui.label(tl!("Columns"));
     let mut n = *columns as u64;
     let drag = Dragged::lend(ui, drag_key("columns"), &mut n);
+    // Column breaks (#3445) and one row (#3487) set the columns, so the command refuses these beside
+    // them.
+    let broken = !column_breaks.is_empty();
+    let set = broken || *one_row;
+    let set_by = if *one_row { tl!("Set by One row") } else { tl!("Set by the legend's column breaks") };
     let r = ui
-        .add(egui::DragValue::new(&mut n).update_while_editing(false).range(1..=MAX_LEGEND_COLUMNS as u64))
+        .add_enabled(!set, egui::DragValue::new(&mut n).update_while_editing(false).range(1..=MAX_LEGEND_COLUMNS as u64))
         .labelled_by(input_label.id)
-        .on_hover_text(tl!("The columns its rows are laid in; a fit that adds columns starts from these"));
+        .on_hover_text(tl!("The columns its rows are laid in; a fit that adds columns starts from these"))
+        .on_disabled_hover_text(set_by);
     if drag.settled(ui, &r, &mut n) && n as usize != *columns {
         update(app, json!({"columns": n}));
     }
     ui.end_row();
+    let input_label = ui.label(tl!("One row"));
+    let mut one = *one_row;
+    if ui
+        .checkbox(&mut one, "")
+        .labelled_by(input_label.id)
+        .on_hover_text(tl!("Every entry side by side in one row, the layers' names over their classes"))
+        .changed()
+    {
+        update(app, one_row_change((*columns, *fit), broken, one));
+    }
+    ui.end_row();
+    // Every break at once: one on a layer the legend no longer lists has no check of its own.
+    if broken {
+        ui.label("");
+        let remove = ui.button(tl!("Remove Column Breaks"));
+        if remove.on_hover_text(tl!("Let the legend share its rows out among its columns again")).clicked() {
+            update(app, json!({"columnBreaks": []}));
+        }
+        ui.end_row();
+    }
     let input_label = ui.label(tl!("Fit"));
     let current = fit.kept();
     egui::ComboBox::from_id_salt(("legend_fit", id))
         .selected_text(tl!(current.label()))
         .show_ui(ui, |ui| {
             for v in LegendFit::ALL {
-                if ui.selectable_label(current == v, tl!(v.label())).clicked() && current != v {
+                let adds = matches!(v, LegendFit::AdjustColumns | LegendFit::AdjustColumnsAndSize);
+                let row = egui::Button::selectable(current == v, tl!(v.label()));
+                if ui.add_enabled(!(set && adds), row).on_disabled_hover_text(set_by).clicked() && current != v {
                     update(app, json!({"fit": v.code()}));
                 }
             }
@@ -127,9 +164,41 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         .labelled_by(input_label.id)
         .on_hover_text(tl!("How a point layer's marker sizes are drawn: a row each, or one inside another on a common base"));
     ui.end_row();
+    // The line and polygon patches, in points at the default text size; they follow the text size.
+    let patch_boxes = [
+        (
+            tl!("Patch width"),
+            "patchWidth",
+            *patch_width,
+            LEGEND_PATCH_WIDTH_RANGE,
+            tl!("How wide the line and polygon patches are, in points at the default text size"),
+        ),
+        (
+            tl!("Patch height"),
+            "patchHeight",
+            *patch_height,
+            LEGEND_PATCH_HEIGHT_RANGE,
+            tl!("How tall the line and polygon patches are, in points at the default text size"),
+        ),
+    ];
+    for (label, field, current, range, hover) in patch_boxes {
+        if let Some(pt) = points_row(ui, label, drag_key(field), current, range, Some(hover)) {
+            update(app, json!({field: pt}));
+        }
+    }
     // Its names' and labels' points; the title, rows and swatches follow (#2581).
     if let Some(pt) = text_size_row(ui, tl!("Text size"), drag_key("textSize"), *text_size) {
         update(app, json!({"textSize": pt}));
+    }
+    // The font of all its texts, chosen as a text's is.
+    let (mut family, mut named) = (*font, font_name.clone());
+    if crate::textform::font_rows(ui, egui::Id::unique(("legend_font", id)), &mut family, &mut named, true) {
+        // A named family with its fallback, else the generic one.
+        let change = match &named {
+            Some(n) => json!({"font": n, "fallback": family.code()}),
+            None => json!({"font": family.code()}),
+        };
+        update(app, change);
     }
 }
 
@@ -171,7 +240,7 @@ pub(super) fn legend_layers(
     // The layers a legend lists: a checkbox for each vector layer of its frame's map, each raster
     // drawn by classes (#1679) and each WMS or WMTS layer with a legend, ticked when listed. Names
     // gone from the map drop out of the list as it's written back.
-    if let ElementKind::Legend { frame, exclude, layer_order, .. } = &e.kind {
+    if let ElementKind::Legend { frame, exclude, layer_order, column_breaks, one_row, columns, fit, .. } = &e.kind {
         let frame_map = layout.element(*frame).and_then(|f| match &f.kind {
             ElementKind::MapFrame { map, .. } => Some(map),
             _ => None,
@@ -209,15 +278,34 @@ pub(super) fn legend_layers(
         // With none to list, still there to reset the legend's own order or the names left out.
         if !names.is_empty() || !layer_order.is_empty() || !kept.is_empty() {
             let left_out = |n: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(n));
+            // The breaks the map still has, which a change writes back.
+            let breaks_kept: Vec<String> = column_breaks.iter().filter(|x| on_map(x)).cloned().collect();
+            let first = names.iter().position(|n| !left_out(n));
             let rows = || {
                 names
                     .iter()
-                    .map(|n| {
+                    .enumerate()
+                    .map(|(i, n)| {
                         // By the legend's own text for it, still naming its layer: to a screen reader,
                         // the keyboard and among equal texts.
                         let own = legend_text(&e.kind, n, None);
                         let text = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
-                        Row { name: n.clone(), key: n.to_ascii_lowercase(), text, also: own, ticked: !left_out(n), movable: true }
+                        let on = column_breaks.iter().any(|b| b.eq_ignore_ascii_case(n));
+                        let mark = Mark {
+                            on,
+                            name: crate::i18n::fmt("{name} starts a column", &[("name", n.as_str())]),
+                            hover: tl!("Starts a column"),
+                            disabled: break_mark(!left_out(n), first == Some(i), on, breaks_kept.len(), *one_row),
+                        };
+                        Row {
+                            name: n.clone(),
+                            key: n.to_ascii_lowercase(),
+                            text,
+                            also: own,
+                            ticked: !left_out(n),
+                            movable: true,
+                            mark: Some(mark),
+                        }
                     })
                     .collect()
             };
@@ -306,6 +394,12 @@ pub(super) fn legend_layers(
                     // Those ordered but not listed stay ordered, after these.
                     next.extend(&unlisted);
                     json!({"layerOrder": next})
+                }
+                Pick::Mark(i, on) => {
+                    let name = names.get(i).map_or("", String::as_str);
+                    // Of the breaks, only those the map has are written back.
+                    let has = |x: &str| breaks_kept.iter().any(|b| b == x);
+                    break_change(&names, column_breaks, has, (*columns, *fit), name, on)
                 }
                 Pick::Reset => json!({"exclude": [], "layerOrder": []}),
             });

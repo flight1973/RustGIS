@@ -27,9 +27,9 @@ pub struct TextLoss {
     /// text draws them. For a scale bar, its box is too small for its labels and bar
     /// ([`BarLayout::cramped`]): its bar drawn below it, or its end label past its side or over
     /// its first label. For a colorbar, also set, with no line counted, when its labels would
-    /// spill out of its box ([`colorbar_plan`]). For a profile, also set, with no line counted,
-    /// when its title is shortened or left out between its section's names
-    /// ([`profile_title_cut`]).
+    /// spill out of its box, or an end is left out for touching the other ([`colorbar_plan`]). For
+    /// a profile, also set, with no line counted, when its title is shortened or left out between
+    /// its section's names ([`profile_title_cut`]).
     pub below_box: bool,
     /// Some of them come past the 200 lines a text draws, whatever its box: only splitting the
     /// text draws them.
@@ -64,8 +64,9 @@ pub fn text_loss(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, id: u
 /// Whether a scale bar `e` drawn in `r` puts a label's ink past the page's `size` in pixels, and
 /// whether its box is too small for its labels and bar ([`BarLayout::cramped`]), its labels placed
 /// by [`bar_layout`] as the drawing places them: their line's middle at `label_y`, each centred on
-/// its advance as `text_at` draws it, and its unit label where it is drawn; and whether that unit
-/// label is shortened or left out to fit ([`BarLayout::unit_cut`]). `None` when it draws no bar.
+/// its advance in the bar's face as the drawing writes it, and its unit label where it is drawn;
+/// and whether that unit label is shortened or left out to fit ([`BarLayout::unit_cut`]). `None`
+/// when it draws no bar.
 pub(super) fn bar_labels_cut(
     layout: &Layout,
     maps: &[Map],
@@ -78,14 +79,16 @@ pub(super) fn bar_labels_cut(
     let ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } = &layout.element(*frame)?.kind else { return None };
     let m = maps.get(map_index(maps, map)?)?;
     let ground = m.ground_res_at(&frame_camera(m, *center, *scale, *bearing, *pitch));
-    let bar = bar_layout(r, ground, &BarOptions::of(&e.kind)?, f64::from(ppp), layout.decimal_comma)?;
+    let options = BarOptions::of(&e.kind)?;
+    let bar = bar_layout(r, ground, &options, f64::from(ppp), layout.decimal_comma)?;
+    let face = options.face;
     let (w, h) = size;
     // Its labels, centred on their divisions, and its unit label where it is drawn.
     let unit = bar.unit.as_ref().map(|u| (u.x, u.y, u.text.as_str(), matches!(u.align, text::Align::Center)));
     let drawn = bar.labels.iter().map(|(x, s)| (*x, bar.label_y, s.as_str(), true)).chain(unit);
     let off_page = drawn.into_iter().any(|(x, y, s, centred)| {
-        let pen = if centred { x - text::measure(s, bar.px / 1.33, false) / 2.0 } else { x };
-        text::styled_bounds(s, bar.px, text::Face::default(), 0.0)
+        let pen = if centred { x - text::measure_in(s, bar.px / 1.33, face) / 2.0 } else { x };
+        text::styled_bounds(s, bar.px, face, 0.0)
             .is_some_and(|ink| pen + ink.left() < 0.0 || y + ink.top() < 0.0 || pen + ink.right() > w || y + ink.bottom() > h)
     });
     Some((off_page, bar.cramped, bar.unit_cut))
@@ -181,21 +184,28 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         (style.valign, style.line_spacing),
                     )
                 }
-                // Its title at the size it is drawn at, its legend's text size (#2581).
-                ElementKind::Legend { title, frame, text_size, .. } => {
+                // Its title at the size it is drawn at, its legend's text size (#2581), in the
+                // lines it is wrapped to and draws in its box's height (#3129).
+                ElementKind::Legend { title, frame, text_size, color, font, font_name, .. } => {
+                    // A legend drawn without ink draws no title, as a text without ink.
+                    if color.is_some_and(|c| c.a() == 0) {
+                        return None;
+                    }
                     let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
                     map_index(maps, map)?;
                     let size = LEGEND_TITLE_PT * legend_size(*text_size);
+                    let lines = legend_title_lines_in(title, e.w, *text_size, legend_face(*font, font_name.as_deref()));
+                    let fits = legend_title_drawn(lines.len(), r.height(), legend_size(*text_size), ppp);
                     (
-                        title.clone(),
+                        lines.join("\n"),
                         size,
-                        text::Face { bold: true, ..Default::default() },
+                        text::Face { bold: true, ..legend_face(*font, font_name.as_deref()) },
                         TextAlign::Left,
                         0.0,
                         0.0,
                         true,
-                        false,
-                        None,
+                        true,
+                        Some(fits),
                         (TextVAlign::Top, USUAL_LINE_SPACING),
                     )
                 }
@@ -253,8 +263,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 r.y() + shift + px * 0.6
             };
             let turn = Transform::from_rotate_at(rotation, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
-            // Legend titles are drawn on one line, unlike text elements' explicit line breaks.
-            let lines = std::iter::once(s.as_str()).filter(|_| title).chain(s.lines().filter(|_| !title));
+            let lines = s.lines();
             let (mut cut, mut left_out, mut below_box, mut past_limit, mut off_page) = (false, 0, false, false, false);
             for (i, line) in lines.enumerate() {
                 let drawn = match fits {
@@ -293,13 +302,21 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 cy += px * 1.25 * block.1;
             }
             // A legend's subtitle, one line under its title, can run off the page too (#3324).
-            if let ElementKind::Legend { title, subtitle, text_size, .. } = &e.kind
+            if let ElementKind::Legend { title, subtitle, text_size, font, font_name, .. } = &e.kind
                 && !subtitle.is_empty()
             {
                 let size = legend_size(*text_size);
                 let row = LEGEND_ROW * size * ppp;
-                let cy = r.y() + if title.is_empty() { 0.0 } else { row * LEGEND_TITLE_ROWS } + row / 2.0;
-                let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, text::Face::default(), 0.0);
+                // Under the title's lines as it is drawn, wrapped to its box (#3129).
+                let head = if title.is_empty() {
+                    0.0
+                } else {
+                    let lines = legend_title_lines_in(title, e.w, *text_size, legend_face(*font, font_name.as_deref()));
+                    title_block(legend_title_drawn(lines.len(), r.height(), size, ppp), size, ppp)
+                };
+                let cy = r.y() + head + row / 2.0;
+                let face = legend_face(*font, font_name.as_deref());
+                let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, face, 0.0);
                 off_page |= ink.is_some_and(|ink| {
                     r.x() + ink.left() < 0.0 || r.x() + ink.right() > w as f32 || cy + ink.top() < 0.0 || cy + ink.bottom() > h as f32
                 });
@@ -325,8 +342,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
 /// can merge repeated element IDs across series pages before calling this, so a PDF's fallback
 /// rendering and repeated pages never multiply the count. Its advice fits the texts of `layout`
 /// named: breaking lines by hand or wrapping them for a text not wrapped (#2346), only the box or
-/// the size when all are wrapped to their boxes, and line breaks without the wrap for a legend's
-/// title, which has none.
+/// the size when all are wrapped to their boxes, a legend's and a colorbar's titles being so.
 pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option<String> {
     if clipped.is_empty() {
         return None;
@@ -335,12 +351,13 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
     if clipped.len() > 10 {
         names.push_str(&format!(" and {} more", clipped.len() - 10));
     }
-    // Each text's wrap; `None` for a legend's or a colorbar's title, or an element gone since,
-    // which keep the advice they always had.
+    // Each text's wrap; `None` for an element gone since, which keeps the advice it always had.
     let wraps = clipped
         .iter()
         .map(|(id, _)| match layout.element(*id).map(|e| &e.kind) {
             Some(ElementKind::Text { wrap, .. }) => Some(*wrap),
+            // A legend's title (#3129) and a colorbar's wrap to their boxes.
+            Some(ElementKind::Legend { .. } | ElementKind::Colorbar { .. }) => Some(true),
             _ => None,
         })
         .collect::<Vec<_>>();

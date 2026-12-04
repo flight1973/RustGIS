@@ -132,6 +132,9 @@ pub struct SourceLayer {
     /// A Shapefile's source CRS override, reapplied when its path is reopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shapefile_crs: Option<rustgis_data::raster::Crs>,
+    /// A Shapefile's dBASE encoding override, reapplied when its path is reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dbf_encoding: Option<String>,
     /// The original file, kept in the project when there is no path (a browser upload).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::raster::b64")]
     pub embedded: Option<Arc<Vec<u8>>>,
@@ -882,6 +885,13 @@ pub enum Polled {
     Failed(String),
 }
 
+/// Why a layer's file can't be reopened: a Parquet file that lost its geometry column since the
+/// layer was saved opens as a standalone table, whose rows have no place on the map (#3539).
+fn lost_geometry(src: &dyn FeatureSource) -> Option<&'static str> {
+    (src.info().format == rustgis_data::source::parquet::TABLE_FORMAT)
+        .then_some("the file has no geometry column any more, so it is a table: add it again with Add Data")
+}
+
 impl SourceLayer {
     /// Whether saving this source serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
     /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
@@ -891,6 +901,7 @@ impl SourceLayer {
             file_name: _,
             table: _,
             shapefile_crs,
+            dbf_encoding: _,
             embedded: _,
             handle: _,
             conversion_info: _,
@@ -1146,12 +1157,22 @@ impl SourceLayer {
 
     /// Opens a replacement with fresh handles, windows, caches and selection.
     pub fn relinked(&self, path: &str, table: Option<&str>) -> Result<SourceLayer, String> {
+        self.relinked_for_fields(path, table, &[])
+    }
+
+    /// Opens a replacement, decoding linked GeoJSON properties in the layer's saved order.
+    pub fn relinked_for_fields(&self, path: &str, table: Option<&str>, fields: &[rustgis_data::Field]) -> Result<SourceLayer, String> {
         use rustgis_data::loss::{Counted, Finder, Note, Tally};
         if self.embedded.is_some() || self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some() {
             return Err("the layer reads a database or data kept in the project: there's no file to repair".into());
         }
-        let mut new =
-            SourceLayer { shapefile_crs: self.shapefile_crs, limit: self.limit, byte_budget: self.byte_budget, ..Default::default() };
+        let mut new = SourceLayer {
+            shapefile_crs: self.shapefile_crs,
+            dbf_encoding: self.dbf_encoding.clone().filter(|_| path.to_ascii_lowercase().ends_with(".shp")),
+            limit: self.limit,
+            byte_budget: self.byte_budget,
+            ..Default::default()
+        };
         let mut conversion_notes = rustgis_data::loss::Notes::new();
         let declared_empty;
         let conversion_zm_dropped;
@@ -1256,7 +1277,7 @@ impl SourceLayer {
                     rustgis_data::source::open_path(std::path::Path::new(path), new.table.as_deref()).map_err(|e| named(&e.to_string()))?,
                 ));
             } else {
-                new.open().map_err(|e| named(&e))?;
+                new.open_for_fields(fields).map_err(|e| named(&e))?;
             }
         }
         // Opening a header alone doesn't establish that its payload is readable. Probe the
@@ -1535,9 +1556,14 @@ impl SourceLayer {
         }
     }
 
-    /// Opens the source again (after a project loads). Web addresses and native FlatGeobuf date
-    /// scans open off the frame: `Ok` while pending, open once a later call installs the result.
+    /// Opens a standalone source in its inferred or declared field order. Web addresses and
+    /// native FlatGeobuf date scans open off the frame and return `Ok` while pending.
     pub fn open(&mut self) -> Result<(), String> {
+        self.open_for_fields(&[])
+    }
+
+    /// Opens a linked layer with its saved field order where the file supports name-based reads.
+    pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
         rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
         if self.reconnect_required {
             self.error = Some(RECONNECT_REQUIRED.into());
@@ -1610,7 +1636,7 @@ impl SourceLayer {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let overridden = self.shapefile_crs.filter(|_| p.to_ascii_lowercase().ends_with(".shp"));
+            let overridden = (self.shapefile_crs.is_some() || self.dbf_encoding.is_some()) && p.to_ascii_lowercase().ends_with(".shp");
             #[cfg(not(target_arch = "wasm32"))]
             if p.to_ascii_lowercase().ends_with(".fgb") {
                 let path = std::path::Path::new(p);
@@ -1634,15 +1660,20 @@ impl SourceLayer {
                     let path = std::path::Path::new(p);
                     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
                     ParquetSource::open_converted_path(path, name, original, None).map(|src| Box::new(src) as Box<dyn FeatureSource>)
-                } else if let Some(crs) = overridden {
+                } else if overridden {
                     let name = std::path::Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
-                    rustgis_data::source::shp::ShpSource::open_path_in(std::path::Path::new(p), name, Some(crs))
-                        .map(|src| Box::new(src) as Box<dyn FeatureSource>)
+                    rustgis_data::source::shp::ShpSource::open_path_with_encoding(
+                        std::path::Path::new(p),
+                        name,
+                        self.shapefile_crs,
+                        self.dbf_encoding.as_deref(),
+                    )
+                    .map(|src| Box::new(src) as Box<dyn FeatureSource>)
                 } else {
-                    rustgis_data::source::open_path(std::path::Path::new(p), self.table.as_deref())
+                    rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
                 }
                 #[cfg(target_arch = "wasm32")]
-                rustgis_data::source::open_path(std::path::Path::new(p), self.table.as_deref())
+                rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
             };
             match (opened, &self.duckdb) {
                 // Queries and server origins retain their existing restoration restrictions.
@@ -1670,6 +1701,10 @@ impl SourceLayer {
         } else {
             return Err("the layer has no source".into());
         };
+        let src = src.and_then(|s| match lost_geometry(s.as_ref()) {
+            Some(e) => Err(rustgis_data::DataError::Format(e.into())),
+            None => Ok(s),
+        });
         match src {
             Ok(s) => {
                 self.conversion_info = None;
@@ -1866,6 +1901,11 @@ impl SourceLayer {
     }
 
     fn opened(&mut self, r: Result<Arc<dyn FeatureSource>, String>) -> Result<(), String> {
+        // A file by its web address downloaded whole (`open_whole`) may have changed since.
+        let r = r.and_then(|s| match lost_geometry(s.as_ref()) {
+            Some(e) => Err(e.to_string()),
+            None => Ok(s),
+        });
         match r {
             Ok(s) => {
                 self.handle = Some(s);
@@ -1988,8 +2028,9 @@ impl SourceLayer {
 
     /// Opens the source afresh, forgetting a failed or never-started open (and the window read
     /// from the old one): a source by its web address read again once what signs it has changed
-    /// (its address, or the login behind it). Its symbology and place in the project stay.
-    pub fn reopen(&mut self) -> Result<(), String> {
+    /// (its address, or the login behind it). Pass the owning layer's current fields so a
+    /// name-based reader keeps their order, even after the layer's schema has changed.
+    pub fn reopen(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
         self.handle = None;
         self.opening = None;
         self.pending = None;
@@ -2007,7 +2048,7 @@ impl SourceLayer {
         self.not_utf8_said = false;
         self.forget_read_notes();
         self.reset();
-        self.open()
+        self.open_for_fields(fields)
     }
 
     /// Leaves a read under way to the layer this one was copied from, which takes it when it
@@ -2425,6 +2466,7 @@ impl SourceLayer {
             file_name: _,
             table: _,
             shapefile_crs: _,
+            dbf_encoding: _,
             embedded,
             handle: _,
             window: _,
