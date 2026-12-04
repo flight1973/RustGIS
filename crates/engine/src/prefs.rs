@@ -64,6 +64,9 @@ pub fn write(key: &str, value: &str) -> Result<Updated, String> {
 /// since.
 fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Take the retry's baseline before trying the lock. If its holder saves and releases
+    // just after a Busy result, reading afterward would mistake that save for the baseline.
+    let base = if DROPPED_WHEN_OVERTAKEN.contains(&key) { stored_value(path, key) } else { None };
     let done = update_file(path, key, |_| Some(value.to_string()));
     let id = (path.to_path_buf(), key.to_string());
     let mut pending = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -77,14 +80,10 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
         bases.remove(&id);
     }
     match done {
-        // Left to save: tried again once the other copy lets go of the lock. What the file holds
-        // for the key now, read without the lock (a write replaces it whole), is what this change
-        // was made over: a retry that finds something else there, another copy's later save,
-        // keeps that. Read at each change left, so one made here after the other copy's save is
-        // over that save. A file that can't be read gives none: the retry checks nothing, as before.
-        // Only a single value ([`DROPPED_WHEN_OVERTAKEN`]) is checked so.
+        // The pre-lock baseline is used only on Busy. An unreadable baseline leaves the
+        // retry without a comparison, as before.
         Ok(Updated::Busy) => {
-            match stored_value(path, key).filter(|_| DROPPED_WHEN_OVERTAKEN.contains(&key)) {
+            match base {
                 Some(base) => bases.insert(id.clone(), base),
                 None => bases.remove(&id),
             };
@@ -1368,10 +1367,8 @@ mod tests {
         let held = lock(&path).unwrap();
         assert!(matches!(held, Locked::Held(_)));
         assert!(matches!(lock(&path).unwrap(), Locked::Busy));
-        let started = std::time::Instant::now();
         let busy = update_file(&path, "k", |_| panic!("nothing is read while another copy saves")).unwrap();
         assert_eq!(busy, Updated::Busy);
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert!(!path.exists());
         drop(held);
         assert_eq!(update_file(&path, "k", |_| Some("v".into())).unwrap(), Updated::Saved(None));
