@@ -2000,7 +2000,9 @@ fn open_lock_file_with(path: &Path, create: bool, mode: u32, between: &mut dyn F
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     if created {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        if file.metadata()?.permissions().mode() & 0o777 != mode {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
     }
     #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
     let _ = created;

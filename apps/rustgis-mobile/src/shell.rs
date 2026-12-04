@@ -987,7 +987,10 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                 }
             }
         }));
-        services.overtaken_prefs = Some(Box::new(rustgis_engine::prefs::take_overtaken));
+        let ready = Arc::new(Mutex::new(Vec::new()));
+        let reload = ready.clone();
+        services.overtaken_prefs = Some(Box::new(move || std::mem::take(&mut *reload.lock().unwrap_or_else(|e| e.into_inner()))));
+        let pending_reload = Mutex::new(Vec::new());
         services.retry_prefs = Some(Box::new(move |wait: std::time::Duration| {
             use rustgis_engine::prefs::Retried;
             let (results, left) = rustgis_engine::prefs::retry_pending(wait);
@@ -1014,6 +1017,17 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                     "{count} settings changed here weren't saved: another copy of RustGIS saved them since, so that copy's values are kept.",
                     &[("count", &count.to_string())],
                 )),
+            }
+            let mut pending = pending_reload.lock().unwrap_or_else(|e| e.into_inner());
+            pending.extend(rustgis_engine::prefs::take_overtaken());
+            if !pending.is_empty() {
+                match rustgis_engine::prefs::read() {
+                    Ok(prefs) => {
+                        *reread.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
+                        ready.lock().unwrap_or_else(|e| e.into_inner()).append(&mut pending);
+                    }
+                    Err(_) => return Some(rustgis_ui_egui::PrefsLeft::Busy),
+                }
             }
             left.map(|why| match why {
                 rustgis_engine::prefs::Left::Busy => rustgis_ui_egui::PrefsLeft::Busy,

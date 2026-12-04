@@ -227,7 +227,15 @@ impl Sources {
             let cap = if list == "recent" { MAX_RECENT } else { MAX_KEPT };
             let mut into: Vec<Source> = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            for row in rows {
+            for mut row in rows {
+                // An outer source address supplies context for the keys directly inside extra,
+                // including in raw rows retained past the list limit.
+                let web = row.get("address").is_some_and(|address| web_address(address, 0));
+                if web && let Some(extra) = row.get_mut("extra").and_then(Value::as_object_mut) {
+                    let (safe, removed) = without_secrets(std::mem::take(extra), true);
+                    *extra = safe;
+                    s.kept.secrets += removed;
+                }
                 // Entry by entry: one that doesn't read is kept as it was, not the whole list.
                 let read = serde_json::from_value::<Row>(row.clone()).ok().and_then(|r| {
                     let mut cleaned = clean(r.source.clone()).ok()?;
@@ -476,7 +484,15 @@ impl Sources {
                 next.recent.retain(|r| !ours.iter().any(|o| same(o, r)));
                 let older = std::mem::replace(&mut next.recent, ours.clone());
                 next.recent.extend(older);
-                next.recent.truncate(MAX_RECENT);
+                let displaced = next.recent.split_off(next.recent.len().min(MAX_RECENT));
+                for source in displaced {
+                    let key = key_of(list, &source);
+                    if next.kept.fields.contains_key(&key) || next.kept.extra.contains_key(&key) {
+                        let row = next.row(list, &source);
+                        next.kept.rows.entry(list).or_default().push(row);
+                        next.kept.over += 1;
+                    }
+                }
                 let recent = &next.recent;
                 next.kept.fields.retain(|(l, k, a), _| still_listed(recent, l, k, a));
                 next.kept.extra.retain(|(l, k, a), _| still_listed(recent, l, k, a));
@@ -602,6 +618,7 @@ impl Sources {
     /// Listing a source takes along the fields of a readable row of it kept past the list's limit
     /// (the first fields of an identity win), and removes that row: it would list it twice.
     fn adopt(&mut self, list: &'static str, id: &(String, String)) {
+        let listed_extra = self.list(list).iter().find(|s| identity(&s.kind, &s.address) == *id).map(|s| s.extra.clone());
         let Some(rows) = self.kept.rows.get_mut(list) else { return };
         let mut taken = Vec::new();
         rows.retain(|r| {
@@ -609,7 +626,9 @@ impl Sources {
             if ours && let Ok(row) = serde_json::from_value::<Row>(r.clone()) {
                 // Its details this version doesn't use go along too, unless the row holds a secret.
                 let newer = match clean(row.source.clone()) {
-                    Ok(cleaned) if !holds_secret(r) => left_out(&row.source.extra, &cleaned.extra),
+                    Ok(cleaned) if !holds_secret(r) && listed_extra.as_ref() == Some(&cleaned.extra) => {
+                        left_out(&row.source.extra, &cleaned.extra)
+                    }
                     _ => None,
                 };
                 taken.push((row.other, newer));
@@ -2047,6 +2066,19 @@ MIIE
         other.keep("favourites", Source { kind: "file".into(), address: "/b.csv".into(), ..Source::default() }).unwrap();
         other.rebase(Some(&stored), None).unwrap();
         assert!(rustgis_data::s3_address::parse(&other.recent[0].address).unwrap().unwrap().binding.is_empty());
+    }
+
+    #[test]
+    fn a_web_key_is_removed_from_an_overflow_row() {
+        let mut recent: Vec<Value> = (0..MAX_RECENT).map(|i| json!({"kind": "file", "name": "", "address": format!("/{i}.csv")})).collect();
+        recent.push(json!({
+            "kind": "url", "name": "Web", "address": "https://example.com/service",
+            "extra": {"key": "private", "future": 5}
+        }));
+        let sources = Sources::from_json(&json!({"recent": recent}).to_string());
+        let written = sources.to_json();
+        assert_eq!(sources.secrets_left_out(), 1);
+        assert!(written.contains(r#""future":5"#) && !written.contains("private"), "{written}");
     }
 
     /// Kept details from a newer RustGIS rechecked beside details changed since: only the entries

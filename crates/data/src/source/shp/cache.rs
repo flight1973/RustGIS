@@ -120,10 +120,10 @@ fn lease_file(path: &Path, create: bool) -> io::Result<Flock> {
         return Err(io::Error::other("cache lease is not a regular file"));
     }
     let file = crate::io::open_lock_file(path, create, 0o600)?;
-    let metadata = file.metadata()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
         if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cache lease is not private to this user"));
         }

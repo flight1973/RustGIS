@@ -3466,7 +3466,8 @@ impl RustGisApp {
                 // Once for both, and without saying again an interface scale held at start.
                 "theme" | "dark" | "dark_fallback" | "ui_scale" => look = true,
                 "language" => {
-                    if let Some(lang) = load(self, key) {
+                    let lang = load(self, key).unwrap_or_else(|| i18n::AUTO.into());
+                    if lang != self.ui.language {
                         self.ui.language = lang;
                         self.language_changed();
                     }
@@ -3489,9 +3490,9 @@ impl RustGisApp {
                     self.sharp_tiles_changed();
                 }
                 "start_projection" => {
-                    if let Some(p) = load(self, key).and_then(|code| rustgis_engine::map::Projection::from_code(&code).ok()) {
-                        self.ui.start_projection = p.code();
-                    }
+                    self.ui.start_projection = load(self, key)
+                        .and_then(|code| rustgis_engine::map::Projection::from_code(&code).ok())
+                        .map_or_else(String::new, |projection| projection.code());
                 }
                 "start_extent" => self.ui.start_extent = load(self, key).and_then(|v| parse_extent(&v)),
                 _ => {}
@@ -3558,6 +3559,9 @@ impl RustGisApp {
                 } else {
                     dark == "true"
                 };
+            } else if !say_held_scale {
+                self.ui.dark_follows_system = true;
+                self.ui.dark = false;
             }
         }
         let saved = pref(self, "ui_scale");

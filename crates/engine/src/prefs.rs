@@ -324,6 +324,7 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
                 let base = BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
                 let group = SAVED_TOGETHER.iter().find(|group| group.contains(&key.as_str())).copied().unwrap_or_default();
                 let mut overtaken = false;
+                let mut replaced = false;
                 // The others of its group left to save, when it is dropped: each with whether the
                 // file holds its value already, read under the same lock.
                 let mut siblings = Vec::new();
@@ -359,15 +360,17 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
                         }
                         Some(value.clone())
                     },
-                    sync_directory,
+                    |path| {
+                        replaced = true;
+                        sync_directory(path)
+                    },
                 );
                 if done == Ok(Updated::Busy) {
                     busy = true;
                     break;
                 }
-                // Saved, refused or dropped, it is no longer left to save; an error leaves it, to
-                // try again.
-                if done.is_ok() {
+                // A sync error after replacement is reported without replaying a committed write.
+                if done.is_ok() || replaced {
                     PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
                     BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
                 }
@@ -632,8 +635,8 @@ fn write_with(
 
 /// [`write_with`], `value` given what `bytes` hold under `key` as it is stored: `Some(None)`
 /// when the key isn't there (or there is no file), none when the file doesn't parse (it is set
-/// aside and a new one started). A key holding text is the only kind a value replaces; one
-/// holding an object or a list is a newer RustGIS's, refused before `value` is asked.
+/// aside and a new one started). An object or a list is a newer RustGIS's setting, refused before
+/// `value` is asked. Text, numbers, flags and null can be replaced.
 fn write_raw(
     path: &Path,
     key: &str,
