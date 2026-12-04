@@ -44,7 +44,7 @@ use tiny_skia::Pixmap;
 
 use crate::gpu_scene::DrawCmd;
 use crate::tiles::TileOutput;
-use crate::{Backend, Candidate, PlacedLabel, Sprites, View};
+use crate::{Backend, Candidate, Gathered, Obstacle, PlacedLabel, Sprites, View};
 
 /// The most pixels the kept pictures hold together, checkpoints and layers alone, about 66 MB:
 /// two views of 3840 × 2160, or one with its layer alone; two views with their layers alone at
@@ -61,7 +61,7 @@ const SPRITE_PIXELS: u64 = crate::MAX_SPRITES as u64 * (2 * crate::MAX_SPRITE_RE
 
 /// The most bytes of label candidates a view keeps for its layers together, by
 /// [`Candidate::bytes`], what they hold beside them included (text, glyphs curved along a line,
-/// places to try): about 20,000 point labels, each of 464 bytes and the places around it. A
+/// places to try): about 20,000 point labels, each taking its `Candidate` and the places around it. A
 /// layer whose candidates would go past it works them out in every frame. A frame copies no more
 /// than this either, its layers bottom first.
 pub(crate) const MAX_LABEL_BYTES: usize = 16 << 20;
@@ -71,8 +71,9 @@ const KEPT: usize = 2;
 
 /// The most bytes of meshes the kept GPU checkpoints hold together ([`GpuPart`]), as
 /// [`crate::layer_meshes`] counts them: they share them with the scenes on screen and the meshes
-/// that module keeps, so what they hold beside those is at most this, the same budget again.
-const MAX_MESH_BYTES: usize = crate::layer_meshes::MAX_BYTES;
+/// that module keeps, so what they hold beside those is at most this: that module's least budget
+/// ([`crate::layer_meshes::MIN_BYTES`]).
+const MAX_MESH_BYTES: usize = crate::layer_meshes::MIN_BYTES;
 
 /// What a frame is drawn from besides its layers.
 #[derive(Clone, Debug)]
@@ -150,6 +151,7 @@ pub(crate) struct Checkpoint {
     /// asked for again ([`rustgis_tiles::cache::RETRY`]), as the next frame drawn whole would.
     pub taken: web_time::Instant,
     pub candidates: Vec<Candidate>,
+    pub obstacles: Vec<Obstacle>,
     pub fixed: Vec<PlacedLabel>,
     pub tiles: TileOutput,
 }
@@ -189,6 +191,7 @@ pub(crate) struct Alone {
     pub sprites: Sprites,
     pub bursts: f32,
     pub candidates: Vec<Candidate>,
+    pub obstacles: Vec<Obstacle>,
     pub fixed: Vec<PlacedLabel>,
     pub tiles: TileOutput,
 }
@@ -199,7 +202,7 @@ pub(crate) type Looks = Vec<((u32, usize), Option<LayerLook>)>;
 
 /// The label candidates each layer gave a frame, by the layer's id and place in the map's list,
 /// before any were placed.
-pub(crate) type LayerLabels = Vec<((u32, usize), Vec<Candidate>)>;
+pub(crate) type LayerLabels = Vec<((u32, usize), Gathered)>;
 
 /// A kept picture and what it was drawn from.
 struct Kept {
@@ -323,7 +326,7 @@ pub(crate) struct Plan {
 impl Plan {
     /// The label candidates the layer at place `place` in the map's list gave the frame kept, when
     /// they still stand. [`keep`] keeps them again for the frames after this one.
-    pub(crate) fn take_labels(&mut self, id: u32, place: usize) -> Option<Vec<Candidate>> {
+    pub(crate) fn take_labels(&mut self, id: u32, place: usize) -> Option<Gathered> {
         let i = self.labels.iter().position(|(k, _)| *k == (id, place))?;
         #[cfg(test)]
         REUSED.with_borrow_mut(|r| r.push(id));
@@ -463,7 +466,8 @@ pub(crate) fn keep(plan: Plan, captured: Option<(usize, Checkpoint)>, alone: Opt
     let mut bytes = 0;
     for (key, _) in &looks {
         if let Some((i, b)) = given.iter().position(|(k, _)| k == key).and_then(|i| {
-            let b = Candidate::bytes(&given.get(i)?.1);
+            let g = &given.get(i)?.1;
+            let b = Gathered::bytes(&g.candidates, &g.obstacles);
             (bytes + b <= MAX_LABEL_BYTES).then_some((i, b))
         }) {
             bytes += b;
@@ -913,6 +917,34 @@ mod tests {
         }
         let (_, scene) = draw_gpu(&mut map, &view);
         assert_eq!(opacities(&scene), vec![100], "the raster, the squares and the points in one picture");
+    }
+
+    /// Drawing again gives no more of a tile layer whose server has none of its tiles in view, so a
+    /// frame with one is kept: restyling a layer over it draws that layer, and the layer is still said.
+    #[test]
+    fn a_frame_with_a_tile_layer_without_a_tile_in_view_is_kept() {
+        let (mut map, view, _, above) = map();
+        crate::tiles::tests::serve();
+        map.tiles.push(rustgis_map::TileLayer::new("Gone", rustgis_map::TileKind::Raster, "https://tiles.test/gone/kept/{z}/{x}/{y}.png"));
+        crate::render_complete(&mut map, &view).expect("drawn");
+        // Another test's tiles landing meanwhile rightly draw the frame whole: a drag they fell
+        // in is done again.
+        let mut started = None;
+        for drag in 0..50u8 {
+            let before = rustgis_tiles::cache::generation();
+            for step in 0..4u8 {
+                if let Some(l) = map.layer_mut(above) {
+                    l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(drag, 200, 30 + step), ..l.symbol(0) });
+                }
+                started = draw(&mut map, &view);
+            }
+            if rustgis_tiles::cache::generation() == before {
+                break;
+            }
+        }
+        assert_eq!(started, Some(1), "a drag draws from the picture under the layer");
+        let r = render(&mut map, &view).expect("drawn");
+        assert!(r.tile_errors.iter().any(|e| e.starts_with("Gone: none of the tiles in view")), "{:?}", r.tile_errors);
     }
 
     #[test]

@@ -1586,13 +1586,13 @@ fn the_active_view_tab_scrolls_into_view_however_it_is_activated() {
     h.state_mut().run("layout.activate", json!({"name": "Tab Layout 2"})).unwrap();
     settle(&mut h);
     assert!(view_tab_in_sight(&h, "Tab Layout 2"));
-    // ModelBuilder's tab, after the layouts.
+    // Model Designer's tab, after the layouts.
     activate_world(&mut h);
-    h.state_mut().run("ui.modelBuilder", json!(null)).unwrap();
+    h.state_mut().run("ui.modelDesigner", json!(null)).unwrap();
     settle(&mut h);
     let model = h.state().mb.name.trim().to_string();
-    assert!(!model.is_empty() && view_tab_in_sight(&h, &model), "ModelBuilder's tab {model:?}");
-    h.state_mut().run("ui.modelBuilder", json!({"close": true})).unwrap();
+    assert!(!model.is_empty() && view_tab_in_sight(&h, &model), "Model Designer's tab {model:?}");
+    h.state_mut().run("ui.modelDesigner", json!({"close": true})).unwrap();
     // A new map, and a copy of one, come into view.
     activate_world(&mut h);
     h.state_mut().run("map.new", json!({"name": "Tab Map 10"})).unwrap();
@@ -1716,7 +1716,7 @@ fn layout_names(h: &egui_kittest::Harness<'_, RustGisApp>) -> Vec<String> {
 }
 
 /// Dragging a map or layout tab to another place changes the project's order in one undo step;
-/// maps stay among maps and layouts among layouts, ModelBuilder's tab doesn't move, and a click
+/// maps stay among maps and layouts among layouts, Model Designer's tab doesn't move, and a click
 /// still opens a tab (#2802).
 #[test]
 fn dragging_a_view_tab_reorders_maps_or_layouts_in_one_undo_step() {
@@ -1762,8 +1762,8 @@ fn dragging_a_view_tab_reorders_maps_or_layouts_in_one_undo_step() {
     strip_tab(&h, "M2").click();
     settle(&mut h);
     assert_eq!(active_view(&h), "M2");
-    // ModelBuilder's tab doesn't move.
-    h.state_mut().run("ui.modelBuilder", json!(null)).unwrap();
+    // Model Designer's tab doesn't move.
+    h.state_mut().run("ui.modelDesigner", json!(null)).unwrap();
     settle(&mut h);
     let model = h.state().mb.name.clone();
     let depth = h.state().session.undo_depth();
@@ -2207,6 +2207,84 @@ fn plugins_can_have_a_tab_of_their_own() {
     h.step();
     assert_eq!(h.state().ui.tab, "Plugins");
     rp::unload("ui-tab");
+}
+
+/// A plugin's toolbox path (`A. Grid › Variograms`) nests in the Tools pane, whatever the order of
+/// its tools: one group per path, not one per run of neighbours (#3022).
+#[test]
+fn plugin_tools_nest_by_their_toolbox_path() {
+    let _turn = PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
+    use egui::accesskit::Role;
+    use rustgis_ui_egui::rustgis_engine::plugins as rp;
+    let mut m: serde_json::Value = serde_json::from_str(&rp::testing::manifest("ui-nest", &[])).unwrap();
+    let tool = |id: &str, name: &str, toolbox: &str| json!({"id": id, "name": name, "toolbox": toolbox, "params": []});
+    // Tools of one toolbox are not next to each other; one has none, one only separators.
+    m["tools"] = json!([
+        tool("v1", "Nest Variogram One", "A. Grid › Variograms"),
+        tool("c1", "Nest Contours", "B. Topography"),
+        tool("e1", "Nest Example", "A. Grid › Examples"),
+        tool("v2", "Nest Variogram Two", "A. Grid › Variograms"),
+        tool("n1", "Nest Unplaced", ""),
+        tool("s1", "Nest Loose", " ›  › "),
+    ]);
+    let pkg = rp::testing::zip_of(&[("plugin.json", m.to_string().as_bytes()), ("plugin.wasm", &rp::testing::wasm())]);
+    rp::load(rp::Package::from_zip(&pkg).unwrap(), "test").unwrap();
+    let mut h = harness_with_size(egui::vec2(1400.0, 2000.0));
+    h.state_mut().run("ui.pane.geoprocessing", json!(null)).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let headers =
+        |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| h.query_all_by_role_and_label(Role::DisclosureTriangle, label).count();
+    // The parent of both nested groups, once; the groups under it, once each.
+    assert_eq!(headers(&h, "A. Grid (3)"), 1);
+    assert_eq!(headers(&h, "B. Topography (1)"), 1);
+    assert_eq!(headers(&h, "Test ui-nest (1)"), 1, "no toolbox: named after the plugin");
+    assert_eq!(headers(&h, "Variograms"), 1);
+    assert_eq!(headers(&h, "Examples"), 1);
+    assert_eq!(h.query_all_by_label("Nest Variogram One").count(), 0, "a nested group opens when asked");
+    h.get_by_role_and_label(Role::DisclosureTriangle, "Variograms").click();
+    h.run();
+    assert_eq!(h.query_all_by_label("Nest Variogram One").count(), 1);
+    assert_eq!(h.query_all_by_label("Nest Variogram Two").count(), 1);
+    assert_eq!(h.query_all_by_label("Nest Contours").count(), 1);
+    assert_eq!(h.query_all_by_label("Nest Loose").count(), 1);
+    rp::unload("ui-nest");
+}
+
+/// A nested group drawn closed while browsing opens when the user then searches, so the matches
+/// show; clearing the search brings back the closed group (#3022).
+#[test]
+fn plugin_tool_groups_open_when_searching() {
+    let _turn = PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
+    use egui::accesskit::Role;
+    use rustgis_ui_egui::rustgis_engine::plugins as rp;
+    let mut m: serde_json::Value = serde_json::from_str(&rp::testing::manifest("ui-find", &[])).unwrap();
+    m["tools"] = json!([
+        {"id": "v1", "name": "Find Variogram One", "toolbox": "A. Grid › Variograms", "params": []},
+        {"id": "e1", "name": "Find Example", "toolbox": "A. Grid › Examples", "params": []},
+    ]);
+    let pkg = rp::testing::zip_of(&[("plugin.json", m.to_string().as_bytes()), ("plugin.wasm", &rp::testing::wasm())]);
+    rp::load(rp::Package::from_zip(&pkg).unwrap(), "test").unwrap();
+    let mut h = harness_with_size(egui::vec2(1400.0, 2000.0));
+    h.state_mut().run("ui.pane.geoprocessing", json!(null)).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.query_all_by_role_and_label(Role::DisclosureTriangle, "Variograms").count(), 1);
+    assert_eq!(h.query_all_by_label("Find Variogram One").count(), 0, "closed while browsing");
+    h.state_mut().gp.search = "Variogram One".into();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.query_all_by_label("Find Variogram One").count(), 1, "open while searching");
+    assert_eq!(h.query_all_by_label("Find Example").count(), 0, "not a match");
+    h.state_mut().gp.search.clear();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.query_all_by_label("Find Variogram One").count(), 0, "closed again after the search");
+    rp::unload("ui-find");
 }
 
 #[test]
@@ -4902,6 +4980,7 @@ fn web_save_asks_for_the_file_name() {
             log.lock().unwrap().push((name.to_string(), bytes.to_vec()));
             Ok(())
         })),
+        open_async: Some(Box::new(|_| {})),
         ..Default::default()
     };
     let app = RustGisApp::with_sample().with_services(services);
@@ -5074,7 +5153,7 @@ fn dialogs_can_be_moved() {
     assert!((after.left_top() - (before.left_top() + (to - from))).length() < 2.0, "{before:?} → {after:?}");
 }
 
-/// "Let your Agents Control RustGIS", in the AI Assistant settings: ticking it starts the relay,
+/// "Let your Agents Control RustGIS", in the assistant's "Connect my agent" view: ticking it starts the relay,
 /// lets attached agents use files and the network, shows what an agent needs to connect and is
 /// remembered; unticking it stops the relay.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5089,9 +5168,8 @@ fn letting_agents_control_rustgis_starts_the_relay_and_shows_how_to_connect() {
             s.push((k.to_string(), v.to_string()));
         }
     }));
-    app.run("ui.pane.assistant", json!({})).expect("opens the assistant");
-    // The connection instructions expand below the checkbox: keep the settings above the
-    // bottom composer so both pointer clicks reach the checkbox.
+    app.run("ui.pane.assistant", json!({"connect": true})).expect("opens the assistant");
+    // A tall window, so the instructions below the checkbox are all laid out.
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 2000.0)).with_max_steps(64).build_ui_state(
         |ui, app: &mut RustGisApp| {
             let ctx = ui.ctx().clone();
@@ -5100,10 +5178,7 @@ fn letting_agents_control_rustgis_starts_the_relay_and_shows_how_to_connect() {
         },
         app,
     );
-    // The first frame loads the assistant's settings and closes the form when they're complete (a
-    // key in the environment): open it after that.
     h.step();
-    h.state_mut().assistant.settings = true;
     h.step();
     assert!(h.state().relay.is_none(), "off until the user turns it on");
     assert!(h.query_by_label("Add this MCP server to your agent:").is_none(), "nothing to connect to while it's off");
@@ -5168,13 +5243,13 @@ fn agents_on_this_computer_switches_tick_and_stick() {
     h.get_by_label("Let the assistant hand tasks to agents on this computer").click();
     h.step();
     h.step();
-    h.get_by_label("Approve agents' actions without asking").click();
+    h.get_by_label("Full access").click();
     h.step();
     h.step();
     let s = saved.lock().unwrap().clone();
     assert!(s.iter().any(|(k, v)| k == "assistant_local_agents" && v == "on"), "{s:?}");
-    assert!(s.iter().any(|(k, v)| k == "assistant_agents_auto" && v == "on"), "the override didn't take: {s:?}");
-    assert!(h.query_by_label("Agents then run commands, change files and use the web on this computer without asking you.").is_some());
+    assert!(!s.iter().any(|(k, _)| k == "assistant_agent_windows_access"), "full access lasts until RustGIS closes: {s:?}");
+    assert!(h.query_by_label("Agent windows also automatically allow requests from the agent that offer a one-time approval.").is_some());
 }
 
 #[path = "../../../tests/support/ogc_server.rs"]

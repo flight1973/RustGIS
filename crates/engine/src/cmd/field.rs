@@ -81,8 +81,18 @@ pub(crate) fn package(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), S
 
 /// Construction notes describe the delivered package, so callers emit them after delivery.
 pub(crate) fn package_output(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>, rustgis_data::loss::Notes), String> {
+    package_output_within(s, p, super::exports::Output::UNLIMITED)
+}
+
+/// [`package_output`] for the file `out` describes: a downloaded one is stopped as it passes its
+/// room.
+pub(crate) fn package_output_within(
+    s: &mut Session,
+    p: &Value,
+    out: super::exports::Output<'_>,
+) -> Result<(String, Vec<u8>, rustgis_data::loss::Notes), String> {
     let mut notes = rustgis_data::loss::Notes::new();
-    let (name, bytes) = build_package(s, p, &mut notes)?;
+    let (name, bytes) = build_package(s, p, &mut notes, out)?;
     Ok((name, bytes, notes))
 }
 
@@ -106,7 +116,12 @@ fn legacy_user(s: &Session) -> Result<(), String> {
 /// `notes`, said once the package has been delivered. Cancel is checked between streamed
 /// chunks, tile archives and the encoding steps. A single archive read or ZIP compression
 /// runs through before the next check.
-fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Notes) -> Result<(String, Vec<u8>), String> {
+fn build_package(
+    s: &mut Session,
+    p: &Value,
+    notes: &mut rustgis_data::loss::Notes,
+    out: super::exports::Output<'_>,
+) -> Result<(String, Vec<u8>), String> {
     use rustgis_data::progress;
     progress::check().map_err(|e| e.to_string())?;
     let mut losses = rustgis_data::loss::Notes::new();
@@ -202,13 +217,13 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Not
     };
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut budget = most_unpacked() / 2;
-    // Each local archive goes in beside the project, its layer reading it from there.
+    // Each local tile source goes in beside the project, its layer reading it from there.
     let (mut online, mut unread, mut uploaded) = (Vec::new(), Vec::new(), Vec::new());
     let mut taken = std::collections::HashSet::new();
     progress::begin(map.tiles.len());
     for t in &mut map.tiles {
         progress::step(1).map_err(|e| e.to_string())?;
-        let Some(file) = t.archive_file().map(str::to_string) else {
+        let Some(file) = t.local_file().map(str::to_string) else {
             // An archive added to the web app lives in its memory, not in a file to put in.
             if t.url.starts_with(rustgis_map::tiles::UPLOAD) {
                 uploaded.push(t.name.clone());
@@ -217,6 +232,10 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Not
             }
             continue;
         };
+        if rustgis_map::paths::is_project_relative(&file) {
+            unread.push(format!("{} ({})", t.name, rustgis_map::paths::unknown_folder(&file)));
+            continue;
+        }
         match crate::project::read_file(Path::new(&file), budget) {
             Ok(bytes) => {
                 budget = budget.saturating_sub(bytes.len() as u64);
@@ -232,6 +251,7 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Not
                             .collect()
                     },
                 );
+                let stem = plain_name(&stem);
                 let mut name = stem.clone();
                 for n in 2.. {
                     if taken.insert(name.to_ascii_lowercase()) {
@@ -241,6 +261,9 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Not
                 }
                 t.url = format!("{BASEMAPS}/{name}");
                 entries.push((t.url.clone(), bytes));
+                if t.kind == rustgis_map::tiles::TileKind::Style {
+                    online.push(t.name.clone());
+                }
             }
             Err(e) => unread.push(format!("{} ({e})", t.name)),
         }
@@ -263,7 +286,7 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Not
         );
     }
     if !unread.is_empty() {
-        archive_error(s, format!("{} tile archive(s) couldn't be put in the field package: {}", unread.len(), unread.join(", ")));
+        archive_error(s, format!("{} tile source file(s) couldn't be put in the field package: {}", unread.len(), unread.join(", ")));
     }
     // The photos the features name go with them: going out, those named here, the features
     // naming them as before (the phone points them at the unpacked files); coming back, those
@@ -309,7 +332,7 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Not
         if !photos.missing.is_empty() {
             let named = &photos.missing;
             losses.push(format!(
-                "{} photo(s) a photos field names aren't files on this computer by their full path, so they stayed out of the field package: {}",
+                "{} photo(s) a photos field names aren't on this computer (or aren't named by a full path), so they stayed out of the field package: {}",
                 named.len(),
                 some_of(named)
             ));
@@ -582,7 +605,11 @@ fn build_package(s: &mut Session, p: &Value, notes: &mut rustgis_data::loss::Not
     if let Some(package) = project.field_origin.as_ref().map(|o| o.package.as_str()).filter(|p| !coming_back && !p.is_empty()) {
         entries.push((super::field_changes::GIVEN.into(), super::field_changes::given_entry(package)?));
     }
-    let bytes = rustgis_data::zip::write(&entries)?;
+    let mut parts = out.parts();
+    for (name, bytes) in entries {
+        parts.push(name, bytes)?;
+    }
+    let bytes = parts.zip()?;
     progress::check().map_err(|e| e.to_string())?;
     notes.extend(losses);
     Ok((area, bytes))
@@ -1318,7 +1345,12 @@ fn unpacked_index(folder: &Path, package: &str) -> Result<std::collections::Hash
     // that carried no photo has none; one whose photos are there without it is damaged.
     let file = folder.join(INDEX_FILE);
     if matches!(std::fs::symlink_metadata(&file), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        let photos = std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?.next().is_some();
+        // The photos folder itself gone since (removed by hand): no photos, not a damaged index.
+        let photos = match std::fs::read_dir(folder) {
+            Ok(mut d) => d.next().is_some(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("{}: {e}", folder.display())),
+        };
         return if photos { Err(format!("{}: missing beside the photos", file.display())) } else { Ok(std::collections::HashMap::new()) };
     }
     let bytes = crate::project::read_file(&file, MAX_INDEX)?;
@@ -2304,6 +2336,65 @@ mod tests {
         assert!(into.join("basemaps/site.mbtiles").is_file() && again.join("basemaps/site.mbtiles").is_file());
     }
 
+    /// The phone receives the style document; its web sources still need a connection.
+    #[test]
+    fn field_package_carries_a_local_style_file() {
+        for (file_name, packed_name) in [
+            ("style.json", "style.json"),
+            // Unix can create a name that Windows cannot unpack unchanged.
+            #[cfg(unix)]
+            ("CON.json", "_CON.json"),
+        ] {
+            let temp = Temp::new("local-style");
+            let file = temp.path().join(file_name);
+            let doc = br#"{"version":8,"sources":{},"layers":[]}"#;
+            std::fs::write(&file, doc).unwrap();
+            let mut s = sample();
+            s.map_mut().tiles.push(TileLayer::new("Local style", TileKind::Style, file.display().to_string()));
+            let mark = s.notice_mark();
+            let (_, bytes) = package(&mut s, &json!({"name":"Survey", "extent":[-20,-40,60,40]})).unwrap();
+            let entries = rustgis_data::zip::read(&bytes).unwrap();
+            let packaged = format!("basemaps/{packed_name}");
+            assert_eq!(entries.iter().find(|(name, _)| name == &packaged).unwrap().1, doc);
+            assert!(s.notices_since(mark).iter().any(|n| n.text.contains("Local style") && n.text.contains("online")));
+            assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("tile source file(s) couldn't")));
+            let into = temp.path().join("unpacked");
+            let text = unpack_into(&bytes, &into).unwrap().0;
+            let project = project_in(&text, &into).unwrap();
+            let tile = project.maps[0].tiles.iter().find(|t| t.name == "Local style").unwrap();
+            assert_eq!(Path::new(&tile.url), into.join(packaged));
+        }
+    }
+
+    /// An unbound project path must not pick up a same-named source in the process directory.
+    #[test]
+    fn field_package_leaves_unbound_relative_tile_sources_out_and_names_them() {
+        let serial = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = format!("rustgis-field-relative-{}-{serial}", std::process::id());
+        // Keep the process directory unchanged: other tests may be reading files concurrently.
+        let temp = Temp(std::env::current_dir().unwrap().join(&folder));
+        std::fs::create_dir(temp.path()).unwrap();
+        let mut s = sample();
+        s.map_mut().tiles.clear();
+        for (name, kind, file) in [
+            ("Style", TileKind::Style, "style.json"),
+            ("PMTiles", TileKind::PmTiles, "map.pmtiles"),
+            ("MBTiles", TileKind::MbTiles, "map.mbtiles"),
+        ] {
+            std::fs::write(temp.path().join(file), br#"{"version":8,"sources":{},"layers":[]}"#).unwrap();
+            s.map_mut().tiles.push(TileLayer::new(name, kind, format!("{folder}/{file}")));
+        }
+        let mut s = Session::new(Project::from_json(&serde_json::to_string(&s.project).unwrap()).unwrap());
+        assert!(s.map().tiles.iter().all(|t| t.error.as_ref().is_some_and(|e| e.contains("folder"))));
+        let mark = s.notice_mark();
+        let (_, bytes) = package(&mut s, &json!({"name":"Survey", "extent":[-20,-40,60,40]})).unwrap();
+        let entries = rustgis_data::zip::read(&bytes).unwrap();
+        assert!(entries.iter().all(|(name, _)| !name.starts_with("basemaps/")), "no source is read from the process directory");
+        let notice = s.notices_since(mark).iter().find(|n| n.text.starts_with("3 tile source file(s) couldn't")).unwrap();
+        assert!(notice.text.contains("Style") && notice.text.contains("PMTiles") && notice.text.contains("MBTiles"));
+        assert!(notice.text.contains("folder, which isn't known"));
+    }
+
     #[test]
     fn field_package_carries_streamed_features_after_the_source_is_gone() {
         let temp = Temp::new("stream");
@@ -2856,7 +2947,7 @@ mod tests {
         assert!(entries.iter().any(|(n, b)| n == "photos/home-00002.jpg" && b == b"of a feature deleted in the field"));
         // The two named that aren't files here (one by no full path) are counted, for the sender
         // and the crew.
-        let expected = "2 photo(s) a photos field names aren't files on this computer by their full path";
+        let expected = "2 photo(s) a photos field names aren't on this computer (or aren't named by a full path)";
         let said: Vec<String> = home.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert_eq!(said.iter().filter(|t| t.starts_with(expected) && t.contains("relative.jpg")).count(), 1, "{said:?}");
         let unpacked = temp.path().join("field");
@@ -3033,6 +3124,33 @@ mod tests {
         package(&mut field, &Value::Null).unwrap();
         let said: Vec<String> = field.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|t| t.starts_with("The photo index of the field package this map came from couldn't be read")), "{said:?}");
+    }
+
+    /// The photos folder of an unpacked package removed by hand since: sending back says the
+    /// photo isn't on this device, as for any absent file, not that the photo index is damaged.
+    #[test]
+    fn a_removed_photos_folder_is_no_photos_not_a_damaged_index() {
+        let temp = Temp::new("photos-gone");
+        let mut home = sample();
+        home.path = Some(temp.path().join("home.rgis"));
+        let cities = layer(&home, "Cities");
+        home.run("edit.addField", &json!({"layer": cities, "name": "photos", "type": "text"})).unwrap();
+        let photo = temp.path().join("site.jpg");
+        std::fs::write(&photo, b"a picture").unwrap();
+        home.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": photo.display().to_string()})).unwrap();
+        let (_, out) = package(&mut home, &json!({"name": "Gone", "extent": [-180.0, -85.0, 180.0, 85.0]})).unwrap();
+        let unpacked = temp.path().join("field");
+        let text = unpack_into(&out, &unpacked).unwrap().0;
+        let mut field = opened(project_in(&text, &unpacked).unwrap());
+        field.opened_package = Some(temp.path().join("sent.rgisfield"));
+        let there = unpacked.join("photos").join("home-00001.jpg");
+        field.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "photos", "value": there.display().to_string()})).unwrap();
+        std::fs::remove_dir_all(unpacked.join("photos")).unwrap();
+        let mark = field.notice_mark();
+        package(&mut field, &Value::Null).unwrap();
+        let said: Vec<String> = field.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(!said.iter().any(|t| t.contains("couldn't be read")), "{said:?}");
+        assert!(said.iter().any(|t| t.contains("aren't on this device")), "{said:?}");
     }
 
     /// Unpacked into a folder whose name isn't UTF-8, a photo from home keeps its name at home

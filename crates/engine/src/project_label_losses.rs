@@ -114,6 +114,8 @@ struct Labels {
     #[serde(default)]
     stretch: Option<serde_json::Value>,
     #[serde(default)]
+    obstacle_weight: Option<serde_json::Value>,
+    #[serde(default)]
     classes: Vec<Class>,
 }
 
@@ -280,6 +282,7 @@ fn count<'a>(
     let mut classes = ClassLosses::default();
     let (mut moves, mut callouts, mut offsets, mut flags, mut squares, mut stretches) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut guides, mut weights, mut clearances, mut duplicates) = (0usize, 0usize, 0usize, 0usize);
+    let mut obstacles = 0usize;
     let mut diagrams = rustgis_map::diagram::DiagramAudit::default();
     for layer in raw {
         diagrams = diagrams.plus(layer.diagram);
@@ -290,6 +293,8 @@ fn count<'a>(
         offsets = offsets.saturating_add(usize::from(adjusted_line_offset(labels.line_offset.as_ref())));
         flags = flags.saturating_add(usize::from(damaged_flag(labels.show_all.as_ref())));
         weights = weights.saturating_add(usize::from(adjusted_weight(labels.weight.as_ref())));
+        // An obstacle weight (#3526) is held to the same whole numbers.
+        obstacles = obstacles.saturating_add(usize::from(adjusted_weight(labels.obstacle_weight.as_ref())));
         clearances = clearances.saturating_add(usize::from(adjusted_clearance(labels.clearance.as_ref())));
         duplicates = duplicates.saturating_add(usize::from(adjusted_duplicates(labels.remove_duplicates.as_ref())));
         squares = squares.saturating_add(usize::from(adjusted_square_to(labels.square_to.as_ref())));
@@ -327,6 +332,10 @@ fn count<'a>(
     }
     if weights > 0 {
         messages.push(format!("{name}: {weights} label weight(s) not a whole number from 0 to 10 adjusted while opening {what}"));
+    }
+    if obstacles > 0 {
+        messages
+            .push(format!("{name}: {obstacles} label obstacle weight(s) not a whole number from 0 to 10 adjusted while opening {what}"));
     }
     if clearances > 0 {
         messages.push(format!("{name}: {clearances} label clearance(s) not a number from 0 to 100 points adjusted while opening {what}"));
@@ -519,22 +528,25 @@ pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool) ->
 /// (matched by place, not by value), or on a perpendicular label (square to its line where one is
 /// near).
 fn unfollowed_guides<'a>(maps: impl Iterator<Item = &'a rustgis_map::Map>) -> Vec<(ReadPart, String)> {
+    unfollowed_guides_of(maps.flat_map(|m| m.layers.iter().map(move |l| (m, l))))
+}
+
+/// [`unfollowed_guides`] for the layers `labelled`, each with the map it is in.
+fn unfollowed_guides_of<'a>(labelled: impl Iterator<Item = (&'a rustgis_map::Map, &'a rustgis_map::Layer)>) -> Vec<(ReadPart, String)> {
     use rustgis_data::GeometryType;
     let (mut streamed, mut missing, mut fields, mut square) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
-    for map in maps {
-        for labelled in &map.layers {
-            for (c, g) in labelled.labels.in_order().filter_map(|c| Some((c, c.guide.as_ref()?))) {
-                match map.layer_by_name(&g.layer) {
-                    Some(l) if l.source.is_some() => streamed.push(&g.layer),
-                    Some(l) if l.has_geometry(GeometryType::Polyline) => {
-                        if let Some(f) = g.field.as_ref().filter(|f| [l, labelled].iter().any(|l| l.dataset.field_index(f).is_none())) {
-                            fields.push(f);
-                        }
+    for (map, labelled) in labelled {
+        for (c, g) in labelled.labels.in_order().filter_map(|c| Some((c, c.guide.as_ref()?))) {
+            match map.layer_by_name(&g.layer) {
+                Some(l) if l.source.is_some() => streamed.push(&g.layer),
+                Some(l) if l.has_geometry(GeometryType::Polyline) => {
+                    if let Some(f) = g.field.as_ref().filter(|f| [l, labelled].iter().any(|l| l.dataset.field_index(f).is_none())) {
+                        fields.push(f);
                     }
-                    _ => missing.push(&g.layer),
                 }
-                square += usize::from(c.placement == rustgis_map::LabelPlacement::Perpendicular);
+                _ => missing.push(&g.layer),
             }
+            square += usize::from(c.placement == rustgis_map::LabelPlacement::Perpendicular);
         }
     }
     let named = |mut v: Vec<&String>| {
@@ -566,6 +578,25 @@ fn unfollowed_guides<'a>(maps: impl Iterator<Item = &'a rustgis_map::Map>) -> Ve
         ));
     }
     notices.into_iter().map(|m| (ReadPart::Labels, m)).collect()
+}
+
+/// What the label guides of the layers `ids`, just added to `map` from a layer file holding a
+/// group (#2870), can't follow there, as a map file's are audited.
+pub(crate) fn added_guide_notices(map: &rustgis_map::Map, ids: &[u32]) -> Vec<String> {
+    let labelled = ids.iter().filter_map(|id| map.layer(*id)).map(|l| (map, l));
+    unfollowed_guides_of(labelled).into_iter().map(|(_, m)| m).collect()
+}
+
+/// The same audit for a layer file holding a group (#2870), whose `layers` are read as a map
+/// file's are; `name` is the group's.
+pub(crate) fn group_file_notices(text: &str, layers: &[rustgis_map::Layer], name: &str, diagrams: bool) -> Vec<String> {
+    let Ok(raw) = serde_json::from_str::<Map>(text) else { return only(hidden(layers.iter()), diagrams) };
+    let mut notices = count(raw.layers.iter(), layers.iter().map(|l| &l.labels), name, "the layer file");
+    if diagrams {
+        notices.extend(refused_reference_scales(raw.layers.iter()));
+    }
+    notices.extend(hidden(layers.iter()));
+    only(notices, diagrams)
 }
 
 /// The same audit for a layer file read on its own.

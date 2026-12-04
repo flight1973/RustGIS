@@ -94,8 +94,10 @@ impl Budget {
         self.room_said = false;
     }
 
-    /// Keep a contiguous history around the current state. Count a shared allocation only at its
-    /// highest-priority owner, so the estimate falls only once its last snapshot is evicted.
+    /// Keep a contiguous history around the current state. Count each step's rows and rasters
+    /// (pixels and embedded files); a shared allocation is counted only at its highest-priority
+    /// owner, and what the open project holds costs nothing, so the estimate falls only once its
+    /// last snapshot is evicted.
     pub(crate) fn trim(&mut self, live: &Project, undo: &mut Vec<Step>, redo: &mut Vec<Step>) -> Option<NoticeText> {
         let mut seen: HashSet<_> = rows(live).map(|features| features.allocation_key().as_ptr() as usize).collect();
         seen.extend(self.readers.allocations().iter().map(|key| key.as_ptr() as usize));
@@ -236,7 +238,6 @@ impl Budget {
     }
 
     /// Joins the initiating session's registry without charging a shared copy independently.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn use_readers(&mut self, readers: Readers) {
         self.readers = readers;
     }
@@ -553,6 +554,34 @@ mod tests {
         let memory = (target * 4).div_ceil(3) + 4;
         assert!(rustgis_data::memory::usable(Some(memory)).unwrap() >= target);
         memory
+    }
+
+    #[test]
+    fn a_field_alias_does_not_reserve_a_row_copy() {
+        for table in [false, true] {
+            let mut s = session(4096);
+            let rows = s.map().layer_by_name("rows").unwrap().dataset.features.clone();
+            let mut target = if table {
+                let data = s.map().layer_by_name("rows").unwrap().dataset.clone();
+                json!({"table": s.project.add_table(data)})
+            } else {
+                json!({"layer": "rows"})
+            };
+            let held = s.undo_memory.held(&s.project, &[], &[]);
+            s.undo_memory.memory = Some(((held + 64) * 4).div_ceil(3) + 4);
+            s.undo_memory.limit = 1 << 30;
+            target["field"] = json!("text");
+            target["alias"] = json!("Caption");
+            s.run("edit.fieldAlias", &target).expect("field-only rename must not reserve rows");
+            let data = if table { &s.project.tables[0].dataset } else { &s.map().layer_by_name("rows").unwrap().dataset };
+            assert_eq!(data.fields[0].alias.as_deref(), Some("Caption"));
+            assert!(data.features.shares(&rows));
+            assert_eq!(s.undo_depth(), 1);
+            s.run("edit.undo", &json!({})).unwrap();
+            let data = if table { &s.project.tables[0].dataset } else { &s.map().layer_by_name("rows").unwrap().dataset };
+            assert_eq!(data.fields[0].alias, None);
+            assert!(data.features.shares(&rows));
+        }
     }
 
     #[test]

@@ -13,14 +13,14 @@
 //! rustgis-cli run … --strict [--allow dropped.ring]   # exit 3 when a command loses data (see the guide's loss codes)
 //! rustgis-cli run … --threads 4                    # the most threads one piece of work uses (default: the cores, up to 16)
 //! rustgis-cli ask [--sample | --project p.rgis | --data f.geojson …] "Which cities have over 10 million people?" \
-//!     [--provider anthropic|openai|chatgpt|gemini|openrouter|ollama|custom|requesty|trustedrouter|opper|mistral] [--model M] [--base-url URL] [--yes] [--save out.rgis] [--trace log.txt]
+//!     [--provider anthropic|openai|chatgpt|gemini|openrouter|ollama|custom|requesty|trustedrouter|opper|mistral|ollama-cloud] [--model M] [--base-url URL] [--yes] [--save out.rgis] [--trace log.txt]
 //! rustgis-cli ask --sample "Style the countries like this map" --image reference.png   # pictures go with the request (up to 4)
 //! rustgis-cli ask --models [--provider P]                # list the provider's models
 //! rustgis-cli ask --accounts | --account CLIENT_ID       # list or select a saved registration
 //! rustgis-cli ask --remove-account CLIENT_ID             # sign out and forget a saved registration
 //! rustgis-cli ask --login [--another-account]            # sign in with ChatGPT to use your ChatGPT plan
 //! rustgis-cli ask --logout
-//! rustgis-cli mcp [--sample | --project p.rgis | --data f.geojson …] [--yes]   # an MCP server on stdio
+//! rustgis-cli mcp [--sample | --project p.rgis | --data f.geojson …] [--yes | --access ask|project|full]   # an MCP server on stdio
 //! rustgis-cli mcp --attach [PORT] [--yes]   # the same, on the desktop app already open (its MCP Relay)
 //! rustgis-cli mcp-register [--client claude] [--name N] [--port P]   # register the open app's MCP over HTTP
 //! rustgis-cli plugins [install <file|folder> | uninstall <id> | enable <id> | disable <id>
@@ -51,7 +51,7 @@ use serde_json::{Map, Value, json};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  rustgis-cli commands | tools\n  rustgis-cli explain [CODE]\n  rustgis-cli plugins [install <file|folder> | uninstall <id> | enable <id> | disable <id> | browse | get <id> | prepare <id>] [--registry URL]\n  rustgis-cli skills [add <SKILL.md|folder|.zip> | remove <name> | enable <name> | disable <name>]\n  rustgis-cli info <data>\n  rustgis-cli logo <out.png|out.ico|out.bmp> [--size N] [--canvas WxH --at X,Y (.bmp only)]\n  rustgis-cli render <data|project> <out.png> [--basemap NAME] [--tiles URL] [--width N] [--height N] [--dpi N] [--worldview auto|default|CODE] [--worldview-detail simplified|original]\n  rustgis-cli run [--sample] [--project P] [--data F]… --cmd 'id={{json}}'… [--save P] [--strict [--allow KIND|CODE]…] [--worldview auto|default|CODE] [--worldview-detail simplified|original]\n  rustgis-cli ask [--sample] [--project P] [--data F]… \"request\" [--image PICTURE]… [--provider P] [--model M] [--base-url URL] [--yes] [--save P]\n  rustgis-cli ask --models [--provider P]\n  rustgis-cli ask --login [--another-account] [--account CLIENT_ID] | --logout\n  rustgis-cli ask --accounts | --account CLIENT_ID | --remove-account CLIENT_ID\n  common options: --use-saved-secrets (use the connections, passwords, keys, ChatGPT sign-in and Earthdata Login token the RustGIS app saved; reads the system keychain), --threads N (the most threads one piece of work uses, 1-1024; default: the cores, up to 16)\n  rustgis-cli mcp [--sample] [--project P] [--data F]… [--yes] [--attach [PORT] [--token-file FILE] [--timeout SECONDS (5-600)]]\n  rustgis-cli mcp-register [--client claude] [--name NAME] [--port PORT]"
+        "usage:\n  rustgis-cli commands | tools\n  rustgis-cli explain [CODE]\n  rustgis-cli plugins [install <file|folder> | uninstall <id> | enable <id> | disable <id> | browse | get <id> | prepare <id>] [--registry URL]\n  rustgis-cli skills [add <SKILL.md|folder|.zip> | remove <name> | enable <name> | disable <name>]\n  rustgis-cli info <data>\n  rustgis-cli logo <out.png|out.ico|out.bmp> [--size N] [--canvas WxH --at X,Y (.bmp only)]\n  rustgis-cli render <data|project> <out.png> [--basemap NAME] [--tiles URL] [--width N] [--height N] [--dpi N] [--worldview auto|default|CODE] [--worldview-detail simplified|original]\n  rustgis-cli run [--sample] [--project P] [--data F]… --cmd 'id={{json}}'… [--save P] [--strict [--allow KIND|CODE]…] [--worldview auto|default|CODE] [--worldview-detail simplified|original]\n  rustgis-cli ask [--sample] [--project P] [--data F]… \"request\" [--image PICTURE]… [--provider P] [--model M] [--base-url URL] [--yes] [--save P]\n  rustgis-cli ask --models [--provider P]\n  rustgis-cli ask --login [--another-account] [--account CLIENT_ID] | --logout\n  rustgis-cli ask --accounts | --account CLIENT_ID | --remove-account CLIENT_ID\n  common options: --use-saved-secrets (use the connections, passwords, keys, ChatGPT sign-in and Earthdata Login token the RustGIS app saved; reads the system keychain), --threads N (the most threads one piece of work uses, 1-1024; default: the cores, up to 16)\n  rustgis-cli mcp [--sample] [--project P] [--data F]… [--yes | --access ask|project|full] [--attach [PORT] [--token-file FILE] [--timeout SECONDS (5-600)]]\n  rustgis-cli mcp-register [--client claude] [--name NAME] [--port PORT]"
     );
     ExitCode::from(2)
 }
@@ -213,20 +213,42 @@ impl Strict {
     }
 }
 
+/// Why [`run_strict`] stops the run: the message, and the result of the command when it ran but
+/// [`Strict::check`] stopped the run after it (its effect happened, so a `--cmd` prints it).
+struct Stop {
+    /// The result of a command that succeeded before the run was stopped.
+    kept: Option<Value>,
+    message: String,
+}
+
+impl From<String> for Stop {
+    /// A failure with no result kept.
+    fn from(message: String) -> Self {
+        Stop { kept: None, message }
+    }
+}
+
+impl From<Stop> for String {
+    /// The message alone, where the result isn't printed (a load, `--save`).
+    fn from(stop: Stop) -> Self {
+        stop.message
+    }
+}
+
 /// [`run`], then [`Strict::check`] when the run is strict: after a failure too, as a failed
 /// command still reports the losses that outlive its rollback (a counted omission).
-fn run_strict(s: &mut Session, strict: Option<&Strict>, id: &str, p: Value) -> Result<Value, String> {
+fn run_strict(s: &mut Session, strict: Option<&Strict>, id: &str, p: Value) -> Result<Value, Stop> {
     let before = strict.map(|_| s.losses_given().to_vec());
     let out = run(s, id, p);
     if let (Some(strict), Some(before)) = (strict, before)
         && let Err(said) = strict.check(s, &before, id)
     {
         return Err(match out {
-            Err(e) => format!("{e}\n{said}"),
-            Ok(_) => said,
+            Err(e) => Stop::from(format!("{e}\n{said}")),
+            Ok(kept) => Stop { kept: Some(kept), message: said },
         });
     }
-    out
+    Ok(out?)
 }
 
 fn is_project(path: &str) -> bool {
@@ -262,6 +284,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--at",
     "--token-file",
     "--timeout",
+    "--access",
     "--threads",
     "--image",
     "--client",
@@ -654,6 +677,25 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
     }
     let pictures = ask_pictures(args)?;
     eprintln!("[{} · {}]", cfg.provider, cfg.model);
+    // A level asked for that the model doesn't take isn't sent: said.
+    if cfg.effort_dropped() {
+        let mark = s.notice_mark();
+        s.notify(format!("the effort {:?} isn't offered for {}; {} is used", cfg.effort.trim(), cfg.model, cfg.effort_sent()), false);
+        for n in s.notices_since(mark) {
+            eprintln!("rustgis-cli: {}", n.text);
+        }
+    }
+    if let Ok(asked) = std::env::var(provider::PAUSE_ENV)
+        && !asked.trim().is_empty()
+        && !provider::Pause::understood(&asked)
+    {
+        // A notice, as the app gives it, printed here.
+        let mark = s.notice_mark();
+        s.notify(format!("{} is {asked:?}, not a number of steps (1 to 10000) or off: the default is used", provider::PAUSE_ENV), true);
+        for n in s.notices_since(mark) {
+            eprintln!("rustgis-cli: {}", n.text);
+        }
+    }
     let yes = args.iter().any(|a| a == "--yes");
     let trace_key = cfg.key.clone();
     let mut a = Agent::new(cfg, s);
@@ -697,6 +739,10 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
         allow
     });
     show(&a);
+    if let Some(u) = a.usage() {
+        let least = if u.partial { "at least " } else { "" };
+        eprintln!("(tokens: {least}{} in, {} out)", u.input, u.output);
+    }
     if a.transcript.iter().any(|e| matches!(e, Entry::Error(_))) {
         return Err("the assistant couldn't finish".into());
     }
@@ -819,8 +865,8 @@ fn attach_port(args: &[String]) -> Result<Option<u16>, String> {
 
 /// `mcp --attach [PORT]`: the same MCP server, on the desktop app that is already open. The
 /// app's session runs the calls (its MCP Relay command started the listener on 127.0.0.1); this
-/// process relays the protocol only. `--yes` goes along with the connection, so the app applies
-/// the same file and network refusals as the private server does here.
+/// process relays the protocol only. The desktop app applies its configured access level.
+/// The attach flag is sent for compatibility with legacy relays.
 fn attach(port: u16, allow_access: bool, token_file: Option<&str>, timeout: Option<f64>) -> Result<(), String> {
     // The relay wrote the run's token where only this user can read it; carrying it in the
     // attach message is what proves this is the user's own client, so nothing is pasted. An
@@ -836,11 +882,11 @@ fn attach(port: u16, allow_access: bool, token_file: Option<&str>, timeout: Opti
     if let (Some(secs), Some(params)) = (timeout, hello.get_mut("params").and_then(Value::as_object_mut)) {
         params.insert("timeout_s".into(), json!(secs));
     }
-    writeln!(stream, "{hello}").map_err(|e| format!("telling the app what --yes allows: {e}"))?;
-    eprintln!(
-        "rustgis-cli: MCP server ready (the open RustGIS app at 127.0.0.1:{port}; file and network access {})",
-        if allow_access { "allowed" } else { "off, --yes allows it" }
-    );
+    writeln!(stream, "{hello}").map_err(|e| format!("sending the attach request to the relay: {e}"))?;
+    if allow_access {
+        eprintln!("rustgis-cli: --yes applies only to legacy relays. The desktop app uses its Connected agent access setting.");
+    }
+    eprintln!("rustgis-cli: MCP server ready (the open RustGIS app at 127.0.0.1:{port})");
     let mut input = std::io::BufReader::new(stream.try_clone().map_err(|e| format!("opening the app's replies: {e}"))?);
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
@@ -949,8 +995,16 @@ fn read_error(why: rustgis_assistant::framing::Error, source: &str) -> String {
 /// standard error. `--attach [PORT]` serves the same protocol on the desktop app's session
 /// instead of a private one.
 fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
+    use rustgis_assistant::AssistantAccess;
     let allow_access = args.iter().any(|a| a == "--yes");
+    let level = opt(args, "--access");
+    if allow_access && level.is_some() {
+        return Err("mcp: choose either --yes or --access".into());
+    }
     if let Some(port) = attach_port(args)? {
+        if level.is_some() {
+            return Err("mcp --attach uses the desktop app's Connected agent access setting".into());
+        }
         if args.iter().any(|a| matches!(a.as_str(), "--sample" | "--project" | "--data")) {
             return Err("mcp --attach manages the project open in the app; --sample, --project and --data make a private one".into());
         }
@@ -970,11 +1024,21 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     }
     let mut server = rustgis_assistant::mcp::Server::new(allow_access);
     server.skills = rustgis_assistant::skills::installed();
+    server.access_level = match level {
+        Some("ask") | None if !allow_access => Some(AssistantAccess::Ask),
+        Some("project") => Some(AssistantAccess::ProjectFolder),
+        Some("full") => Some(AssistantAccess::Full),
+        Some(_) => return Err("mcp --access expects ask, project or full".into()),
+        None => None,
+    };
     eprintln!(
-        "rustgis-cli: MCP server ready ({} layers; file and network access {})",
+        "rustgis-cli: MCP server ready ({} layers; access: {})",
         s.map().layers.len(),
-        if server.allow_access { "allowed" } else { "off, --yes allows it" }
+        level.unwrap_or(if allow_access { "--yes" } else { "ask" })
     );
+    if level == Some("project") && s.assistant_project_folder().is_err() {
+        eprintln!("rustgis-cli: the project has no saved folder of its own, so files and the internet ask (and are refused here)");
+    }
     // The longest message read (a project's JSON can be large); longer lines are refused.
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
@@ -1168,16 +1232,7 @@ fn cli() -> ExitCode {
             Ok(())
         }
         "explain" => {
-            // The common options (`--threads 2`, `--use-saved-secrets`) are taken, and their values.
-            let mut words = Vec::new();
-            let mut rest = args.iter().skip(1);
-            while let Some(arg) = rest.next() {
-                if VALUE_FLAGS.contains(&arg.as_str()) {
-                    rest.next();
-                } else if !arg.starts_with("--") {
-                    words.push(arg.as_str());
-                }
-            }
+            let words = explain_words(&args)?;
             match words.as_slice() {
                 [] => explain(None),
                 [code] => explain(Some(code)),
@@ -1293,9 +1348,17 @@ fn cli() -> ExitCode {
                         Some((id, json)) => (id, serde_json::from_str(json).map_err(|e| format!("{id}: bad JSON: {e}"))?),
                         None => (c.as_str(), Value::Null),
                     };
-                    let out = run_strict(&mut s, strict, id, p)?;
-                    if !out.is_null() {
+                    // A command that ran before a strict stop has its result printed too: its
+                    // effect (a file written) happened.
+                    let (out, stop) = match run_strict(&mut s, strict, id, p) {
+                        Ok(out) => (Some(out), None),
+                        Err(stop) => (stop.kept, Some(stop.message)),
+                    };
+                    if let Some(out) = out.filter(|out| !out.is_null()) {
                         print(&out);
+                    }
+                    if let Some(stop) = stop {
+                        return Err(stop);
                     }
                 }
             }
@@ -1315,9 +1378,37 @@ fn cli() -> ExitCode {
     }
 }
 
+/// The words `explain` is given (`args` from the subcommand on): the common options
+/// (`--threads 2`, `--threads=2`, `--use-saved-secrets`, `--no-plugins`) are taken, and their
+/// values; any other option is refused, so a typo isn't passed over without a word.
+fn explain_words(args: &[String]) -> Result<Vec<&str>, String> {
+    const COMMON: &[&str] = &["--use-saved-secrets", "--no-plugins"];
+    let mut words = Vec::new();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        let joined = arg.split_once('=').is_some_and(|(flag, _)| VALUE_FLAGS.contains(&flag));
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            rest.next();
+        } else if !arg.starts_with("--") {
+            words.push(arg.as_str());
+        } else if !joined && !COMMON.contains(&arg.as_str()) {
+            return Err(format!("explain: unknown option {arg}"));
+        }
+    }
+    Ok(words)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explain_refuses_an_unknown_option_and_takes_the_common_ones() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(explain_words(&args(&["explain", "--strcit", "dropped.value"])), Err("explain: unknown option --strcit".into()));
+        assert_eq!(explain_words(&args(&["explain", "--threads", "2", "dropped.value"])), Ok(vec!["dropped.value"]));
+        assert_eq!(explain_words(&args(&["explain", "--threads=2", "--use-saved-secrets", "--no-plugins"])), Ok(vec![]));
+    }
 
     #[test]
     fn ask_takes_up_to_four_pictures_and_says_what_it_refuses() {
@@ -1426,10 +1517,10 @@ mod tests {
     }
 
     #[test]
-    fn every_option_read_with_opt_is_checked_by_check_values() {
+    fn every_option_read_with_opt_num_or_side_is_checked_by_check_values() {
         let source = include_str!("main.rs");
         let mut missing = Vec::new();
-        for call in ["opt(&args, \"", "opt(args, \""] {
+        for call in ["opt(&args, \"", "opt(args, \"", "num(&args, \"", "num(args, \"", "side(&mut s, &args, \""] {
             for part in source.split(call).skip(1) {
                 let flag = format!("--{}", part.trim_start_matches('-').split('"').next().unwrap_or(""));
                 if !VALUE_FLAGS.contains(&flag.as_str()) {
@@ -1437,7 +1528,7 @@ mod tests {
                 }
             }
         }
-        assert!(missing.is_empty(), "read with opt but not in VALUE_FLAGS: {missing:?}");
+        assert!(missing.is_empty(), "read with opt, num or side but not in VALUE_FLAGS: {missing:?}");
     }
 
     /// An environment with no keys.

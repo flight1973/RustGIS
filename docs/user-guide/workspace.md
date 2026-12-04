@@ -11,6 +11,11 @@ streamed layers reopen their sources, and file-backed rasters reopen their files
 sources accessible when moving a project. See [Project items](data.md#project-items) for
 templates, packages and files for individual items.
 
+A project saved while a layout is open opens on that layout, also from a package, from a
+recovery copy and in the web app; saved on a map, it opens on the map view. Opening another
+layout isn't an unsaved change: save the project to keep which one is open. An older RustGIS
+refuses a project saved with a layout open; save it on the map view for it to open there.
+
 A project file holds the features of every layer loaded whole (GeoJSON, KML/KMZ, GPX, and
 Shapefiles of up to 100,000 features), so a project of many such layers grows large. How large a
 project can be saved and opened follows the computer's memory: on the desktop, as much as a
@@ -421,6 +426,81 @@ does a line of several strokes. They apply to every feature, so a layer whose cl
 ones (or one with a class switched off) leaves them out, noted. One using a
 function or variable it lacks, or a field the layer hasn't, is noted and left out.
 
+The project's print layouts come in as [layouts](layouts.md) of the project, each page a layout of
+its own (a second page as `Plan (page 2)`), named as QGIS names them (numbered when the project has
+a layout of that name). Their items are placed where QGIS draws them, from any of QGIS's units, in
+QGIS's drawing order: map items as map frames showing the map the import makes, at the extent and
+turn each shows; labels as text, with their font, size, colour, alignment, margins and turn, and
+`[% … %]` expressions as the tokens that print the same (`@layout_page` as `{page}`, the layout's
+name as written, the project's title as `{map}`, the map's name, or as written on a page without a
+map), or in RustGIS's format, noted (`now()` as `{date} {time}`, `@map_scale` as `{scale}`,
+`@project_crs` as `{crs}`, the map's coordinate system by its name, nothing on a page without a
+map); braces in a label's own words become parentheses, noted, so they don't print as tokens; older
+QGIS 3 labels keep their font and colour too; a page keeps its paper's colour; pictures from their
+PNG or JPEG files, or kept in the project as written (a picture kept inside a `.qgz` isn't read,
+noted: save it as a file beside the project and point the item at it); rectangles and ellipses with
+their fill, outline and rounded corners; and lines and polygons as straight lines along their
+edges, with arrowheads. Scale bars, north arrows and map overviews show the frame of the map item
+they follow, on their page: a scale bar in RustGIS's nearest style (a single box, ticks or a
+stepped line), with its label placement and, within what RustGIS takes, its units (metres,
+kilometres, feet or miles; others RustGIS's choice, with its own abbreviation), divisions, text
+size and unit label, each change noted; its division values chosen anew to fit its box, noted; a
+numeric scale bar as a text printing `{scale}`, the scale of the layout's first map (noted when it
+follows another); a north arrow (QGIS's is a picture) as RustGIS's arrow, noted; an overview as an
+extent indicator in its outline's colour, its fill noted. A legend lists the project's layers with
+every class, or, filtered by its map, what the map draws, or its own list of layers in its order
+(the project's others left out) under its own names for them; it takes its rows' text size and
+colour, its columns and its symbols' size, and shows `<all other values>` only where a layer has
+that category or an ELSE rule. Its groups (listed flat), its classes' own labels and rows, hidden
+layers it lists (unless filtered by its map), one of two layers of a name, a layer kept whole
+across columns and text styles of its own are noted; one QGIS hasn't sized yet is given room for a
+row a layer, and one of a map on another page shows its page's first map, noted. One on a page
+without a map is left out, noted. A map item's first grid shown becomes its frame's grid: in
+degrees a graticule, else a measured grid in its coordinate system, with its step (a step in
+millimetres or centimetres on the page as map units at the map's scale when the grid is in its
+map's coordinate system, else RustGIS's own), lines, ticks inside the map and their length, line
+colour and width, and its annotations' sides (following a map turned a quarter), direction, format
+and size. A grid with no step across or up, unless fitted to the page, draws no lines in QGIS and
+isn't read (a zebra, line border or nautical frame it has, which QGIS still draws, is noted): the
+next grid shown is taken instead. Further grids, zebra, line border and nautical frames, crosses
+and markers (drawn as lines), ticks or annotations outside the map (drawn inside), offsets,
+different steps across and up, a step on the page (drawn at round map coordinates and labelled with
+them), annotations' own fonts, decimals and formats RustGIS writes otherwise, a side of latitudes
+or longitudes only on a map turned other than a quarter or half turn or with grid lines running
+askew across it, steps finer than RustGIS draws (or unchecked, when the map's extent doesn't
+convert to the grid's coordinate system), a step fitted to the page and a coordinate system that
+doesn't read are noted. An attribute table's first frame becomes a table of the layer it lists,
+showing its page's first map: its columns of fields (an expression, or a field RustGIS doesn't read
+as one such as a GeoPackage's fid, left out), its first sort column (by an expression, in the
+layer's order), its most rows (1 to 500), its header and its cells' text size and colour. It is
+widened to hold its columns as RustGIS draws them (QGIS fits a table's columns to their text),
+within its page, noted. Headings of its own (headed by the fields' names), its frames past the
+first, several sort columns, its filters (all the layer's features listed, as its definition query
+keeps them), a turn (drawn upright), a text format that doesn't read (10 pt black), its grid lines
+(drawn as banded rows), background, cell styles, column widths, alignment, wrapping and text styles
+of its own are noted. One on a page without a map, of the atlas's feature or a relation's children,
+of a layer that didn't come in, with no column of a field, or past the 100,000 columns an import's
+tables keep is left out, noted. A layout's atlas becomes a [map series](layouts.md#map-series) on each page
+with a map following it, stepping that page's first such map through the coverage layer as it
+came in, a page a feature, at the atlas map's margin, its pages named by the field the page name
+expression names (one by another expression, or a field the layer hasn't, named by their numbers);
+`@atlas_pagename`, `@atlas_featurenumber` and `@atlas_totalfeatures` print its page there, and
+`@layout_page` the layout's own page. Its filter and sort (a page for each feature, in the layer's
+order), a hidden coverage layer (shown), a file name pattern or a PDF for each feature (one PDF
+of all), a fixed or predefined scale or an atlas of points (zoomed to an area around each
+feature), a margin a map series doesn't take, a first feature too small for a frame's largest scale
+(shown at 2:1) or without geometry the map can place (the map at its extent in QGIS), an atlas over
+several pages (a map series on each, stepping on its own), a map following it with its view turned
+other than upside down (each feature fitted as if upright), clipping to the feature, further maps
+following it on a page (kept at their extent) and its page printed on a page without its map (kept
+as written) are noted. One of a layer that isn't the project's or didn't come in as a feature layer,
+that has no features or is read in place, or with no map following it, is left out, noted. Labels'
+and pictures' backgrounds and frames, a map's frame, hidden items and locked ones carry over. What a
+layout can't hold is noted: HTML and other items, SVG pictures, scale bars' subdivisions and other
+styles, groups (their items kept on their own), turned maps, shapes, pictures and tables (drawn
+upright), stretched or clipped pictures, a polygon's fill, a map's background colour, label styling
+RustGIS's text lacks (underlines, buffers, shadows), blending, and settings set by expressions.
+
 QGIS filter expressions (a layer's filter, label and renderer rules) carry over: those that are
 SQL (fields compared with values, `LIKE`, `IN`, `IS NULL`, joined by `AND`, `OR` and `NOT`) as
 before, the rest (functions, arithmetic, `CASE`, `@map_scale`) as they are, for the
@@ -454,7 +534,7 @@ alone, events lasting a fixed time shown at their date, a layer accumulating its
 settings, draw effects, label callouts, contours and other raster
 renderers RustGIS has no match for, PostGIS and SQL Server tables, WFS and other sources
 RustGIS doesn't read, virtual layers with other queries, histogram, stacked bar and text diagrams, joins, virtual fields, a layer's other styles,
-time from an expression, a fixed range or redrawn as the time changes, a raster's or a service's time, and the project's print layouts, QGIS 3's older annotation balloons, map themes,
+time from an expression, a fixed range or redrawn as the time changes, a raster's or a service's time, the print layout items above, QGIS 2's print composers, QGIS 3's older annotation balloons, map themes,
 bookmark groups and bookmarks the map's projection doesn't reach, polymorphic relations and its time span and steps). A database
 password in a project never reaches the notes.
 
@@ -528,17 +608,23 @@ to open it in the editor. If saved preferences are unreadable or exceed the supp
 original value is preserved and edits apply only to the current session. **Reset All** explicitly
 replaces the saved shortcuts with the defaults.
 
+The macOS native menu keeps some keys, such as ⌘Q. Its forwarded ⌘A remains available for
+Select All, but cannot be assigned to another command.
+
 Use **Import…** and **Export…** in the editor to back up shortcuts or share them between desktop,
-macOS and browser sessions. Export writes `rustgis-shortcuts.json`, containing only differences
-from the current defaults. `Mod` means Ctrl, or ⌘ on macOS, so the same file works across platforms.
+macOS and browser sessions. Export writes `rustgis-shortcuts.json`, containing only differences from
+the current defaults. `Mod` means Ctrl, or ⌘ on macOS, so the same file works across platforms.
 Import merges with your current shortcuts: review the counts of bindings, conflicts and unknown
-commands, then choose **Import** or **Cancel**. The file wins on conflicting keys; unrelated
-bindings stay unchanged. Unknown command ids are retained and become usable when their plugin is
-installed. Import only files you trust: pressing an imported key runs its command with the supplied
-parameters, which can include file writes or preference changes. Inspect shared JSON before importing.
-Invalid files are rejected without changing shortcuts. Files are limited to 100,100
-bytes (including version metadata) and 1,000 records. Merged preference data must fit 100,000 bytes. If saved preferences
-are unreadable, use **Reset All** before importing so they are not silently overwritten.
+commands, plus any skipped native menu bindings and their keys, then choose **Import** or
+**Cancel**. Bindings that conflict with native menu keys are left out, preserving current bindings
+on those keys; the preview and confirmation report their count and keys. The file wins on other
+conflicting keys; unrelated bindings stay unchanged. Unknown command ids are retained and become
+usable when their plugin is installed. Import only files you trust: pressing an imported key runs
+its command with the supplied parameters, which can include file writes or preference changes.
+Inspect shared JSON before importing. Invalid files are rejected without changing shortcuts. Files
+are limited to 100,100 bytes (including version metadata) and 1,000 records. Merged preference data
+must fit 100,000 bytes. If saved preferences are unreadable, use **Reset All** before importing so
+they are not silently overwritten.
 
 The version 1 file format is:
 

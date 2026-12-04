@@ -216,8 +216,8 @@ fn clip_outline(m: [Coord; 3], o: &Outline) -> Vec<Vec<Clipped>> {
     // strictly inside, so a ring only touching it doesn't count), its holes wholly inside the
     // triangle left out (they are cut from it below).
     let middle = Coord::new((t[0].x + t[1].x + t[2].x) / 3.0, (t[0].y + t[1].y + t[2].y) / 3.0);
-    let whole = |crossing: &[u32], within: &[u32]| -> Option<Vec<Clipped>> {
-        o.inside_ring(middle, |r| !crossing.contains(&o.kind(r).0) && !within.contains(&r)).then(|| t.iter().map(|c| mark(*c, 0)).collect())
+    let whole = |crossing: &[u32]| -> Option<Vec<Clipped>> {
+        o.inside_ring(middle, |r| !crossing.contains(&o.kind(r).0)).then(|| t.iter().map(|c| mark(*c, 0)).collect())
     };
     // How far inside edge `e` (from corner e to the next) `p` lies.
     let len = [0, 1, 2].map(|e| (t[(e + 1) % 3].x - t[e].x).hypot(t[(e + 1) % 3].y - t[e].y).max(1e-300));
@@ -246,7 +246,7 @@ fn clip_outline(m: [Coord; 3], o: &Outline) -> Vec<Vec<Clipped>> {
         }
     }
     if parts.is_empty() {
-        return whole(&[], &[]).into_iter().collect();
+        return whole(&[]).into_iter().collect();
     }
     let find = |k: usize| parts.binary_search_by_key(&k, |p| p.0).ok();
     let at = |k: usize, u: f64| sides.get(k).map_or(t[0], |s| Coord::new(s.a.x + (s.z.x - s.a.x) * u, s.a.y + (s.z.y - s.a.y) * u));
@@ -320,7 +320,7 @@ fn clip_outline(m: [Coord; 3], o: &Outline) -> Vec<Vec<Clipped>> {
     holed.sort_unstable();
     holed.dedup();
     let crossed: Vec<u32> = crossing.iter().chain(out.iter().map(|p| &p.0)).chain(&holed).copied().collect();
-    if let Some(w) = whole(&crossed, &[]) {
+    if let Some(w) = whole(&crossed) {
         out.push((u32::MAX, w));
     } else {
         for p in holed {
@@ -2243,7 +2243,7 @@ pub struct FlatWalls {
     /// How many stretches of the walls run through water (#2317): the pictures leave its section out.
     pub water: usize,
     /// What the drawing approximated, as the map view says it (gradient fills left plain).
-    pub gaps: Vec<String>,
+    pub gaps: Vec<rustgis_data::loss::Note>,
 }
 
 /// The walls of box `b` on `map` as `draw_walls` colours them, unlit and unfogged (a 3D viewer
@@ -2271,7 +2271,7 @@ pub fn flat_walls(map: &Map, ground: &Ground, b: &Block, res: f64, per_unit: f64
     // The walls' top band (#2607) is the map view's only.
     let top = map.view.terrain.as_ref().and_then(|t| t.block.as_ref()).and_then(|t| t.walls_top.as_ref());
     if let Some(top) = top.filter(|t| crate::terrain::walls_layer(map, &t.layer).is_some()) {
-        gaps.push(format!("the walls' top band from '{}' is drawn on the map view only, not on the model's walls", top.layer));
+        gaps.push(format!("the walls' top band from '{}' is drawn on the map view only, not on the model's walls", top.layer).into());
     }
     let water = water_runs(map, b, ground, res, scale, &env).iter().map(Vec::len).sum();
     let mut out = FlatWalls { pictures: None, squeeze: 1.0, water, gaps };
@@ -2298,7 +2298,7 @@ pub fn flat_walls(map: &Map, ground: &Ground, b: &Block, res: f64, per_unit: f64
         // Both sides are 1 to `MAX_SIDE` pixels, which a pixmap and a mask take, unless the
         // box's geometry is broken (NaN): then the walls stay plain, said.
         let (Some(mut pm), Some(mut mask)) = (Pixmap::new(w as u32, h as u32), Mask::new(w as u32, h as u32)) else {
-            out.gaps.push(format!("the walls' {w} by {h} pixel pictures can't be drawn, so they are their plain colour"));
+            out.gaps.push(format!("the walls' {w} by {h} pixel pictures can't be drawn, so they are their plain colour").into());
             return out;
         };
         // Across as the view lays a pattern out: Web Mercator along the side over `res`, left to
@@ -3446,7 +3446,12 @@ mod tests {
         // wall the floor lies at the bed's heights (doubled, as the level is), not the depth's
         // basin, and the water reaches down to it.
         let (m, b, g, res) = lake_over_bed(Some(5.0), dipping);
+        let before = crate::approximations::keep();
         let water = water_runs(&m, &b, &g, res, 1.0, &Default::default());
+        let said = crate::approximations::take();
+        crate::approximations::restore(before);
+        // A bed with heights all along the water says nothing of it (Never silent, both ways).
+        assert!(!said.iter().any(|t| t.contains("water bed has no heights")), "{said:?}");
         let [r] = &water[0][..] else { panic!("one stretch of water on the south side") };
         // The shading runs to its deepest sample, about 40 m (doubled) down.
         assert!((r.level - 1000.0).abs() < 1e-6 && (r.depth - 80.0).abs() < 3.0, "{} {}", r.level, r.depth);
@@ -3692,6 +3697,7 @@ mod tests {
                 class_fills: Default::default(),
                 other_fills: Vec::new(),
                 expression: None,
+                keep_order: false,
             };
         }
         if let Some(block) = m.view.terrain.as_mut().and_then(|t| t.block.as_mut()) {

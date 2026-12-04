@@ -83,17 +83,29 @@ loss_codes! {
         "A date-time was written to a date field, which keeps only the day, so the time of day was lost.",
         "Write to a date-time field to keep the time of day.",
     ),
+    DroppedColumn => (
+        "dropped.column",
+        Dropped,
+        "A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.",
+        "Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them."
+    ),
+    DroppedCopyright => (
+        "dropped.copyright",
+        Dropped,
+        "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.",
+        "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all."
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,
         "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
-        "Correct the value or use a destination field that can hold it.",
+        "Correct the value in the source, or, on export, use a destination field that can hold it.",
     ),
     DroppedCalculationResult => (
         "dropped.calculation-result",
         Dropped,
         "A calculation gave no result for some rows, so the field was left empty there. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.",
-        "Correct the expression or check the input rows named in the notice."
+        "Check the rows the notice names (or its expression, for a calculated field)."
     ),
     DroppedZm => (
         "dropped.zm",
@@ -101,11 +113,23 @@ loss_codes! {
         "Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.",
         "Keep the source file where heights or measures matter: RustGIS keeps x and y only."
     ),
+    DroppedUnreadableZ => (
+        "dropped.unreadable-z",
+        Dropped,
+        "A supplied height could not be read and was replaced with zero. This differs from a readable height dropped when keeping only XY coordinates.",
+        "Correct the unreadable height in the source drawing, or remove it if zero is intended."
+    ),
     DroppedCrsName => (
         "dropped.crs-name",
         Dropped,
         "A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.",
-        "Keep the source file's coordinate system definition with the export, or export in WGS 84, which every format can name."
+        "On reading, give the coordinate system in a form RustGIS reads (\"crs\" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name."
+    ),
+    DroppedEpoch => (
+        "dropped.epoch",
+        Dropped,
+        "The date the coordinates are valid at (the coordinate epoch) was not kept, so positions are read as if the coordinate system did not change over time.",
+        "Keep the source file where the epoch matters, or convert the coordinates to a system that does not move with the ground before adding them."
     ),
     DroppedFeature => (
         "dropped.feature",
@@ -117,13 +141,31 @@ loss_codes! {
         "dropped.geometry",
         Dropped,
         "A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.",
-        "Correct the geometry in the source, or give the coordinate system its coordinates are in."
+        "Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in."
+    ),
+    DroppedMask => (
+        "dropped.mask",
+        Dropped,
+        "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
+        "Copy or add the mask layer with the layer it masks."
     ),
     DroppedOverLimit => (
         "dropped.over-limit",
         Dropped,
-        "RustGIS read only part of the data because it is past a size limit.",
-        "Read less at once, such as by filtering or clipping the source first."
+        "RustGIS included only part of the data because it is past a size limit.",
+        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+    ),
+    DroppedGlyph => (
+        "dropped.glyph",
+        Dropped,
+        "Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.",
+        "Make a font that covers those characters available to RustGIS and draw or export again. For Japanese, Chinese or Korean, try Noto Sans CJK.",
+    ),
+    ChangedCsvGuard => (
+        "changed.csv-guard",
+        Changed,
+        "CSV text was prefixed with an apostrophe to protect against spreadsheet formula execution.",
+        "Keep the protective prefix when opening CSV in a spreadsheet; use GeoPackage when exact text must be stored without a prefix."
     ),
     ChangedTruncated => (
         "changed.truncated",
@@ -134,14 +176,14 @@ loss_codes! {
     ChangedFieldName => (
         "changed.field-name",
         Changed,
-        "A field name was changed to fit the format it was written to.",
-        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage."
+        "A field name was changed to fit the format it was written to, or prefixed with an apostrophe for CSV spreadsheet protection.",
+        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage. For CSV, use names that do not need spreadsheet protection."
     ),
     ChangedCut => (
         "changed.cut",
         Changed,
         "Text was cut short to fit a format or a limit.",
-        "Shorten the text to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
+        "Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
     ),
     ChangedBody => (
         "changed.body",
@@ -152,8 +194,8 @@ loss_codes! {
     ChangedEncoding => (
         "changed.encoding",
         Changed,
-        "Text that is not valid in the encoding it was read with was read with a replacement character in its place.",
-        "Put a .cpg file naming the file's own encoding beside it."
+        "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
     ChangedRounded => (
         "changed.rounded",
@@ -171,13 +213,25 @@ loss_codes! {
         "approximated.datum",
         Approximated,
         "A datum RustGIS does not shift was treated as WGS 84, so places may be a little off.",
-        "Export in the layer's own coordinate system, or give that system with a known transformation to WGS 84."
+        "On reading, give the coordinate system with a known transformation to WGS 84; on export, export in the layer's own coordinate system."
     ),
     ApproximatedCurve => (
         "approximated.curve",
         Approximated,
-        "Curves, circles or rotated boxes were drawn or written as straight segments.",
+        "Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.",
         "Keep the source file where exact curves matter: RustGIS draws curves as straight segments."
+    ),
+    ApproximatedOverview => (
+        "approximated.overview",
+        Approximated,
+        "An in-place raster's overview values were used instead of full-resolution samples.",
+        "Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter."
+    ),
+    ApproximatedResolution => (
+        "approximated.resolution",
+        Approximated,
+        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
+        "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
     ),
     AssumedNullMarker => (
         "assumed.null-marker",
@@ -195,7 +249,7 @@ loss_codes! {
         "assumed.encoding",
         Assumed,
         "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
-        "Give the file's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8."
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8."
     ),
 }
 

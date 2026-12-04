@@ -231,7 +231,7 @@ fn quick_access(ui: &mut Ui, app: &mut RustGisApp, right: f32, separate_search: 
         (HISTORY, "history", "Undo History"),
     ];
     items.extend(pinned.iter().map(|id| {
-        let label = crate::ribbon::QUICK.iter().find(|q| q.0 == id).map_or(id.as_str(), |q| q.1);
+        let label = crate::ribbon::QUICK.iter().find(|q| q.0 == id).map(|q| q.1).or_else(|| crate::keymap::ui_label(id)).unwrap_or(id);
         (id.as_str(), crate::ribbon::quick_icon(id), label)
     }));
     if !separate_search && !pinned.iter().any(|id| id == "ui.commandSearch") {
@@ -391,168 +391,21 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
         .show(ui, |ui| {
             let r = ui.max_rect();
             ui.painter().line_segment([pos2(r.min.x - 10.0, r.min.y), pos2(r.max.x + 10.0, r.min.y)], Stroke::new(1.0, t.border));
+            // Changing readouts never resize the map: layout and paint stay inside the fixed
+            // strip even when a system font or a coordinate needs more room.
+            let mut content = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            content.shrink_clip_rect(r);
+            let ui = &mut content;
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
-                if let Some(jump) = &mut app.ui.history_jump {
-                    let action = if jump.command == "edit.undo" { tl_raw!("Undo") } else { tl_raw!("Redo") };
-                    ui.label(crate::i18n::fmt(
-                        "{action} {done} of {total}",
-                        &[("action", action), ("done", &jump.done.to_string()), ("total", &jump.total.to_string())],
-                    ));
-                    let cancel = ui.small_button(tl!("Cancel")).on_hover_text(tl!("Stop at the state reached so far"));
-                    // A press and its release may arrive in different frames.
-                    jump.cancel_pressed = cancel.is_pointer_button_down_on();
-                    if cancel.clicked() {
-                        app.ui.history_jump = None;
-                    }
-                    sep(ui, &t);
-                }
-                // Scale: typed (1:12,345, 12345, 25k, …) and set with Enter, or picked from the
-                // list. Esc, or clicking away, leaves the map's scale as it was.
-                let scale = app.session.scale();
-                let shown = rustgis_engine::map::graphics::scale_ratio(scale);
-                let mut text = app.ui.scale_text.take().unwrap_or_else(|| shown.clone());
-                let mut edit = egui::TextEdit::singleline(&mut text).id_salt("status_scale").desired_width(96.0).show(ui);
-                // Clicking in selects the scale, so typing replaces it.
-                if edit.response.gained_focus() {
-                    let end = edit.galley.text().chars().count();
-                    edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-                    edit.state.store(ui.ctx(), edit.response.id);
-                }
-                let r = edit.response.response.on_hover_text(tl!("Type a scale, such as 1:12,345, 12345 or 25k, and press Enter"));
-                // The box's own focus, not the window's: switching windows keeps a half-typed scale.
-                if ui.ctx().memory(|m| m.has_focus(r.id)) {
-                    app.ui.scale_text = Some(text);
-                } else if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && text != shown {
-                    match parse_scale(&text) {
-                        Some(s) => {
-                            let _ = app.run("map.setScale", json!({"scale": s}));
-                        }
-                        None => app.session.notify(crate::i18n::fmt("'{text}' isn't a scale: type one such as 1:12,345", &[("text", &text)]), true),
-                    }
-                }
-                let presets = ui.add(egui::Button::new("▾").small().frame(false)).on_hover_text(tl!("Common scales"));
-                egui::Popup::menu(&presets).show(|ui| {
-                    for s in [
-                        5_000.0,
-                        25_000.0,
-                        100_000.0,
-                        500_000.0,
-                        1_000_000.0,
-                        5_000_000.0,
-                        10_000_000.0,
-                        25_000_000.0,
-                        50_000_000.0,
-                        100_000_000.0,
-                    ] {
-                        if ui.selectable_label(false, format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
-                            let _ = app.run("map.setScale", json!({"scale": s}));
-                            ui.close();
-                        }
-                    }
+                // The readouts take the room the right-hand group leaves (as wide as it was last
+                // frame) and scroll sideways past it in a narrow window, rather than run under it.
+                let right = egui::Id::unique("status_right_width");
+                let room = ui.available_width() - ui.data(|d| d.get_temp::<f32>(right)).unwrap_or(0.0) - 10.0;
+                let size = vec2(room.max(0.0), ui.available_height());
+                ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    crate::widgets::floating_scrolling_row(ui, "status_readouts", |ui| readouts(app, ui, &t));
                 });
-                // The map's zoom level, bearing and pitch; clicking them on a turned or tilted map
-                // faces north and looks straight down again.
-                let cam = app.session.map().camera;
-                let zoom = app.session.zoom().map_or_else(|| "—".to_string(), |z| format!("{z:.1}"));
-                let text = crate::i18n::fmt(
-                    "Zoom {z} · Bearing {b}° · Pitch {p}°",
-                    // Rounded first, then + 0.0: a bearing just below zero reads 0, not -0.
-                    &[
-                        ("z", &zoom),
-                        ("b", &format!("{:.0}", cam.bearing.round() + 0.0)),
-                        ("p", &format!("{:.0}", cam.pitch.round() + 0.0)),
-                    ],
-                );
-                let level = cam.bearing.round() == 0.0 && cam.pitch.round() == 0.0;
-                let resp = ui.add(
-                    egui::Label::new(egui::RichText::new(text).monospace().size(11.5).color(if level { t.text_dim } else { t.accent_text }))
-                        .sense(Sense::click()),
-                );
-                let resp = resp.on_hover_text(tl!(
-                    "Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top of the map faces, clockwise from north. Pitch: the tilt from looking straight down. Click to reset bearing and pitch."
-                ));
-                if resp.clicked() && !level {
-                    let _ = app.run("map.resetNorth", json!({}));
-                }
-                // The pointer's coordinates and the map's coordinate system change on a click, so
-                // they are buttons, framed to look it. The two buttons' padding takes what the three
-                // narrower gaps give up, so the bar, full in a narrow window, stays about as wide.
-                let (gap, padding) = (ui.spacing().item_spacing.x, ui.spacing().button_padding.x);
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.spacing_mut().button_padding.x = 3.0;
-                sep(ui, &t);
-                // Pointer coordinates.
-                let format = app.map.coord_format;
-                let earth = app.session.map().body().is_earth();
-                // Kept after the pointer leaves the map, so a click here still shows the position;
-                // dimmed then, to tell it from a live one.
-                let kept = app.map.kept_pointer_lonlat(app.session.map().instance_id(), app.session.opened);
-                let live = app.map.pointer_lonlat.is_some();
-                // Layer coordinates name their system, the active layer's, which the map's beside
-                // them isn't.
-                let system = format.system(app.session.map(), app.session.active_layer);
-                let mut text = format.readout(kept, earth, system.as_ref());
-                // Named only beside a position: with none yet, the dash stands alone.
-                if let Some(s) = system.as_ref().filter(|_| format == crate::CoordReadout::Layer && kept.is_some()) {
-                    text = format!("{text}  {}", s.name());
-                }
-                // Dimmed, not disabled: in its frame, disabled text would look like a button that is off.
-                let color = if live { t.text } else { t.text_dim };
-                let resp = ui.add(egui::Button::new(egui::RichText::new(text).monospace().size(11.5).color(color)).small());
-                if resp.on_hover_text(format.hover()).clicked() {
-                    let _ = app.run("ui.coordinateFormat", Value::Null);
-                }
-                let projection = match &app.session.map().projection {
-                    rustgis_engine::map::Projection::Globe => tl!("WGS 84 / Globe").to_string(),
-                    rustgis_engine::map::Projection::WebMercator => tl!("WGS 84 / Web Mercator").to_string(),
-                    p => tl!(p.label().as_str()).to_string(),
-                };
-                let resp = ui.add(egui::Button::new(egui::RichText::new(projection).size(11.0)).small());
-                if resp.on_hover_text(tl!("Change the map's coordinate system")).clicked() {
-                    let _ = app.run("ui.dialog", json!({"name": "coordinateSystem"}));
-                }
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.spacing_mut().button_padding.x = padding;
-                sep(ui, &t);
-                let n = app.session.map().selection_count();
-                ui.label(
-                    egui::RichText::new(crate::i18n::fmt("Selected Features: {n}", &[("n", &n.to_string())])).size(11.5).color(if n > 0 {
-                        t.accent_text
-                    } else {
-                        t.text_dim
-                    }),
-                );
-                if n > 0 {
-                    let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
-                    icons::paint(ui.painter(), r, "clear_sel", t.icon, t.accent);
-                    if resp.on_hover_text(tl!("Clear selection")).clicked() {
-                        let _ = app.run("select.clear", Value::Null);
-                    }
-                }
-                // An export writing its file: its progress and Cancel.
-                #[cfg(not(target_arch = "wasm32"))]
-                if app.export_job.is_some() {
-                    sep(ui, &t);
-                    crate::exportjob::status(app, ui, &t);
-                }
-                // A file read for Add Data, or a layer's features for Load All.
-                #[cfg(not(target_arch = "wasm32"))]
-                if crate::readjob::showing(app) {
-                    sep(ui, &t);
-                    crate::readjob::status(app, ui, &t);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                source_open_status(app, ui, &t);
-                // Data cubes' summaries plugin commands left to read off the frame (#3183).
-                #[cfg(not(target_arch = "wasm32"))]
-                summaries_status(app, ui, &t);
-                crate::geocodeui::status(app, ui);
-                // Downloads and windows being read off the frame, each with its Cancel.
-                if !app.ui.downloads.is_empty() || window_reads_under_way(app) {
-                    sep(ui, &t);
-                    downloads_status(app, ui, &t);
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // The CPU/GPU backend toggle, then the frame rate (live while the map moves,
                     // "— fps" when idle), then the last render's cost.
@@ -630,9 +483,24 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                             sep(ui, &t);
                         }
                     }
+                    // The assistant's full access, shown with its pane closed too; a click ends it.
+                    if crate::assistant::access(app) == rustgis_assistant::AssistantAccess::Full
+                        && app.session.extensions().is_on(rustgis_engine::extensions::ASSISTANT.id)
+                    {
+                        let text = egui::RichText::new(tl!("Assistant: full access")).size(11.5).color(t.red);
+                        let resp = ui.add(egui::Label::new(text).sense(Sense::click()));
+                        let hover = tl!("The assistant runs files, the internet, scripts and plugins without asking. Click to go back to Ask");
+                        if resp.on_hover_text(hover).clicked() {
+                            crate::assistant::set_access(app, rustgis_assistant::AssistantAccess::Ask);
+                        }
+                        sep(ui, &t);
+                    }
                     if ui.small_button(tl!("Messages")).on_hover_text(tl!("Review messages and failed network requests")).clicked() {
                         app.ui.open_right(crate::RightPane::DiagnosticLog);
                     }
+                    // What the readouts leave room for: this group without the notice, which is cut to fit.
+                    let width = ui.min_rect().width();
+                    ui.data_mut(|d| d.insert_temp(right, width));
                     // Cut to the room left (the whole notice on hover), so it doesn't run
                     // over the selection count and coordinates. A click opens its history.
                     if let Some(running) = crate::pluginstart::running(app) {
@@ -654,6 +522,157 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                 });
             });
         });
+}
+
+/// The status bar's readouts and the work under way, left to right: the scale, the camera, the
+/// pointer's coordinates and the map's system, the selection, and jobs with their Cancel.
+fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+    if let Some(jump) = &mut app.ui.history_jump {
+        let action = if jump.command == "edit.undo" { tl_raw!("Undo") } else { tl_raw!("Redo") };
+        ui.label(crate::i18n::fmt(
+            "{action} {done} of {total}",
+            &[("action", action), ("done", &jump.done.to_string()), ("total", &jump.total.to_string())],
+        ));
+        let cancel = ui.small_button(tl!("Cancel")).on_hover_text(tl!("Stop at the state reached so far"));
+        // A press and its release may arrive in different frames.
+        jump.cancel_pressed = cancel.is_pointer_button_down_on();
+        if cancel.clicked() {
+            app.ui.history_jump = None;
+        }
+        sep(ui, t);
+    }
+    // Scale: typed (1:12,345, 12345, 25k, …) and set with Enter, or picked from the
+    // list. Esc, or clicking away, leaves the map's scale as it was.
+    let scale = app.session.scale();
+    let shown = rustgis_engine::map::graphics::scale_ratio(scale);
+    let mut text = app.ui.scale_text.take().unwrap_or_else(|| shown.clone());
+    let mut edit = egui::TextEdit::singleline(&mut text).id_salt("status_scale").desired_width(96.0).show(ui);
+    // Clicking in selects the scale, so typing replaces it.
+    if edit.response.gained_focus() {
+        let end = edit.galley.text().chars().count();
+        edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+        edit.state.store(ui.ctx(), edit.response.id);
+    }
+    let r = edit.response.response.on_hover_text(tl!("Type a scale, such as 1:12,345, 12345 or 25k, and press Enter"));
+    // The box's own focus, not the window's: switching windows keeps a half-typed scale.
+    if ui.ctx().memory(|m| m.has_focus(r.id)) {
+        app.ui.scale_text = Some(text);
+    } else if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && text != shown {
+        match parse_scale(&text) {
+            Some(s) => {
+                let _ = app.run("map.setScale", json!({"scale": s}));
+            }
+            None => app.session.notify(crate::i18n::fmt("'{text}' isn't a scale: type one such as 1:12,345", &[("text", &text)]), true),
+        }
+    }
+    let presets = ui.add(egui::Button::new("▾").small().frame(false)).on_hover_text(tl!("Common scales"));
+    egui::Popup::menu(&presets).show(|ui| {
+        for s in
+            [5_000.0, 25_000.0, 100_000.0, 500_000.0, 1_000_000.0, 5_000_000.0, 10_000_000.0, 25_000_000.0, 50_000_000.0, 100_000_000.0]
+        {
+            if ui.selectable_label(false, format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
+                let _ = app.run("map.setScale", json!({"scale": s}));
+                ui.close();
+            }
+        }
+    });
+    // The map's zoom level, bearing and pitch; clicking them on a turned or tilted map
+    // faces north and looks straight down again.
+    let cam = app.session.map().camera;
+    let zoom = app.session.zoom().map_or_else(|| "—".to_string(), |z| format!("{z:.1}"));
+    let text = crate::i18n::fmt(
+        "Zoom {z} · Bearing {b}° · Pitch {p}°",
+        // Rounded first, then + 0.0: a bearing just below zero reads 0, not -0.
+        &[("z", &zoom), ("b", &format!("{:.0}", cam.bearing.round() + 0.0)), ("p", &format!("{:.0}", cam.pitch.round() + 0.0))],
+    );
+    let level = cam.bearing.round() == 0.0 && cam.pitch.round() == 0.0;
+    let resp = ui.add(
+        egui::Label::new(egui::RichText::new(text).monospace().size(11.5).color(if level { t.text_dim } else { t.accent_text }))
+            .sense(Sense::click()),
+    );
+    let resp = resp.on_hover_text(tl!(
+        "Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top of the map faces, clockwise from north. Pitch: the tilt from looking straight down. Click to reset bearing and pitch."
+    ));
+    if resp.clicked() && !level {
+        let _ = app.run("map.resetNorth", json!({}));
+    }
+    // The pointer's coordinates and the map's coordinate system change on a click, so
+    // they are buttons, framed to look it. The two buttons' padding takes what the three
+    // narrower gaps give up, so the bar, full in a narrow window, stays about as wide.
+    let (gap, padding) = (ui.spacing().item_spacing.x, ui.spacing().button_padding.x);
+    ui.spacing_mut().item_spacing.x = 6.0;
+    ui.spacing_mut().button_padding.x = 3.0;
+    sep(ui, t);
+    // Pointer coordinates.
+    let format = app.map.coord_format;
+    let earth = app.session.map().body().is_earth();
+    // Kept after the pointer leaves the map, so a click here still shows the position;
+    // dimmed then, to tell it from a live one.
+    let kept = app.map.kept_pointer_lonlat(app.session.map().instance_id(), app.session.opened);
+    let live = app.map.pointer_lonlat.is_some();
+    // Layer coordinates name their system, the active layer's, which the map's beside
+    // them isn't.
+    let system = format.system(app.session.map(), app.session.active_layer);
+    let mut text = format.readout(kept, earth, system.as_ref());
+    // Named only beside a position: with none yet, the dash stands alone.
+    if let Some(s) = system.as_ref().filter(|_| format == crate::CoordReadout::Layer && kept.is_some()) {
+        text = format!("{text}  {}", s.name());
+    }
+    // Dimmed, not disabled: in its frame, disabled text would look like a button that is off.
+    let color = if live { t.text } else { t.text_dim };
+    let resp = ui.add(egui::Button::new(egui::RichText::new(text).monospace().size(11.5).color(color)).small());
+    if resp.on_hover_text(format.hover()).clicked() {
+        let _ = app.run("ui.coordinateFormat", Value::Null);
+    }
+    let projection = match &app.session.map().projection {
+        rustgis_engine::map::Projection::Globe => tl!("WGS 84 / Globe").to_string(),
+        rustgis_engine::map::Projection::WebMercator => tl!("WGS 84 / Web Mercator").to_string(),
+        p => tl!(p.label().as_str()).to_string(),
+    };
+    let resp = ui.add(egui::Button::new(egui::RichText::new(projection).size(11.0)).small());
+    if resp.on_hover_text(tl!("Change the map's coordinate system")).clicked() {
+        let _ = app.run("ui.dialog", json!({"name": "coordinateSystem"}));
+    }
+    ui.spacing_mut().item_spacing.x = gap;
+    ui.spacing_mut().button_padding.x = padding;
+    sep(ui, t);
+    let n = app.session.map().selection_count();
+    ui.label(egui::RichText::new(crate::i18n::fmt("Selected Features: {n}", &[("n", &n.to_string())])).size(11.5).color(if n > 0 {
+        t.accent_text
+    } else {
+        t.text_dim
+    }));
+    if n > 0 {
+        let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+        icons::paint(ui.painter(), r, "clear_sel", t.icon, t.accent);
+        if resp.on_hover_text(tl!("Clear selection")).clicked() {
+            let _ = app.run("select.clear", Value::Null);
+        }
+    }
+    // An export writing its file: its progress and Cancel.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.export_job.is_some() {
+        sep(ui, t);
+        crate::exportjob::status(app, ui, t);
+    }
+    // A file read for Add Data, or a layer's features for Load All.
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::readjob::showing(app) {
+        sep(ui, t);
+        crate::readjob::status(app, ui, t);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    source_open_status(app, ui, t);
+    // Data cubes' summaries plugin commands left to read off the frame (#3183).
+    #[cfg(not(target_arch = "wasm32"))]
+    summaries_status(app, ui, t);
+    crate::geocodeui::status(app, ui);
+    // Downloads and windows being read off the frame, each with its Cancel.
+    if !app.ui.downloads.is_empty() || reads_under_way(app) {
+        sep(ui, t);
+        downloads_status(app, ui, t);
+    }
 }
 
 /// How the strip of work running off the frame is drawn: in the desktop's status bar, or at a
@@ -771,7 +790,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || !app.session.plugin_summaries().is_empty() {
         return true;
     }
-    !app.ui.downloads.is_empty() || window_reads_under_way(app)
+    !app.ui.downloads.is_empty() || reads_under_way(app)
 }
 
 /// That work's progress and Cancel, as the status bar draws them, for a shell without one.
@@ -789,7 +808,7 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     source_open_status(app, ui, &t);
     #[cfg(not(target_arch = "wasm32"))]
     summaries_status(app, ui, &t);
-    if !app.ui.downloads.is_empty() || window_reads_under_way(app) {
+    if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
     }
 }
@@ -800,15 +819,16 @@ fn sources_opening(app: &RustGisApp) -> bool {
     app.session.project.maps.iter().flat_map(|m| &m.layers).filter_map(|l| l.source.as_ref()).any(|s| s.opening_progress().is_some())
 }
 
-/// Whether windows or PDF pages are being read off the frame (none in the browser).
-fn window_reads_under_way(app: &RustGisApp) -> bool {
+/// Whether Parquet tables are being read by range, or windows or PDF pages off the frame (none
+/// in the browser).
+fn reads_under_way(app: &RustGisApp) -> bool {
+    if !app.ui.table_reads.is_empty() {
+        return true;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     return !app.ui.window_reads.is_empty() || !app.ui.page_reads.is_empty() || !app.ui.page_queue.is_empty();
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        false
-    }
+    false
 }
 
 /// The downloads under way in the status bar, each with how far it has come and its Cancel
@@ -953,7 +973,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     {
         app.ui.history_jump = None;
     }
-    crate::modelbuilder::shortcuts(app, ctx);
+    crate::modeldesigner::shortcuts(app, ctx);
     let typing = typing(app, ctx);
     // A text field focused, not any widget (a button reached with Tab): it has an undo of its own.
     let text_field = ctx.text_edit_focused();
@@ -971,7 +991,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     ctx.input_mut(|i| {
         for b in keymap.match_order() {
             // While a text field has focus, it keeps the keys it acts on: those without Ctrl (⌘),
-            // which type text, and undo and redo, whatever they're bound to (#685), as ModelBuilder
+            // which type text, and undo and redo, whatever they're bound to (#685), as Model Designer
             // leaves them.
             // Pause unmodified shortcuts during first-person movement, retaining the existing Escape, Home and Delete controls.
             if text_takes(Some(b.chord), typing, text_field)
@@ -988,7 +1008,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             let press = crate::inuse::press(app, b.chord.key, Some(b.chord.modifiers()));
             let key_pane = press.map_or(pane, |press| press.pane);
             // Select All is the text's while a text field has the focus, and is left alone where
-            // there are no features to select: in a layout, in ModelBuilder and in a standalone
+            // there are no features to select: in a layout, in Model Designer and in a standalone
             // table's view.
             if b.command == "select.all" && select_all_left_alone(app, key_pane, typing || text_field) {
                 continue;
@@ -1125,7 +1145,7 @@ fn typing(app: &RustGisApp, ctx: &egui::Context) -> bool {
 
 /// Whether a text field keeps a key for itself (`chord`: the shortcut, or `None` for a key that
 /// is none): while one has the focus it keeps the keys it acts on, those without Ctrl (⌘), which
-/// type text, and undo and redo, whatever they're bound to (#685), as ModelBuilder leaves them.
+/// type text, and undo and redo, whatever they're bound to (#685), as Model Designer leaves them.
 fn text_takes(chord: Option<crate::keymap::Chord>, typing: bool, text_field: bool) -> bool {
     match chord {
         Some(chord) => (typing && !chord.command) || (text_field && chord.is_text_undo()),
@@ -1135,7 +1155,7 @@ fn text_takes(chord: Option<crate::keymap::Chord>, typing: bool, text_field: boo
 
 /// Whether Select All's key is left alone, with `pane` in use: while text is typed or a text field
 /// has the focus (`in_text`: the key selects its text), and where there are no features to select
-/// (a layout, ModelBuilder, a standalone table's view).
+/// (a layout, Model Designer, a standalone table's view).
 fn select_all_left_alone(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
     in_text || app.session.active_layout.is_some() || app.mb.shown() || (pane == Pane::Table && app.session.table_layer.is_none())
 }
@@ -1374,7 +1394,7 @@ fn pastes_features(p: &Value) -> bool {
 
 /// The dialog Rename (F2) opens for the map or layout in view, when `pane` is one where the key
 /// is about it rather than the active layer: the tabs, or a layout. `None` elsewhere, and with
-/// ModelBuilder in view (a model is named in its own toolbar).
+/// Model Designer in view (a model is named in its own toolbar).
 fn renames_view(app: &RustGisApp, pane: Pane) -> Option<&'static str> {
     if app.mb.shown() {
         return None;
@@ -1430,6 +1450,7 @@ pub(crate) const UI_COMMANDS: &[(&str, &str, &str)] = &[
     ("ui.pane.diagnosticLog", "Messages", "View › Windows"),
     ("ui.pane.assistant", "AI Assistant", "Analyze › AI"),
     ("ui.pane.sql", "SQL Pane", "Analyze › Workflows"),
+    ("ui.pane.script", "Script", "Analyze › Geoprocessing"),
     ("ui.pane.directions", "Directions", "Home › Navigate"),
     ("ui.pane.bookmarks", "Bookmarks Pane", "Home › Navigate › Bookmarks"),
     ("ui.theme", "Toggle Dark Mode", "Settings › Theme"),
@@ -1987,8 +2008,10 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
         // Enter and the number keys pass over them.
         let shown: Vec<_> = hits.iter().take(40).map(|h| (h, search_disabled(app, &h.0))).collect();
         let runnable = shown.iter().filter(|(_, why)| why.is_none()).count();
+        // A new query or a palette opened again starts from the first row, scrolled to.
+        let reset = !matches!(&cursor, Some(c) if c.query == q && c.pass + 1 >= pass);
         let row = match &cursor {
-            Some(c) if c.query == q && c.pass + 1 >= pass => c.row,
+            Some(c) if !reset => c.row,
             _ => 0,
         };
         let row = step_row(row, runnable, down, up);
@@ -2044,7 +2067,7 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                     if !resp.hovered() {
                         ui.painter().set(under, egui::Shape::rect_filled(resp.rect, CornerRadius::same(5), t.selection));
                     }
-                    if down || up {
+                    if down || up || reset {
                         resp.scroll_to_me(None);
                     }
                 }
@@ -2101,6 +2124,9 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
             };
         } else {
             let _ = app.run_by_user(&id, Value::Null);
+            if id == "ui.pane.script" && app.ui.right == Some(crate::RightPane::Script) {
+                app.workflow.script_focus_requested = true;
+            }
         }
     }
     ctx.with_plugin::<CommandSearchEscape, _>(|input| input.open = keep);
@@ -2109,6 +2135,8 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
     } else {
         ctx.memory_mut(|m| m.surrender_focus(edit_id));
         app.ui.command_search_composing = false;
+        // Opened again, even on the next pass, it starts from the first row.
+        ctx.data_mut(|d| d.remove::<SearchCursor>(cursor_id));
     }
 }
 
@@ -2237,7 +2265,7 @@ fn notice_text(notice: &rustgis_engine::Notice) -> String {
         .translated(crate::i18n::fmt_raw)
         .map(|message| crate::i18n::fmt("{message}", &[("message", &message)]))
         .or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt))
-        .unwrap_or_else(|| notice.text.clone())
+        .unwrap_or_else(|| crate::i18n::shaped(&notice.text))
 }
 
 /// A deferred message stays in logical order until the complete tooltip is shaped, including
@@ -2427,6 +2455,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn command_search_opens_and_focuses_the_script_pane() {
+        use crate::RightPane;
+
+        let mut app = RustGisApp::with_sample();
+        app.ui.command_search = Some("Script".into());
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(800.0, 600.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                if app.ui.right == Some(RightPane::Script) {
+                    crate::analysispane::script_pane(app, ui, &Tokens::light());
+                }
+                command_search(app, ui.ctx());
+            },
+            app,
+        );
+        h.run();
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.right, Some(RightPane::Script));
+        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("script_text"))));
+    }
+
+    /// Command Search closed with a row picked and opened again on the next pass starts from the
+    /// first row: Enter runs it, not the row picked before.
+    #[test]
+    fn command_search_opened_again_starts_from_the_first_row() {
+        use crate::RightPane;
+        let mut app = RustGisApp::with_sample();
+        app.session.run("layer.select", &json!({"layer": "Cities"})).unwrap();
+        app.ui.command_search = Some("ui.pane.la".into());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(800.0, 600.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), app);
+        h.run();
+        h.key_press(Key::ArrowDown);
+        h.run();
+        h.key_press(Key::Escape);
+        h.step();
+        assert!(h.state().ui.command_search.is_none(), "Escape closes the palette");
+        // The picked row is forgotten as it closes: a palette opened again in the very next pass
+        // (a harness step runs two) would otherwise take it back.
+        let kept: Option<SearchCursor> = h.ctx.data(|d| d.get_temp(egui::Id::unique("command_search_cursor")));
+        assert!(kept.is_none(), "the picked row is kept after closing: {:?}", kept.map(|c| c.row));
+        h.state_mut().ui.command_search = Some("ui.pane.la".into());
+        h.key_press(Key::Enter);
+        h.step();
+        h.run();
+        assert_eq!(h.state().ui.right, Some(RightPane::Labeling), "the first row runs");
+    }
+
     /// Ctrl (⌘) with a digit runs that row of Command Search; one past the list does nothing.
     #[test]
     fn command_search_number_keys_run_their_row() {
@@ -2477,6 +2555,21 @@ mod tests {
     fn mosaic_rasters_opens_its_section() {
         assert!(matches!(search_action("raster.mosaic"), Some(SearchAction::Workflow("mosaic"))));
         assert!(super::search_disabled(&RustGisApp::with_sample(), "raster.mosaic").is_none());
+    }
+
+    /// A Persian notice is kept in logical order and shown in display form, as before.
+    #[test]
+    fn a_right_to_left_notice_is_painted_in_display_form() {
+        crate::i18n::set_current(crate::i18n::Lang::from_code("fa").unwrap());
+        let args = &[("names", "GeoPackage 42")];
+        let (shown, text) = (crate::i18n::fmt("Added: {names}", args), crate::i18n::fmt_raw("Added: {names}", args));
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.session.notify(shown.clone(), false);
+        let notice = app.session.notices.last().unwrap();
+        let (stored, painted) = (notice.text.clone(), notice_text(notice));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(stored, text);
+        assert_eq!(painted, shown);
     }
 
     /// Past the 200 notices the session keeps, each new notice it holds still makes one toast (#1755).
@@ -2568,6 +2661,30 @@ mod tests {
         ] {
             assert_eq!(parse_scale(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn scrolling_status_readouts_keep_the_map_height() {
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(975.0, 550.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                // A taller font reproduces the system-font metrics on Windows.
+                ui.style_mut().text_styles.insert(egui::TextStyle::Body, crate::theme::regular(18.0));
+                app.ui(ui);
+            },
+            RustGisApp::with_sample(),
+        );
+        for _ in 0..10 {
+            h.step();
+        }
+        let before = h.state().map.view_rect.expect("map").0;
+        h.input_mut().events.push(egui::Event::PointerMoved(before.center()));
+        for _ in 0..10 {
+            h.step();
+            assert_eq!(h.state().map.view_rect.expect("map").0, before, "a readout must not resize the map");
+        }
+        assert!(h.state().map.pointer_lonlat.is_some(), "the pointer reached the map");
     }
 
     /// Runs the real toolbar and advances queued history steps on the following frames.

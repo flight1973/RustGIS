@@ -15,6 +15,7 @@ pub mod date_format;
 mod dbf;
 pub mod diagnostics;
 pub mod dirs;
+pub mod display_marks;
 pub mod dxf;
 pub mod esripbf;
 pub mod export;
@@ -39,7 +40,11 @@ pub mod mbtiles;
 pub mod memory;
 pub mod ogc;
 pub mod osm;
+pub mod overlay;
 pub mod photo;
+pub mod png;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod process;
 pub mod progress;
 pub mod provenance;
 #[cfg(not(target_arch = "wasm32"))]
@@ -472,6 +477,9 @@ pub struct Dataset {
     /// Where it was read from, if anywhere.
     #[serde(default)]
     pub source: Option<String>,
+    /// Explicit dBASE encoding used to interpret the source text.
+    #[serde(default)]
+    pub dbf_encoding: Option<String>,
     /// The coordinate system it was read in, when that isn't longitude/latitude: what an export
     /// writes by default. Its geometry is in [`Dataset::held_in`], which is this system for a file
     /// read now or a project saved by this release, and longitude/latitude for one a project saved
@@ -523,6 +531,7 @@ impl Dataset {
             fields: _,
             features: _,
             source: _,
+            dbf_encoding: _,
             crs,
             crs_incomplete: _,
             zm_dropped: _,
@@ -780,7 +789,7 @@ impl Serialize for Dataset {
     /// Saves CRS recovery and dropped Z/M state with the dataset, but omits disposable streamed rows.
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("Dataset", 8)?;
+        let mut st = s.serialize_struct("Dataset", 10)?;
         st.serialize_field("name", &self.name)?;
         st.serialize_field("geometry_type", &self.geometry_type)?;
         st.serialize_field("fields", &self.fields)?;
@@ -788,6 +797,11 @@ impl Serialize for Dataset {
         // In the system it holds them in, exactly, as it reads them back (`held_in`, below).
         st.serialize_field("features", if self.windowed { none } else { self.features.as_slice() })?;
         st.serialize_field("source", &self.source)?;
+        if let Some(encoding) = &self.dbf_encoding {
+            st.serialize_field("dbf_encoding", encoding)?;
+        } else {
+            st.skip_field("dbf_encoding")?;
+        }
         if let Some(crs) = &self.crs {
             st.serialize_field("crs", crs)?;
         } else {
@@ -816,6 +830,8 @@ impl Serialize for Dataset {
 /// What a reader skipped.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadReport {
+    /// Features left out, or kept without the geometry that couldn't be read (as GML keeps
+    /// them); the messages say which.
     pub skipped: usize,
     /// What the read says, each loss with its code ([`loss::Note`]).
     pub messages: loss::Notes,
@@ -1098,6 +1114,30 @@ pub fn export_error(ds: &Dataset, crs: raster::Crs) -> Option<String> {
     ds.crs.and_then(|from| raster::planetary::export_error(from, crs)).map(|e| format!("{}: {e}", ds.name))
 }
 
+/// The index of the field `name` names in `fields`, for a command that changes a field (its
+/// values, or the field itself) or a tool: the field named exactly so, else the only field named
+/// so ignoring case; `None` when none is. A name matching several fields ignoring case but none
+/// exactly is an error naming them, rather than an arbitrary pick (#1955).
+pub fn find_field(fields: &[Field], name: &str) -> std::result::Result<Option<usize>, String> {
+    let mut alike = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        if f.name == name {
+            return Ok(Some(i));
+        }
+        if f.name.eq_ignore_ascii_case(name) {
+            alike.push(i);
+        }
+    }
+    match alike.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(*only)),
+        _ => Err(format!(
+            "field name '{name}' is ambiguous: case-insensitive collision between {}; use an exact field name",
+            alike.iter().filter_map(|i| fields.get(*i)).map(|f| format!("'{}'", f.name)).collect::<Vec<_>>().join(" and ")
+        )),
+    }
+}
+
 impl Dataset {
     /// Marks the dataset as having lost the Z or M values of `features` features (none: nothing)
     /// and says so in `report`.
@@ -1116,6 +1156,7 @@ impl Dataset {
             fields,
             features: Features::default(),
             source: None,
+            dbf_encoding: None,
             crs: None,
             crs_incomplete: false,
             zm_dropped: false,
@@ -1125,9 +1166,26 @@ impl Dataset {
         }
     }
 
-    /// Index of a field by case-insensitive name.
+    /// Index of a field by case-insensitive name: the first so named. Expressions, queries and
+    /// what a layer keeps by a field's name (its renderer's, labels', design's…) read fields so.
     pub fn field_index(&self, name: &str) -> Option<usize> {
         self.fields.iter().position(|f| f.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The field a command that changes a field names ([`find_field`]).
+    pub fn find_field(&self, name: &str) -> std::result::Result<Option<usize>, String> {
+        find_field(&self.fields, name)
+    }
+
+    /// Whether `name`, read as [`Dataset::field_index`] reads it, reads field `fi`.
+    pub fn reads_field(&self, fi: usize, name: &str) -> bool {
+        self.field_index(name) == Some(fi)
+    }
+
+    /// Whether more than one field is named `name` ignoring case: then what is kept by that name
+    /// reads the first of them ([`Dataset::field_index`]), whichever was meant.
+    pub fn has_case_twin(&self, name: &str) -> bool {
+        self.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(name)).nth(1).is_some()
     }
 
     /// Value of `field` for feature `row` (Null when out of range).
@@ -1264,7 +1322,7 @@ impl Dataset {
         for (i, f) in out.features.iter_mut().enumerate() {
             stop_when_asked(i)?;
             if let Some(g) = f.geometry.take() {
-                f.geometry = convert_keeping_missing(&to, &g, &HeldPlaces::default());
+                f.geometry = lonlat_or_left_out(&g, &to);
                 unplaced += usize::from(f.geometry.is_none());
             }
         }
@@ -1603,6 +1661,12 @@ fn edit_into_own(to: &raster::Reprojection, g: &Geometry, held: &HeldPlaces) -> 
         g.for_each_coord(|c| clamped |= c.is_finite() && c.y.abs() > rustgis_geom::MAX_LAT && held.get(c).is_none());
     }
     if clamped { None } else { convert_keeping_missing(to, g, held) }
+}
+
+/// `g` in longitude/latitude by `to`, or `None` when a place of it can't be given there: what
+/// [`Dataset::in_lonlat_leaving_out`] makes of each feature's geometry.
+fn lonlat_or_left_out(g: &Geometry, to: &raster::Reprojection) -> Option<Geometry> {
+    convert_keeping_missing(to, g, &HeldPlaces::default())
 }
 
 /// `g` converted, its missing coordinates (NaN, infinite) kept as they are and a held place

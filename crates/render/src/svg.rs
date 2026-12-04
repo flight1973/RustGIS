@@ -10,7 +10,7 @@ mod vectors;
 
 use std::fmt::Write as _;
 
-use base64::Engine;
+use rustgis_data::capped::Limit;
 use rustgis_map::Map;
 use rustgis_map::layout::{ElementKind, FontFamily, Layout, LineHead, PT_PER_MM, TextAlign, frame_camera};
 
@@ -19,11 +19,28 @@ use crate::layout::{MAX_PIXELS, PageInfo, expand, page_geometry, record_element,
 /// Writes `layout` as an SVG document, pictures drawn at `dpi`, and the elements (id and name)
 /// drawn as pictures because their vectors would pass the budget. Refuses a source changed during drawing.
 pub fn layout_svg(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo) -> Result<(String, Vec<(u32, String)>), String> {
+    layout_svg_within(layout, maps, dpi, info, &Limit::none())
+}
+
+/// [`layout_svg`] for a document held to `limit`, such as a download: what is made of it is held
+/// to that as it is made, element by element, and it is stopped as it passes it, which the limit
+/// then says ([`Limit::passed`]).
+pub fn layout_svg_within(
+    layout: &Layout,
+    maps: &mut [Map],
+    dpi: f64,
+    info: &PageInfo,
+    limit: &Limit,
+) -> Result<(String, Vec<(u32, String)>), String> {
     let _budget = crate::layout::legend_budget();
     let revisions = crate::layout::archive_revisions(layout, maps);
     let mut source_error = None;
-    let result = layout_svg_inner(layout, maps, dpi, info, &mut source_error);
+    let result = layout_svg_inner(layout, maps, dpi, info, limit, &mut source_error);
     crate::layout::finish_legends()?;
+    // A document stopped by its limit fails for that, not for being a page that couldn't be drawn.
+    if limit.passed() {
+        return Err(format!("the file passes the {} bytes it may come to", limit.most()));
+    }
     revisions.finish_revision(
         crate::layout::archive_revisions(layout, maps),
         result,
@@ -36,9 +53,11 @@ fn layout_svg_inner(
     maps: &mut [Map],
     dpi: f64,
     info: &PageInfo,
+    limit: &Limit,
     source_error: &mut Option<String>,
 ) -> Option<(String, Vec<(u32, String)>)> {
     let mut defs = vectors::Defs::default();
+    defs.limit = Some(limit);
     let mut pictured = Vec::new();
     let mut body = elements(layout, maps, dpi, info, &mut defs, &mut pictured, source_error)?;
     let (pw, ph) = (layout.width, layout.height);
@@ -64,8 +83,10 @@ fn layout_svg_inner(
     // The page's colour (#2855), white unless given; its channels alone, opaque as the PNG's.
     let paper = layout.paper.map_or_else(|| "#ffffff".to_string(), |c| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b()));
     let _ = writeln!(s, r##"<rect width="{}" height="{}" fill="{paper}"/>"##, num(pw), num(ph));
+    let end = "</svg>\n";
+    limit.fits(s.len().saturating_add(body.len()).saturating_add(end.len())).ok()?;
     body.insert_str(0, &s);
-    body.push_str("</svg>\n");
+    body.push_str(end);
     Some((body, pictured))
 }
 
@@ -81,7 +102,7 @@ fn elements(
     source_error: &mut Option<String>,
 ) -> Option<String> {
     let ppp = page_geometry(layout, dpi).2 / PT_PER_MM;
-    let env = crate::layout::series_env(layout, maps);
+    let env = crate::layout::drawing_series_env(layout, maps, source_error)?;
     let mut s = String::new();
     // The elements drawn as pictures (past the budget): their places, filled in at the end at
     // the resolution they share.
@@ -89,6 +110,8 @@ fn elements(
     // What the elements kept as vectors come to: held to one page's budget, as a PDF page is.
     let mut written = 0usize;
     for e in layout.elements.iter().filter(|e| e.visible) {
+        // Stopped here, before the next element is drawn, once the document has passed its limit.
+        defs.fits(s.len())?;
         let _ = writeln!(s, r#"<g id="element-{}" inkscape:label="{}" inkscape:groupmode="layer">"#, e.id, esc(&e.name));
         // Its background first, as a shape of its own (#2257): the content drawn as a picture
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
@@ -227,18 +250,21 @@ fn elements(
                     }
                     pictured.push((e.id, e.name.clone()));
                 }
-                s.push_str(&picture_place(e.id));
+                let place = picture_place(e.id);
+                defs.places += place.len();
+                s.push_str(&place);
                 as_pictures.push(e.id);
             }
         }
         s.push_str("</g>\n");
     }
+    defs.fits(s.len())?;
     // The pictures, at the resolution only they share (the elements kept as vectors take none).
     let picture_dpi = picture_dpi(layout, dpi, |e| as_pictures.contains(&e.id));
     for id in as_pictures {
         let mut image_tag = String::new();
         if let Some((image, [ix, iy, iw, ih])) = render_element(layout, id, maps, picture_dpi, (info, &env), source_error)? {
-            let png = image.encode_png().ok()?;
+            let png = defs.picture_base64(&image, s.len())?;
             let _ = writeln!(
                 image_tag,
                 r#"<image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="none" xlink:href="data:image/png;base64,{}"/>"#,
@@ -246,13 +272,15 @@ fn elements(
                 num(iy),
                 num(iw),
                 num(ih),
-                base64::engine::general_purpose::STANDARD.encode(png)
+                png
             );
         }
         let place = picture_place(id);
         if let Some(at) = s.find(&place) {
             s.replace_range(at..at + place.len(), &image_tag);
+            defs.places = defs.places.saturating_sub(place.len());
         }
+        defs.fits(s.len())?;
     }
     Some(s)
 }
@@ -489,6 +517,8 @@ mod tests {
                 show_no_data: false,
                 exclude: vec![],
                 layer_order: Default::default(),
+                column_breaks: Default::default(),
+                one_row: false,
                 columns: 1,
                 labels: Default::default(),
                 color: None,
@@ -497,6 +527,12 @@ mod tests {
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
                 show_counts: Default::default(),
+                subtitle: Default::default(),
+                sizes: Default::default(),
+                patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+                patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                font: Default::default(),
+                font_name: None,
             },
         );
         assert_eq!(picture_dpi(&layout, 600.0, |e| !written_as_svg(e)), 600.0);
@@ -536,6 +572,8 @@ mod tests {
                 show_no_data: false,
                 exclude: vec![],
                 layer_order: Default::default(),
+                column_breaks: Default::default(),
+                one_row: false,
                 columns: 1,
                 labels: Default::default(),
                 color: None,
@@ -544,6 +582,12 @@ mod tests {
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
                 show_counts: Default::default(),
+                subtitle: Default::default(),
+                sizes: Default::default(),
+                patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+                patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                font: Default::default(),
+                font_name: None,
             },
         );
         let info = PageInfo::default();
@@ -563,7 +607,7 @@ mod tests {
         assert!(pm.pixels().iter().any(|p| p.alpha() > 0), "the title still uses the frame context");
         let (mut base, mut maps, _) = page();
         let mut expected = crate::layout::render(&base, &mut maps, 72.0, &info).unwrap();
-        assert!(pm.width() < expected.width() / 2 && pm.height() < expected.height() / 2, "only the surround's bounds are allocated");
+        assert!(pm.width() < expected.width() / 2 && pm.height() < expected.height() / 2, "the picture is cut to the surround's bounds");
         let (image, [x, y, ..]) =
             render_element(&layout, legend, &mut maps, 72.0, (&info, &Default::default()), &mut None).unwrap().unwrap();
         let k = PT_PER_MM * 72.0 / 96.0;
@@ -595,21 +639,176 @@ mod tests {
         assert!(group.contains("data:image/png;base64,"), "the frame as a picture");
     }
 
+    /// An element drawn as a picture keeps what it draws outside its box (#3673): a north arrow
+    /// turned with its map, a halo behind labels, a frame's border.
+    #[test]
+    fn an_element_picture_keeps_what_it_draws_outside_its_box() {
+        let halo = serde_json::json!({"on": true, "width": 10, "color": [255, 0, 255, 255]});
+        let arrow = |halo: &serde_json::Value| serde_json::json!({"NorthArrow": {"frame": 1, "halo": halo}});
+        let bar = |halo: &serde_json::Value| serde_json::json!({"ScaleBar": {"frame": 1, "halo": halo}});
+        let none = serde_json::json!({"on": false});
+        let (tall, wide) = ((60.0, 30.0, 16.0, 24.0), (20.0, 40.0, 60.0, 12.0));
+        let cases = [
+            ("north arrow", 0.0, tall, arrow(&none)),
+            ("north arrow, map at 90", 90.0, tall, arrow(&none)),
+            ("north arrow, map at 45", 45.0, tall, arrow(&none)),
+            ("north arrow, map at 225", 225.0, wide, arrow(&none)),
+            ("north arrow with a halo", 0.0, tall, arrow(&halo)),
+            ("north arrow with a halo, map at 135", 135.0, tall, arrow(&halo)),
+            ("scale bar", 0.0, wide, bar(&none)),
+            ("scale bar with a halo", 0.0, wide, bar(&halo)),
+            ("north arrow at the page's corner", 90.0, (0.0, 0.0, 16.0, 24.0), arrow(&halo)),
+            (
+                "frame with a wide border",
+                0.0,
+                wide,
+                serde_json::json!({"MapFrame": {
+                    "map": "Map", "center": {"x": 0, "y": 0}, "scale": 100000000, "border_width": 4.0
+                }}),
+            ),
+            (
+                "frame with a sharp corner",
+                0.0,
+                (20.0, 30.0, 40.0, 24.0),
+                serde_json::json!({"MapFrame": {
+                    "map": "Map", "center": {"x": 0, "y": 0}, "scale": 100000000, "border_width": 4.0,
+                    "shape": {"Polygon": [[0.0, 0.0], [1.0, 0.5], [0.0, 1.0]]}
+                }}),
+            ),
+            (
+                "scale bar, large letters in a low box",
+                0.0,
+                (20.0, 40.0, 60.0, 8.0),
+                serde_json::json!({"ScaleBar": {"frame": 1, "text_size": 40.0}}),
+            ),
+            ("scale bar in a narrow box", 0.0, (40.0, 40.0, 12.0, 12.0), serde_json::json!({"ScaleBar": {"frame": 1, "text_size": 20.0}})),
+            (
+                "legend title wider than its box",
+                0.0,
+                (40.0, 20.0, 10.0, 30.0),
+                serde_json::json!({"Legend": {"frame": 1, "title": "A very long legend title here", "text_size": 20.0}}),
+            ),
+            (
+                "legend in a low box",
+                0.0,
+                (20.0, 40.0, 40.0, 3.0),
+                serde_json::json!({"Legend": {"frame": 1, "title": "Legend", "text_size": 30.0}}),
+            ),
+            ("colorbar in a tiny box", 0.0, (40.0, 30.0, 4.0, 4.0), serde_json::json!({"Colorbar": {"frame": 1}})),
+            ("legend", 0.0, tall, serde_json::json!({"Legend": {"frame": 1, "title": "Legend"}})),
+            ("colorbar", 0.0, tall, serde_json::json!({"Colorbar": {"frame": 1}})),
+            ("picture", 0.0, tall, serde_json::json!({"Picture": {"image": ""}})),
+        ];
+        let info = PageInfo::default();
+        let k = PT_PER_MM * 72.0 / 96.0;
+        let mut leaks = Vec::new();
+        for (what, turn, rect, kind) in cases {
+            let (mut layout, mut maps, frame) = page();
+            let map = layout.element_mut(frame).unwrap();
+            map.visible = false;
+            if let ElementKind::MapFrame { bearing, .. } = &mut map.kind {
+                *bearing = turn;
+            }
+            let id = layout.add(what, rect, serde_json::from_value(kind).unwrap());
+            let full = crate::layout::render(&layout, &mut maps, 72.0, &info).unwrap();
+            let (pm, [x, y, ..]) = render_element(&layout, id, &mut maps, 72.0, (&info, &Default::default()), &mut None).unwrap().unwrap();
+            assert!(x >= 0.0 && y >= 0.0, "{what}: placed on the page");
+            let (x0, y0) = ((x * k).round() as u32, (y * k).round() as u32);
+            assert!(x0 + pm.width() <= full.width() && y0 + pm.height() <= full.height(), "{what}: within the page");
+            let lost = (0..full.height())
+                .flat_map(|py| (0..full.width()).map(move |px| (px, py)))
+                .filter(|&(px, py)| {
+                    let p = full.pixel(px, py).unwrap();
+                    let inked = p.red() < 250 || p.green() < 250 || p.blue() < 250;
+                    inked && !((x0..x0 + pm.width()).contains(&px) && (y0..y0 + pm.height()).contains(&py))
+                })
+                .count();
+            if lost > 0 {
+                leaks.push((what, lost));
+            }
+        }
+        assert!(leaks.is_empty(), "inked pixels outside the element's picture: {leaks:?}");
+    }
+
+    /// Ink further from its box than the margin a picture is first drawn with is kept too (#3673),
+    /// also where nothing joins it to the rest: a compass's `N` over a tall box turned with its map
+    /// stands clear of the rose.
+    #[test]
+    fn a_picture_keeps_ink_far_from_its_box() {
+        use rustgis_map::layout::ArrowStyle;
+        for (style, rect) in [(ArrowStyle::Classic, (149.0, 30.0, 2.0, 240.0)), (ArrowStyle::Compass, (140.0, 30.0, 20.0, 240.0))] {
+            let (mut layout, mut maps, frame) = page();
+            layout.width = 300.0;
+            layout.height = 300.0;
+            let map = layout.element_mut(frame).unwrap();
+            map.visible = false;
+            if let ElementKind::MapFrame { bearing, .. } = &mut map.kind {
+                *bearing = 90.0;
+            }
+            let mut arrow = ElementKind::north_arrow(frame);
+            if let ElementKind::NorthArrow { style: s, .. } = &mut arrow {
+                *s = style;
+            }
+            // 240 mm tall, turned: it reaches some 110 mm either side of its box.
+            let id = layout.add("N", rect, arrow);
+            let info = PageInfo::default();
+            let full = crate::layout::render(&layout, &mut maps, 36.0, &info).unwrap();
+            let (pm, [x, ..]) = render_element(&layout, id, &mut maps, 36.0, (&info, &Default::default()), &mut None).unwrap().unwrap();
+            let k = PT_PER_MM * 36.0 / 96.0;
+            let x0 = (x * k).round() as u32;
+            let inked: Vec<u32> = (0..full.height())
+                .flat_map(|py| (0..full.width()).map(move |px| (px, py)))
+                .filter(|&(px, py)| full.pixel(px, py).is_some_and(|p| p.red() < 250))
+                .map(|(px, _)| px)
+                .collect();
+            let (first, last) = (*inked.iter().min().unwrap(), *inked.iter().max().unwrap());
+            assert!(f64::from(first) / k < rect.0 - 50.0, "{style:?}: past the margin: {}", f64::from(first) / k);
+            assert!(x0 <= first && last < x0 + pm.width(), "{style:?}: {x0}+{} holds {first}..={last}", pm.width());
+        }
+    }
+
+    /// The margin a picture is drawn with doubles while ink reaches into its outer half, up to the
+    /// page: ink a little past it never takes a canvas the size of the page (#3673).
+    #[test]
+    fn a_pictures_margin_grows_with_its_ink() {
+        use tiny_skia::IntRect;
+        let own = IntRect::from_xywh(1000, 1000, 10, 10).unwrap();
+        // The widths of the areas drawn, and the ink's, for ink reaching `past` the box's right side.
+        let drawn = |past: i32| {
+            let mut widths = Vec::new();
+            let ((), area, ink) = crate::layout::with_room(own, (10_000, 10_000), 100, |area| {
+                widths.push(area.width());
+                let right = (own.right() + past).min(area.right());
+                Some(((), IntRect::from_ltrb(own.left(), own.top(), right, own.bottom())?))
+            })
+            .unwrap();
+            assert!(area.left() <= ink.left() && ink.right() <= area.right(), "{area:?} {ink:?}");
+            (widths, ink.width())
+        };
+        assert_eq!(drawn(0), (vec![210], 10));
+        assert_eq!(drawn(150), (vec![210, 410, 810], 160));
+        // To the page's edge, and no further.
+        let (widths, ink) = drawn(20_000);
+        assert_eq!((widths.last(), ink), (Some(&10_000), 9_000));
+    }
+
     #[test]
     fn cropped_images_use_their_actual_pixel_bounds() {
         let (mut layout, mut maps, _) = page();
-        let id = layout.add("Picture", (-5.3, 70.2, 20.7, 20.0), ElementKind::Picture { image: String::new() });
+        let id = layout.add("Picture", (-5.3, 70.2, 20.7, 20.0), ElementKind::Picture { image: String::new(), source: None });
         let info = PageInfo::default();
         let (pm, bounds) = render_element(&layout, id, &mut maps, 36.0, (&info, &Default::default()), &mut None).unwrap().unwrap();
         let [x, y, w, h] = bounds;
         let k = PT_PER_MM * 36.0 / 96.0;
         assert_eq!(x, 0.0);
-        assert!((y * k - (70.2 * k).floor()).abs() < 1e-9);
+        // From the pixel above its box's top one, which the placeholder's edge line reaches (#3673).
+        let top = (70.2 * k).floor();
+        assert!((y * k - (top - 1.0)).abs() < 1e-9, "{}", y * k);
         assert!((w * k - f64::from(pm.width())).abs() < 1e-9);
         assert!((h * k - f64::from(pm.height())).abs() < 1e-9);
         let (svg, _) = layout_svg(&layout, &mut maps, 36.0, &info).unwrap();
-        // Placed at its pixel bounds, as its picture would be.
-        assert!(svg.contains(&format!(r#"<g transform="translate({} {}) scale("#, num(x), num(y))), "{svg}");
+        // Kept as vectors, placed at its box's pixel bounds: a recording cuts nothing at them.
+        assert!(svg.contains(&format!(r#"<g transform="translate({} {}) scale("#, num(x), num(top / k))), "{svg}");
         layout.element_mut(id).unwrap().x = 110.0;
         assert!(render_element(&layout, id, &mut maps, 36.0, (&info, &Default::default()), &mut None).unwrap().is_none());
         assert!(layout_svg(&layout, &mut maps, 36.0, &info).is_ok(), "an off-page image is harmless");
@@ -625,6 +824,76 @@ mod tests {
         source.path = Some(dir.path().join("missing.shp").display().to_string());
         maps[0].layers[0].source = Some(source);
         assert!(layout_svg(&layout, &mut maps, 72.0, &PageInfo::default()).is_err());
+    }
+
+    /// A document held to a limit is stopped as it passes it, before what follows is drawn: here
+    /// a frame that can't be drawn, which an export that gets to it fails at.
+    #[test]
+    fn an_svg_past_its_limit_is_stopped_before_the_rest_is_drawn() {
+        use rustgis_data::{Dataset, GeometryType};
+        let (mut layout, mut maps, frame) = page();
+        let words =
+            serde_json::from_value(serde_json::json!({"Text": {"text": "word ".repeat(400), "size": 12.0, "color": [0, 0, 0, 255]}}))
+                .unwrap();
+        layout.add("Words", (0.0, 0.0, 100.0, 20.0), words);
+        // The text goes first, then the frame.
+        let at = layout.elements.iter().position(|e| e.id == frame).unwrap();
+        let moved = layout.elements.remove(at);
+        layout.elements.push(moved);
+        maps[0].add_dataset(Dataset::new("Missing", GeometryType::Point, vec![]));
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = rustgis_map::source::SourceLayer::default();
+        source.path = Some(dir.path().join("missing.shp").display().to_string());
+        maps[0].layers[0].source = Some(source);
+        let info = PageInfo::default();
+        let limit = Limit::new(1000);
+        let refused = layout_svg_within(&layout, &mut maps, 72.0, &info, &limit);
+        assert!(refused.is_err() && limit.passed(), "{refused:?}");
+        let limit = Limit::new(1 << 20);
+        assert!(layout_svg_within(&layout, &mut maps, 72.0, &info, &limit).is_err() && !limit.passed());
+    }
+
+    /// The places kept for pictures until they are drawn aren't the document's: elements off the
+    /// page, which leave nothing there, don't count against its limit.
+    #[test]
+    fn an_svgs_places_for_pictures_dont_count_against_its_limit() {
+        let (mut layout, mut maps, frame) = page();
+        for _ in 0..1000 {
+            let bar = serde_json::from_value(serde_json::json!({"ScaleBar": {"frame": frame}})).unwrap();
+            layout.add("Off", (-500.0, -500.0, 60.0, 10.0), bar);
+        }
+        // After them, vectors on the page, checked against the limit item by item.
+        let bar = serde_json::from_value(serde_json::json!({"ScaleBar": {"frame": frame}})).unwrap();
+        layout.add("On", (5.0, 60.0, 60.0, 10.0), bar);
+        let info = PageInfo::default();
+        let whole = layout_svg(&layout, &mut maps, 72.0, &info).unwrap();
+        assert_eq!(layout_svg_within(&layout, &mut maps, 72.0, &info, &Limit::new(whole.0.len())).unwrap(), whole);
+    }
+
+    /// A document held to a limit fits one of its own size and no less: text, a recorded
+    /// element's vectors, and a frame drawn as a picture.
+    #[test]
+    fn an_svg_is_held_to_its_limit() {
+        use crate::vector::TEST_MAX_COST;
+        for cost in [None, Some(20_000)] {
+            let (mut layout, mut maps, frame) = page();
+            let words =
+                serde_json::from_value(serde_json::json!({"Text": {"text": "Words", "size": 12.0, "color": [0, 0, 0, 255]}})).unwrap();
+            layout.add("Words", (0.0, 0.0, 100.0, 20.0), words);
+            let bar = serde_json::from_value(serde_json::json!({"ScaleBar": {"frame": frame}})).unwrap();
+            layout.add("Scale", (5.0, 60.0, 60.0, 10.0), bar);
+            let info = PageInfo::default();
+            TEST_MAX_COST.with(|l| l.set(cost));
+            let mut within = |limit: &Limit| layout_svg_within(&layout, &mut maps, 72.0, &info, limit);
+            let whole = within(&Limit::new(1 << 24)).unwrap();
+            let fits = within(&Limit::new(whole.0.len()));
+            let limit = Limit::new(whole.0.len() - 1);
+            let over = within(&limit);
+            TEST_MAX_COST.with(|l| l.set(None));
+            assert!(cost.is_none() || whole.0.contains("data:image/png;base64,"), "a frame as a picture");
+            assert_eq!(fits.unwrap(), whole, "{cost:?}");
+            assert!(over.is_err() && limit.passed(), "{cost:?}");
+        }
     }
 
     #[test]
@@ -942,6 +1211,70 @@ mod tests {
         }
         let mut wrong = crate::layout::pin_mismatches("SVG", &svg, &PINNED_LEGEND_SVG);
         wrong.extend(crate::layout::pin_mismatches("PDF", &pdf, &PINNED_LEGEND_PDF));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// How [`pictures_export_as_before`]'s pages were written as SVG and as a vector PDF before
+    /// pictures remembered their file, in the built-in face: each page of
+    /// [`crate::layout::picture_pin_pages`] in turn.
+    #[cfg(not(target_arch = "wasm32"))]
+    const PINNED_PICTURE_SVG: [u64; 11] = [
+        0x4942_1842_02a6_e13c, // 1: the PNG in a wider box
+        0xa7c0_17e7_a596_aa3d, // 2: the PNG in a taller box
+        0x41f7_fd60_cf87_2ee9, // 3: the JPEG
+        0xfc56_9f71_2ee2_878b, // 4: an empty image, a grey box with its word
+        0xfc56_9f71_2ee2_878b, // 5: not an image (page 4's: the same grey box in the same box)
+        0xfc56_9f71_2ee2_878b, // 6: declared too large (page 4's, as page 5)
+        0x472a_6b1c_6e32_0e7e, // 7: an empty image in a box smaller than its word
+        0xc1f2_7486_0200_c97e, // 8: the PNG on a background
+        0x067f_181a_d41a_c8ad, // 9: a hidden empty picture beside the PNG
+        0xf235_0cfd_309c_1f51, // 10: the PNG across the page's right edge
+        0x104a_db18_31a6_159a, // 11: the PNG in a box about two pixels by one
+    ];
+    #[cfg(not(target_arch = "wasm32"))]
+    const PINNED_PICTURE_PDF: [u64; 11] = [
+        0x200d_c9c7_cd54_9cbd, // 1: the PNG in a wider box
+        0xe045_9691_934f_1fe9, // 2: the PNG in a taller box
+        0xdcea_057d_62df_50cf, // 3: the JPEG
+        0x0eb3_c651_f3e1_54ba, // 4: an empty image, a grey box with its word
+        0x0eb3_c651_f3e1_54ba, // 5: not an image (page 4's: the same grey box in the same box)
+        0x0eb3_c651_f3e1_54ba, // 6: declared too large (page 4's, as page 5)
+        0xea75_a4d8_57fc_3e36, // 7: an empty image in a box smaller than its word
+        0x1879_7c0e_152d_9db0, // 8: the PNG on a background
+        0x043b_262a_8f1a_11a8, // 9: a hidden empty picture beside the PNG
+        0xf03a_ae65_baa2_25d1, // 10: the PNG across the page's right edge
+        0x31f9_97d3_9884_916c, // 11: the PNG in a box about two pixels by one
+    ];
+
+    /// A picture's SVG (at 72 dpi, its pictures drawn at that resolution) and vector PDF (at 150
+    /// dpi) are byte for byte main's, page by page: eleven pages each. In a process of its own,
+    /// told to use the built-in face before any text.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pictures_export_as_before() {
+        if std::env::var_os("RUSTGIS_PICTURE_EXPORT_PIN_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "svg::tests::pictures_export_as_before", "--nocapture"])
+                .env("RUSTGIS_PICTURE_EXPORT_PIN_CHILD", "1")
+                .env("RUSTGIS_BUILTIN_FONTS", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the test didn't run in the child process");
+            return;
+        }
+        let info = PageInfo::default();
+        let (mut svg, mut pdf) = (Vec::new(), Vec::new());
+        for (i, (l, mut maps)) in crate::layout::picture_pin_pages().into_iter().enumerate() {
+            let page = format!("page {}", i + 1);
+            let written = layout_svg(&l, &mut maps, 72.0, &info).unwrap().0.into_bytes();
+            svg.push((page.clone(), fnv(&written)));
+            let (drawing, _) = crate::layout::render_drawing(&l, &mut maps, 150.0, &info).unwrap();
+            let bytes = crate::pdf::write(&[crate::pdf::Page::drawing(drawing, l.width, l.height)], "Pictures");
+            pdf.push((page, fnv(&bytes)));
+        }
+        let mut wrong = crate::layout::pin_mismatches("SVG", &svg, &PINNED_PICTURE_SVG);
+        wrong.extend(crate::layout::pin_mismatches("PDF", &pdf, &PINNED_PICTURE_PDF));
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

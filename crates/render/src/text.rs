@@ -961,26 +961,17 @@ fn draw_upright(pm: &mut Canvas, l: &PlacedLabel, ppp: f32, ink: Ink) {
                 let r = (halo_reach(width) * 1.33 * ppp).min(MAX_HALO_PX);
                 // Its reach, and room for a slant's overhang (the lines' rows already hold the
                 // letters' height).
-                let (pad, x0, x1) = (
-                    r + 0.4 * px + 2.0,
+                let bounds = [
                     placed.iter().map(|p| p.1).fold(f32::MAX, f32::min),
+                    top - line_h,
                     placed.iter().map(|p| p.1 + p.2).fold(f32::MIN, f32::max),
-                );
-                let (y0, y1) = (top - line_h, top + n as f32 * line_h);
-                // Only what can show: the picture's part of it, and its halo's reach beyond.
-                let (pw, ph) = (pm.width() as f32, pm.height() as f32);
-                let (x0, y0) = ((x0 - pad).max(-pad).floor(), (y0 - pad).max(-pad).floor());
-                let (x1, y1) = ((x1 + pad).min(pw + pad).ceil(), (y1 + pad).min(ph + pad).ceil());
-                // (None at all for a halo no wider than nothing.)
-                if let Some(mut mask) = (r > 0.0 && x1 > x0 && y1 > y0).then(|| Canvas::new((x1 - x0) as u32, (y1 - y0) as u32)).flatten() {
+                    top + n as f32 * line_h,
+                ];
+                spread_halo(pm, bounds, px, r, h, |mask, offset| {
                     for line in &placed {
-                        put(&mut mask, line, Rgba::rgb(0, 0, 0), (-x0, -y0));
+                        put(mask, line, Rgba::rgb(0, 0, 0), offset);
                     }
-                    let (w, cover) = (mask.width() as usize, spread(mask.pixmap(), r));
-                    for (i, c) in cover.into_iter().enumerate() {
-                        blend(pm.pixels(), x0 as i32 + (i % w) as i32, y0 as i32 + (i / w) as i32, h, c);
-                    }
-                }
+                });
             }
             None => {
                 let r = 1.2 * ppp;
@@ -1089,7 +1080,8 @@ impl Edt {
             return &self.out;
         }
         let (v, z) = (&mut self.v, &mut self.z);
-        let at = |p: usize| f[p] + (p * p) as f64;
+        // Squared in f64: `p * p` in usize overflows past 65,536 on 32-bit targets (the browser).
+        let at = |p: usize| f.get(p).copied().unwrap_or(f64::INFINITY) + (p as f64) * (p as f64);
         let mut k = 0;
         z[0] = f64::NEG_INFINITY;
         for q in 1..n {
@@ -1112,7 +1104,7 @@ impl Edt {
             }
             let p = v[k];
             let dq = q as f64 - p as f64;
-            *out = dq * dq + f[p];
+            *out = dq * dq + f.get(p).copied().unwrap_or(f64::INFINITY);
         }
         &self.out
     }
@@ -1255,6 +1247,47 @@ fn keep_glyphs(
     }
 }
 
+/// Paints `color` over the letters `draw` puts on a mask, spread `r` pixels all round, in one
+/// coat: `draw` is given the offset to draw them at, and `bounds` (left, top, right, bottom) holds
+/// them, `px` pixels tall.
+fn spread_halo(pm: &mut Canvas, bounds: [f32; 4], px: f32, r: f32, color: Rgba, draw: impl FnOnce(&mut Canvas, (f32, f32))) {
+    // Their reach, and room for a slant's overhang (the bounds already hold the letters' height).
+    let pad = r + 0.4 * px + 2.0;
+    let [x0, y0, x1, y1] = bounds;
+    // Only what can show: the picture's part of it, and its halo's reach beyond.
+    let (pw, ph) = (pm.width() as f32, pm.height() as f32);
+    let (x0, y0) = ((x0 - pad).max(-pad).floor(), (y0 - pad).max(-pad).floor());
+    let (x1, y1) = ((x1 + pad).min(pw + pad).ceil(), (y1 + pad).min(ph + pad).ceil());
+    // (None at all for a halo no wider than nothing.)
+    if let Some(mut mask) = (r > 0.0 && x1 > x0 && y1 > y0).then(|| Canvas::new((x1 - x0) as u32, (y1 - y0) as u32)).flatten() {
+        draw(&mut mask, (-x0, -y0));
+        let (w, cover) = (mask.width() as usize, spread(mask.pixmap(), r));
+        for (i, c) in cover.into_iter().enumerate() {
+            blend(pm.pixels(), x0 as i32 + (i % w) as i32, y0 as i32 + (i / w) as i32, color, c);
+        }
+    }
+}
+
+/// The halo [`styled_at`] is drawn over, for a layout element's text (#3633): `color` reaching
+/// `width` points beyond the letters, `ppp` pixels a logical point (a point is 1.33); kept as text on a recording, as a
+/// label's is.
+pub fn styled_halo_at(pm: &mut Canvas, text: &str, left: f32, cy: f32, px: f32, face: Face, (color, width): (Rgba, f64), ppp: f32) {
+    let r = (halo_reach(width as f32) * 1.33 * ppp).min(MAX_HALO_PX);
+    if !(left.is_finite() && cy.is_finite() && px.is_finite() && r > 0.0) || px <= 0.0 {
+        return;
+    }
+    if pm.is_recording() {
+        if !pm.overflowed() {
+            keep_halo(pm, r, color, |c, color| styled_at(c, text, left, cy, px, color, face, 0.0));
+        }
+        return;
+    }
+    let bounds = [left, cy - px, left + measure_in(text, px / 1.33, face), cy + px];
+    spread_halo(pm, bounds, px, r, color, |mask, (dx, dy)| {
+        styled_at(mask, text, left + dx, cy + dy, px, Rgba::rgb(0, 0, 0), face, 0.0);
+    });
+}
+
 /// Keeps a halo `r` pixels wide in `color` round the text `draw` sets (given the colour to set it
 /// in): a copy of its glyphs, filled and stroked twice `r` wide, rounded (#1815), opaque in a
 /// group at the colour's alpha, so a see-through halo is one coat where glyphs overlap.
@@ -1310,6 +1343,28 @@ mod spread_tests {
         assert!(spread(&Pixmap::new(9, 7).unwrap(), 3.0).iter().all(|&c| c == 0.0));
         let line = mask(32, 1);
         assert_eq!(spread(&line, 2.0).len(), 32);
+    }
+
+    /// A row longer than 65,536 pixels, whose last positions square past 32 bits, gives each
+    /// pixel its least squared distance to the seeds, as reading every seed directly does. On a
+    /// 64-bit host this checks the arithmetic only; the overflow it guards against is wasm32's
+    /// (`u32` squares past 65,535 overflow there, as `checked_mul` shows below).
+    #[test]
+    fn the_distance_transform_takes_rows_past_65536_pixels() {
+        let n = 70_000;
+        let seeds = [3usize, 40_000, 65_600, 69_998];
+        // Far from every seed, as `spread` marks the pixels the letters don't cover.
+        let mut f = vec![1e20; n];
+        for &p in &seeds {
+            f[p] = 0.0;
+        }
+        assert_eq!(65_536u32.checked_mul(65_536), None);
+        let mut edt = Edt::default();
+        let out = edt.run(&f).to_vec();
+        for q in (0..n).step_by(997).chain([65_535, 65_536, 65_537, n - 1]) {
+            let direct = seeds.iter().map(|&p| (q as f64 - p as f64).powi(2)).fold(f64::INFINITY, f64::min);
+            assert_eq!(out[q], direct, "q {q}");
+        }
     }
 
     /// A halo grown far past what a map needs is drawn at most MAX_HALO_PX wide: a pixel past that

@@ -14,13 +14,15 @@ brought back into the project it came from.
 
 ## The touch interface
 
-A phone opens in the touch interface: the map, with a bar of four large buttons under it.
+A phone opens in the touch interface: the map, with a **Layers** button at its top-right corner
+and a bar of large buttons under it.
 
 | Button | What it does |
 | --- | --- |
-| **Layers** | Shows and hides layers, zooms to one, makes one the active layer, and switches between the project's maps and layouts |
+| **Layers** (on the map) | Shows and hides layers, zooms to one, makes one the active layer, and switches between the project's maps and layouts |
 | **Add Data** | Opens files with the system's picker (Android's Files, iOS's document picker) |
 | **Capture** | Adds and edits features at the cross in the middle of the map |
+| **Assistant** | The [AI Assistant](assistant.md#on-a-phone), once it is set up |
 | **More** | Full Extent, Undo and Redo, the project, the position, tracks and the rest |
 
 Each button opens a sheet that rises over the map. To close it, tap its **×**, swipe down on its
@@ -103,11 +105,13 @@ The form has a field for each of the layer's attributes, and follows the layer's
 - A date field has a calendar button, with **Today** and, for a date and time, **Now**. Both are
   in UTC.
 
-While you type in a field, the sheet stays above the soft keyboard. On Android, tapping a text or
-number field opens Android's own text box above the keyboard, so paste, suggestions, glide typing
-and dictation work there. The form shows the value as you type. **Done**, the keyboard's Done key,
-Back or a tap outside the box closes it. Text copied in RustGIS goes on Android's clipboard too,
-where other apps can paste it.
+While you type in a field, the sheet stays above the soft keyboard. Tapping a text or number field
+opens the phone's own text box above the keyboard (Android's, or iOS's on an iPhone or iPad), so
+paste, suggestions, glide typing and dictation work there. The form shows the value as you type.
+**Done**, the keyboard's Done key (Return on an iPhone, where the box has one line), Android's Back
+or a tap outside the box closes it, as turning an iPhone does: what you typed is kept, and a tap
+opens the box again. Text copied in RustGIS goes on Android's clipboard too, where other apps can
+paste it.
 
 ### Photos
 
@@ -209,13 +213,14 @@ marked as sent in that folder: a package comes back once, so opening it again, e
 keeps no copy and says so; make a new one for more edits. If the return file is lost after **Send
 Field Package**, sending again goes back as a whole map, which the computer may refuse once another
 package of the area has come back, so keep the return file until the computer has it. The copy of a
-package opened but never sent stays in that folder until it is removed by hand. **Send Field Package** compares the map with that copy and sends
-the list of changes with the map. A package opened on a device that doesn't keep its rows (the
-browser, or a field project copied to another device) goes back as a whole map, and the phone says
-so: Bring Back then compares the map with the area as it was last synced, and refuses it if the area
-has been brought back or synced since the package was made. A package made before packages carried
-that return check has none: it comes back with a notice, and can undo or repeat what came home
-since.
+package opened but never sent stays in that folder until it is removed by hand.
+
+**Send Field Package** compares the map with that copy and sends the list of changes with the map. A
+package opened on a device that doesn't keep its rows (the browser, or a field project copied to
+another device) goes back as a whole map, and the phone says so: Bring Back then compares the map
+with the area as it was last synced, and refuses it if the area has been brought back or synced
+since the package was made. A package made before packages carried that return check has none: it
+comes back with a notice, and can undo or repeat what came home since.
 
 Where a change meets one made on the computer since the package was made:
 
@@ -234,12 +239,19 @@ Where a change meets one made on the computer since the package was made:
   given in longitude/latitude (one far past where that system reaches) stays as stored when it
   lies outside the area when the area is synced (**Sync**, or a package that goes back as a whole
   map); one the area holds can't be compared with the phone's, and the sync is refused, naming it.
-  Send Field Package can't list the changes of a layer holding such a feature the package gave:
-  the package goes back as a whole map, and the phone says why, naming it. Bring Back of a list of changes refuses
-  only for such a feature that the list changes, naming it: one of the computer's features that
-  the list edits or deletes, or one of the package's features that it adds or edits. The others
-  stay as stored. A change that would keep among the conflicts a version with such a place
-  refuses it too, naming the feature, as conflicts are kept in longitude/latitude.
+  Send Field Package lists the changes of a layer held in its own system in that system, so such
+  a feature comes back exactly as the phone holds it, while the computer's layer is still held in
+  the same system. A layer the computer has put in another system since (Define Projection) is
+  brought back through longitude/latitude: Bring Back then refuses only for such a feature that
+  the list changes, naming it: one of the computer's features that the list edits or deletes, or
+  one of the package's features that it adds or edits. The others stay as stored. A change that
+  would keep among the conflicts a version with such a place refuses it too, naming the feature,
+  as conflicts are kept in longitude/latitude.
+- A list of changes with a layer in its own system is version 2, which RustGIS reads from v0.9.0
+  on. A computer on an older release refuses it as made by a newer RustGIS: update it, then Bring
+  Back again. A package of layers all in longitude/latitude sends version 1, which every release
+  reads. A package opened on a phone with v0.9.0 or older keeps its copy in longitude/latitude, so a
+  feature with no place there makes it go back as a whole map, as before, naming it.
 
 Each of these keeps the version that lost on the offline area: the computer's values and shape
 the phone's replaced, the phone's edits to a feature deleted on the computer, the computer's feature

@@ -29,7 +29,7 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "list_layers",
-            description: "Everything about the open project in one call: its path and unsaved changes, the view (centre, lon/lat extent, scale, projection), the active layer, its layers in table-of-contents order, top first (id, name, group, type, source, lon/lat extent, feature count, selection, definition query, renderer, labels, fields, visibility), its web tile layers (XYZ, WMS, vector tiles; index 0 on top, each with the layer it's drawn over, changed with map.setTiles), basemap, tables and layouts with their map frames.",
+            description: "Everything about the open project in one call: its path and unsaved changes, the view (centre, lon/lat extent, scale, projection), the active layer, its layers in table-of-contents order, top first (id, name, group, type, source, lon/lat extent and feature count (the whole table's, whatever its definition query), selection, definition query (with it, shown and shownExtent: the feature count and extent the map draws; for a layer read in place shown counts only the features loaded, shownOf \"loaded\", and shownExtent stays the source's whole extent), renderer, labels, fields, visibility), its web tile layers (XYZ, WMS, vector tiles; index 0 on top, each with the layer it's drawn over, changed with map.setTiles), basemap, tables and layouts with their map frames.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -112,8 +112,17 @@ pub fn defs() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
+            name: "run",
+            description: "Run several RustGIS commands in one call, as one undo step (none when its lines only read the project, moved the view, exported, left a request, or ran a command that reports it changed nothing, such as a move to where the layers already are; a line that sets a value to the one it has still counts): a script with one `command-id {json}` per line (# starts a comment), e.g. `map.basemap {\"name\": \"ocean\"}`. A failing line stops the script, nothing it did to the project is kept (a file an earlier line wrote stays written), and the error names the line. Returns {success, result (the last command's), lines, layersAdded, notices, losses ({code, kind, text, action} for each notice that reports lost data with a loss code), error, duration_s}. Each line follows the same rules as run_command.",
+            schema: json!({
+                "type": "object",
+                "properties": {"script": {"type": "string", "description": "One command per line: id {json}"}},
+                "required": ["script"]
+            }),
+        },
+        ToolDef {
             name: "read_features",
-            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row; a layer's for select.rows) and a layer's location (_lon, _lat).",
+            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name> (field:field:<name> where that is a field's name too).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -189,7 +198,7 @@ pub fn policy_call(call: &ToolCall) -> Result<Option<Call>, String> {
         "run_tool" => Some(Call::tool(&str_arg(&call.args, "tool").ok_or("tool is required")?, params_arg(&call.args)?)),
         "run" => Some(Call::script(call.args.get("script").and_then(Value::as_str).ok_or("script is required")?)),
         "snapshot" | "view_map" => {
-            let files = call.name == "snapshot" && call.args.get("save_path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty());
+            let files = call.name == "snapshot" && rustgis_engine::policy::snapshot_save_path(&call.args).is_some();
             let effects = if files {
                 rustgis_engine::policy::Effects::NONE.with(rustgis_engine::policy::Effect::Files)
             } else {
@@ -500,20 +509,32 @@ impl From<&str> for Failure {
 
 /// Adapter-owned presentation state for one already-admitted archive command. Execution
 /// authority stays in the engine's ReadAhead/Read, never in this result formatter.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CommandCompletion {
     before: Vec<(String, Vec<u32>)>,
     said: Said,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl CommandCompletion {
     pub(crate) fn capture(s: &Session) -> Self {
         Self { before: layer_snap(s), said: Said::now(s) }
     }
+    /// Retains preparation notices before a wait; unrelated notices during the wait are excluded.
+    pub(crate) fn prepared(&mut self, s: &Session) {
+        self.said.earlier_notices = self.said.notices(s);
+        self.said.earlier_losses = losses_since(s, &self.said);
+    }
+    pub(crate) fn resume(&mut self, s: &Session) {
+        self.before = layer_snap(s);
+        self.said.mark = s.notice_mark();
+        self.said.given = s.losses_given().to_vec();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish(self, s: &mut Session, result: Result<Value, String>) -> Result<String, String> {
+        self.finish_with_budget(s, result, DEFAULT_OUTPUT_TOKENS)
+    }
+    pub(crate) fn finish_with_budget(self, s: &mut Session, result: Result<Value, String>, tokens: usize) -> Result<String, String> {
         result
-            .map(|value| command_result(s, value, &self.before, &self.said, DEFAULT_OUTPUT_TOKENS))
-            .map_err(|e| error_with_notices(e, s, &self.said, DEFAULT_OUTPUT_TOKENS))
+            .map(|value| command_result(s, value, &self.before, &self.said, tokens))
+            .map_err(|e| error_with_notices(e, s, &self.said, tokens))
     }
 }
 
@@ -640,7 +661,7 @@ fn public_metadata(value: Value, depth: usize, withheld: &mut Withheld) -> Value
 fn command_result(s: &mut Session, value: Value, before: &[(String, Vec<u32>)], said: &Said, tokens: usize) -> String {
     let mut withheld = Withheld::default();
     let value = public_addresses(value, 0, &mut withheld);
-    let value = with_notices(with_new_layers(value, s, before), s, said.mark);
+    let value = with_notice_text(with_new_layers(value, s, before), said.notices(s).into_iter().map(public_text).collect());
     // Added after cleaning: its keys and codes are fixed, and its text was cleaned on its own.
     let losses = losses_since(s, said);
     finish_with_losses(s, value, losses, tokens, withheld, false)
@@ -872,6 +893,10 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
 /// were added, a file's warnings), which the status bar shows in the app.
 fn with_notices(r: Value, s: &Session, mark: u64) -> Value {
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| public_text(n.text.clone())).collect();
+    with_notice_text(r, said)
+}
+
+fn with_notice_text(r: Value, said: Vec<String>) -> Value {
     if said.is_empty() {
         return r;
     }
@@ -888,11 +913,18 @@ fn with_notices(r: Value, s: &Session, mark: u64) -> Value {
 struct Said {
     mark: u64,
     given: Vec<(rustgis_engine::data::loss::LossCode, u64)>,
+    earlier_notices: Vec<String>,
+    earlier_losses: Vec<Value>,
 }
 
 impl Said {
     fn now(s: &Session) -> Self {
-        Self { mark: s.notice_mark(), given: s.losses_given().to_vec() }
+        Self { mark: s.notice_mark(), given: s.losses_given().to_vec(), earlier_notices: Vec::new(), earlier_losses: Vec::new() }
+    }
+    fn notices(&self, s: &Session) -> Vec<String> {
+        let mut notices = self.earlier_notices.clone();
+        notices.extend(s.notices_since(self.mark).iter().map(|n| n.text.clone()));
+        notices
     }
 }
 
@@ -907,19 +939,15 @@ fn losses_since(s: &Session, said: &Said) -> Vec<Value> {
     };
     let kept: Vec<_> = s.notices_since(said.mark).iter().filter_map(|n| Some((n.loss()?, public_text(n.text.clone())))).collect();
     let mut out: Vec<Value> = s
-        .losses_given()
-        .iter()
-        .filter_map(|&(code, given)| {
-            let was = said.given.iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n);
-            let held = kept.iter().filter(|(c, _)| *c == code).count() as u64;
-            let lost = given.saturating_sub(was).saturating_sub(held);
-            (lost > 0).then(|| {
-                let mut e = entry(code, format!("{lost} further {} notice(s) were not kept", code.spec().id));
-                e["count"] = json!(lost);
-                e
-            })
+        .losses_not_kept(said.mark, &said.given)
+        .into_iter()
+        .map(|(code, lost)| {
+            let mut e = entry(code, format!("{lost} further {} notice(s) were not kept", code.spec().id));
+            e["count"] = json!(lost);
+            e
         })
         .collect();
+    out.splice(0..0, said.earlier_losses.clone());
     out.extend(kept.into_iter().map(|(code, text)| entry(code, text)));
     out
 }
@@ -1065,11 +1093,7 @@ fn loss_forms(losses: &[Value]) -> Vec<(Value, bool)> {
 
 /// The first `max` bytes of `text`, cut at a character boundary.
 fn clip_bytes(text: &str, max: usize) -> String {
-    let mut end = max.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
+    text.get(..text.floor_char_boundary(max)).unwrap_or_default().to_string()
 }
 
 /// A failed command's error, cleaned of login values, with what the command said before failing
@@ -1080,7 +1104,7 @@ fn clip_bytes(text: &str, max: usize) -> String {
 /// list fits, a `lossesTrimmed: true` line says the codes were left out.
 fn error_with_notices(e: String, s: &Session, said: &Said, tokens: usize) -> String {
     let told = rustgis_engine::data::diagnostics::redact(&e);
-    let notices: Vec<&str> = s.notices_since(said.mark).iter().map(|n| n.text.as_str()).filter(|t| *t != e && *t != told).collect();
+    let notices: Vec<String> = said.notices(s).into_iter().filter(|t| *t != e && *t != told).collect();
     let Some(losses) = loss_summary(&losses_since(s, said)) else {
         // Preserve the original 8,000-character diagnostic assembly cap for MCP errors;
         // the agent additionally applies its serialized output budget.
@@ -1090,8 +1114,8 @@ fn error_with_notices(e: String, s: &Session, said: &Said, tokens: usize) -> Str
     // Within the 8,000-character cap, and the agent's `{"error": …}` within its output budget,
     // the error giving way first and then the list ([`loss_forms`]).
     let fits = |t: &str| t.chars().count() <= 8000 && json!({"error": t}).to_string().len() <= output_bytes(tokens);
-    let raw: Vec<Value> = losses.as_array().cloned().unwrap_or_default();
-    let lines = loss_forms(&raw).into_iter().skip(2).map(|(list, _)| format!("\nlosses: {list}"));
+    let list: Vec<Value> = losses.as_array().cloned().unwrap_or_default();
+    let lines = loss_forms(&list).into_iter().skip(2).map(|(list, _)| format!("\nlosses: {list}"));
     // The first line that fits alone, for a budget with no room for any of the error.
     let mut alone = None;
     for line in lines.chain(["\nlossesTrimmed: true".to_string()]) {
@@ -1273,7 +1297,7 @@ fn row_source<'a>(s: &'a Session, a: &Value) -> Result<RowSource<'a>, String> {
 
 /// `read_features`: the rows of a layer or standalone table ([`row_source`]) that match `where` and
 /// `selected`, ordered by `order_by`, as `{layer | table, total, matched, rows}`. Only the first
-/// `limit` rows are returned, each with its `_row`, the chosen `fields` and a layer feature's
+/// `limit` rows are returned, each with its `_row` and `_id`, the chosen `fields` and a layer feature's
 /// `_lon`/`_lat`.
 fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
     let src = row_source(s, a)?;
@@ -1341,6 +1365,8 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             let f = ds.features.get(r)?;
             let mut o = serde_json::Map::new();
             o.insert("_row".into(), json!(r));
+            // Its id, which labels.move takes (#3391); a row moves with a sort or an edit.
+            o.insert("_id".into(), json!(ds.features.row(r).map(|f| f.id())));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
             if let Some(c) = f.geometry.as_ref().and_then(|g| lonlat.point(g.extent().center())) {
@@ -1357,7 +1383,16 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                     rustgis_engine::data::Value::Text(t) => json!(clip(t, 200)),
                     d @ (rustgis_engine::data::Value::Date(_) | rustgis_engine::data::Value::DateTime(_)) => json!(d.to_string()),
                 };
-                o.insert(field.name.clone(), v);
+                // A field named like one of the keys above doesn't replace it (#3391), nor takes the
+                // key of a field literally named field:<name>.
+                let mut key = field.name.clone();
+                if ["_row", "_id", "_lon", "_lat"].contains(&key.as_str()) {
+                    key = format!("field:{key}");
+                    while ds.fields.iter().any(|f| f.name == key) {
+                        key = format!("field:{key}");
+                    }
+                }
+                o.insert(key, v);
             }
             Some(Value::Object(o))
         })
@@ -1524,6 +1559,14 @@ mod tests {
     }
     use super::*;
     use rustgis_engine::render::rustgis_tiles::logins;
+
+    /// A clip keeps whole characters: one straddling the limit is dropped, not cut.
+    #[test]
+    fn clip_bytes_drops_a_character_straddling_the_limit() {
+        assert_eq!(clip_bytes("aé", 2), "a");
+        assert_eq!(clip_bytes("aé", 3), "aé");
+        assert_eq!(clip_bytes("abc", 10), "abc");
+    }
 
     #[test]
     fn results_carry_plain_addresses_not_login_wrappers() {

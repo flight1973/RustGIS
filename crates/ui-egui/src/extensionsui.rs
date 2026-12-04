@@ -34,7 +34,8 @@ pub fn load(app: &mut RustGisApp) {
 /// Whether command `id` belongs to an extension that is off: no button, menu item or search
 /// row offers it.
 pub(crate) fn hidden(app: &RustGisApp, id: &str) -> bool {
-    app.session.extensions().blocks(id).is_some()
+    // As `blocks` answers, without making its message: this runs once per row.
+    extensions::owner(id).is_some_and(|e| !app.session.extensions().is_on(e.id))
 }
 
 /// Closes the panes of extensions that are off: one open as it was turned off, or brought back
@@ -286,7 +287,7 @@ mod tests {
             let why = app.run("ui.pane.assistant", params).unwrap_err();
             assert!(why.contains("AI Assistant extension, which is off"), "{why}");
         }
-        assert_eq!(app.assistant.queued, None);
+        assert!(app.assistant.asked.is_empty());
         // A saved pane set doesn't bring the pane back.
         app.run("ui.paneSet", json!({"load": "with chat"})).unwrap();
         close_panes(&mut app);

@@ -228,6 +228,8 @@ pub struct Env {
     pub map_scale: Option<f64>,
     /// Shared by all expressions and source reads for a layout page.
     pub page: Option<std::sync::Arc<SeriesPage>>,
+    /// Preceding rows before this chunk's first row, so `@row_number` keeps its position in the layer.
+    pub row_offset: usize,
 }
 
 /// The index feature and displayed name and number of a map series page.
@@ -242,7 +244,12 @@ pub struct SeriesPage {
 impl Env {
     /// Use the same page at the drawing scale of the frame, band or labels.
     pub fn at_scale(&self, map_scale: Option<f64>) -> Self {
-        Self { map_scale: map_scale.filter(|s| s.is_finite() && *s > 0.0), page: self.page.clone() }
+        Self { map_scale: map_scale.filter(|s| s.is_finite() && *s > 0.0), page: self.page.clone(), row_offset: self.row_offset }
+    }
+
+    /// Use the same environment for a chunk whose first row has `row_offset` preceding rows.
+    pub fn at_row_offset(&self, row_offset: usize) -> Self {
+        Self { map_scale: self.map_scale, page: self.page.clone(), row_offset }
     }
 }
 
@@ -655,6 +662,17 @@ pub fn reads_series_page(text: &str) -> bool {
         })
 }
 
+/// Whether the text refers to a row number outside quotes.
+pub fn reads_row_number(text: &str) -> bool {
+    text.contains('@')
+        && lex(text).is_ok_and(|tokens| {
+            tokens.iter().any(|t| {
+                let Tok::Var(name) = t else { return false };
+                VARS.iter().any(|s| matches!(s.var, Var::RowNumber) && s.names.iter().any(|n| n.eq_ignore_ascii_case(name)))
+            })
+        })
+}
+
 fn lex(s: &str) -> Result<Vec<Tok>, String> {
     lex_spans(s, false).map(|l| l.toks)
 }
@@ -828,12 +846,11 @@ fn lex_first(s: &str, tolerant: bool, most: usize) -> Result<Lexed, String> {
 
 /// The token of a number literal, refusing one that can't be held exactly rather than rounding it.
 /// A literal of digits only is an exact `i64`; past `i64::MAX`, a decimal that holds it exactly, or
-/// refused. Any other literal is a
-/// decimal (`f64`), refused only when the decimal read would have other whole-number digits than
-/// written (`9007199254740993.0`, `1.2345678901234567891e19`, `2.99999999999999999`); its
-/// fraction digits round as any do. One that merely has no
-/// exact binary form (`0.1`) or many fraction digits (`0.12345678901234567891`) is read as the
-/// nearest decimal, as every number written in decimal is.
+/// refused. Any other literal is a decimal (`f64`), refused only when the decimal read would have
+/// other whole-number digits than written (`9007199254740993.0`, `1.2345678901234567891e19`,
+/// `2.99999999999999999`); its fraction digits round as any do. One that merely has no exact
+/// binary form (`0.1`) or many fraction digits (`0.12345678901234567891`) is read as the nearest
+/// decimal, as every number written in decimal is.
 fn number_token(t: &str) -> Result<Tok, String> {
     if t.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(i) = t.parse::<i64>() {
@@ -1811,19 +1828,28 @@ fn like_steps_chars<P: Copy + Into<char>>(t: &[char], p: &[P], left: &mut usize)
 /// Whether any branch can read polygon area, including unit-converted area functions.
 /// Source workers use this after parsing against metadata, before evaluating actual chunks.
 pub fn uses_area(e: &Expr) -> bool {
-    let any = |es: &[Expr]| es.iter().any(uses_area);
+    uses_measure(e, |kind| kind == Measure::Area)
+}
+
+/// Whether evaluating the expression can measure the feature's geometry.
+pub fn uses_geometry(e: &Expr) -> bool {
+    uses_measure(e, |_| true)
+}
+
+fn uses_measure(e: &Expr, measure: fn(Measure) -> bool) -> bool {
+    let any = |es: &[Expr]| es.iter().any(|e| uses_measure(e, measure));
     match e {
-        Expr::Var(Var::Measure(Measure::Area, _)) => true,
+        Expr::Var(Var::Measure(kind, _)) => measure(*kind),
         Expr::And(es) | Expr::Or(es) | Expr::Concat(es) | Expr::Call(_, es) => any(es),
-        Expr::Not(e) | Expr::IsNullExpr { e, .. } => uses_area(e),
-        Expr::Compare(_, a, b) | Expr::LikeExpr { e: a, pattern: b, .. } => uses_area(a) || uses_area(b),
-        Expr::InExpr { e, list, .. } => uses_area(e) || any(list),
-        Expr::Between { e, lo, hi, .. } => uses_area(e) || uses_area(lo) || uses_area(hi),
-        Expr::Chain(first, rest) => uses_area(first) || rest.iter().any(|(_, e)| uses_area(e)),
+        Expr::Not(e) | Expr::IsNullExpr { e, .. } => uses_measure(e, measure),
+        Expr::Compare(_, a, b) | Expr::LikeExpr { e: a, pattern: b, .. } => uses_measure(a, measure) || uses_measure(b, measure),
+        Expr::InExpr { e, list, .. } => uses_measure(e, measure) || any(list),
+        Expr::Between { e, lo, hi, .. } => uses_measure(e, measure) || uses_measure(lo, measure) || uses_measure(hi, measure),
+        Expr::Chain(first, rest) => uses_measure(first, measure) || rest.iter().any(|(_, e)| uses_measure(e, measure)),
         Expr::Case { subject, arms, otherwise } => {
-            subject.as_deref().is_some_and(uses_area)
-                || arms.iter().any(|(w, t)| uses_area(w) || uses_area(t))
-                || otherwise.as_deref().is_some_and(uses_area)
+            subject.as_deref().is_some_and(|e| uses_measure(e, measure))
+                || arms.iter().any(|(w, t)| uses_measure(w, measure) || uses_measure(t, measure))
+                || otherwise.as_deref().is_some_and(|e| uses_measure(e, measure))
         }
         Expr::Cmp { .. } | Expr::Like { .. } | Expr::IsNull { .. } | Expr::In { .. } | Expr::Lit(_) | Expr::Field(_) | Expr::Var(_) => {
             false
@@ -1850,14 +1876,14 @@ pub(crate) fn eval_in_chunk(e: &Expr, ds: &Dataset, row: usize, offset: usize) -
 /// `@row_number` reads its place there: a chunk of a source, or a copy of one row (#2837).
 pub fn matches_at(e: &Expr, ds: &Dataset, row: usize, env: &Env, offset: usize) -> bool {
     let mut eval = Eval::new(ds, row, env);
-    eval.row_offset = offset;
+    eval.row_offset = env.row_offset.saturating_add(offset);
     eval.cond(e) == Some(true)
 }
 
 /// [`value_or_fault`] at `offset`, as [`matches_at`] reads a row.
 pub fn value_or_fault_at(e: &Expr, ds: &Dataset, row: usize, env: &Env, offset: usize) -> (Value, Option<Fault>) {
     let mut eval = Eval::new(ds, row, env);
-    eval.row_offset = offset;
+    eval.row_offset = env.row_offset.saturating_add(offset);
     let v = eval.value(e).into_owned();
     let fault = if v.is_null() { eval.fault.get() } else { None };
     (v, fault)
@@ -2013,7 +2039,7 @@ struct Eval<'a> {
 
 impl<'a> Eval<'a> {
     fn new(ds: &'a Dataset, row: usize, env: &'a Env) -> Self {
-        Eval { ds, row, row_offset: 0, env, like_steps: Cell::new(MAX_ROW_LIKE_STEPS), fault: Cell::new(None) }
+        Eval { ds, row, row_offset: env.row_offset, env, like_steps: Cell::new(MAX_ROW_LIKE_STEPS), fault: Cell::new(None) }
     }
 
     /// Null, for the error `fault`, kept when it is the row's first.
@@ -2382,10 +2408,26 @@ impl<'a> Eval<'a> {
                 let mut best: Option<(f64, Cow<'a, Value>)> = None;
                 for a in args {
                     let v = read(a);
-                    let Some(x) = v.as_f64() else { continue };
+                    let Some(x) = number(&v) else { continue };
                     let better = match &best {
                         None => true,
-                        Some((b, _)) => (f == Func::Min && x < *b) || (f == Func::Max && x > *b),
+                        Some((b, bv)) => {
+                            // Whole numbers, as integers or as text, compare exactly: through
+                            // f64, neighbours above 2^53 would be equal.
+                            let whole = |v: &Value| match v {
+                                Value::Int(i) => Some(*i),
+                                Value::Text(t) => t.trim().parse::<i64>().ok(),
+                                _ => None,
+                            };
+                            let ord = match (&*v, &**bv) {
+                                _ if whole(&v).is_some() && whole(bv).is_some() => whole(&v).cmp(&whole(bv)),
+                                (Value::Int(_), _) | (_, Value::Int(_)) => {
+                                    v.partial_cmp(bv).unwrap_or_else(|| x.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                                }
+                                _ => x.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+                            };
+                            (f == Func::Min && ord.is_lt()) || (f == Func::Max && ord.is_gt())
+                        }
                     };
                     if better {
                         best = Some((x, v));

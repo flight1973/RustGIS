@@ -654,7 +654,7 @@ mod native {
 
     /// The agent for token requests: never redirected (a redirect would replay the password or
     /// the refresh token), an error status answered for the caller to read.
-    fn agent() -> &'static ureq::Agent {
+    pub(crate) fn agent() -> &'static ureq::Agent {
         static A: OnceLock<ureq::Agent> = OnceLock::new();
         A.get_or_init(|| {
             let config = ureq::Agent::config_builder()
@@ -676,7 +676,7 @@ mod native {
         crate::cache::check_still(still)?;
         let resp = req.send(body).map_err(|e| format!("couldn't reach Copernicus Data Space's sign-in: {e}"))?;
         let status = resp.status().as_u16();
-        let bytes = resp.into_body().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string())?;
+        let bytes = crate::cache::read_bounded(resp.into_body(), 1 << 20)?;
         Ok((status, bytes))
     }
 

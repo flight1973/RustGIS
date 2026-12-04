@@ -12,6 +12,7 @@ use crate::{DataError, Dataset, Field, FieldType, ReadReport, Result};
 
 mod biff;
 mod ods;
+mod xlsb;
 
 /// Spreadsheet file types.
 pub const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods"];
@@ -49,6 +50,20 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// named `<name>` (or `<name> <sheet>` when the workbook has several). The report names the other
 /// sheets.
 pub fn read(bytes: &[u8], name: &str, sheet: Option<&str>, opts: &CsvOptions) -> Result<(Dataset, ReadReport)> {
+    read_with_hint(bytes, name, sheet, opts, "", "add one with \"layer\"")
+}
+
+/// [`read`], its note of the other sheets after `prefix` (a zip member's path) and ending with
+/// `hint`, the way to pick one: a workbook inside a zip can't be picked from with `"layer"`, which
+/// picks among the zip's own layers.
+pub(crate) fn read_with_hint(
+    bytes: &[u8],
+    name: &str,
+    sheet: Option<&str>,
+    opts: &CsvOptions,
+    prefix: &str,
+    hint: &str,
+) -> Result<(Dataset, ReadReport)> {
     let g = grid(bytes, sheet)?;
     let title = if g.names.len() > 1 { format!("{name} {}", g.pick) } else { name.to_string() };
     let (ds, mut report) = read_rows(&g.headers, &g.rows, 0, &title, opts, Some((&g.dates, &g.phantom_dates)))?;
@@ -103,7 +118,7 @@ pub fn read(bytes: &[u8], name: &str, sheet: Option<&str>, opts: &CsvOptions) ->
     }
     let others: Vec<&str> = g.names.iter().filter(|n| **n != g.pick).map(String::as_str).take(20).collect();
     if !others.is_empty() {
-        report.messages.push(format!("the workbook has more sheets ({}): add one with \"layer\"", others.join(", ")));
+        report.messages.push(format!("{prefix}the workbook has more sheets ({}): {hint}", others.join(", ")));
     }
     Ok((ds, report))
 }
@@ -331,6 +346,7 @@ fn check_expansion(bytes: &[u8]) -> Result<bool> {
     let is_ods = entries
         .iter()
         .any(|(name, data)| name.eq_ignore_ascii_case("mimetype") && data.starts_with(b"application/vnd.oasis.opendocument.spreadsheet"));
+    xlsb::check(&entries)?;
     for (name, data) in entries {
         crate::progress::check()?;
         if is_ods && name.eq_ignore_ascii_case("content.xml") {
@@ -541,6 +557,24 @@ fn damaged<T>(what: &str) -> Result<T> {
     Err(DataError::Format(format!("spreadsheet: the .xls file is damaged ({what})")))
 }
 
+/// Grows `bounds` (`r0, r1, c0, c1`) to include `(r, c)` and refuses spans past [`MAX_CELLS`].
+fn grow_sheet_bounds(bounds: &mut Option<(u32, u32, u32, u32)>, (r, c): (u32, u32), sheet: &str) -> Result<()> {
+    let (r0, r1, c0, c1) = bounds.map_or((r, r, c, c), |(r0, r1, c0, c1)| (r0.min(r), r1.max(r), c0.min(c), c1.max(c)));
+    *bounds = Some((r0, r1, c0, c1));
+    let rows = u64::from(r1 - r0) + 1;
+    let cols = u64::from(c1 - c0) + 1;
+    if rows.saturating_mul(cols) > MAX_CELLS as u64 {
+        return Err(DataError::Format(format!(
+            "sheet '{sheet}' is too large (cells from row {} to {}, column {} to {})",
+            u64::from(r0) + 1,
+            u64::from(r1) + 1,
+            column_letter(c0 as usize),
+            column_letter(c1 as usize)
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses a sheet whose cells span more than [`MAX_CELLS`] before calamine lays it out as a dense
 /// grid (one cell at `XFD1048576` would ask for 17 billion): an `.xlsx` or `.xlsb` sheet's cells
 /// are read one at a time for their extent first. Every `.xls` sheet's BIFF records and cell
@@ -548,33 +582,18 @@ fn damaged<T>(what: &str) -> Result<T> {
 /// extents are checked by [`check_expansion`] before its eagerly loaded sheets are allocated.
 fn check_size(wb: &mut Sheets<Cursor<&[u8]>>, sheet: &str) -> Result<()> {
     let mut b: Option<(u32, u32, u32, u32)> = None;
-    let mut grow = |(r, c): (u32, u32)| -> Result<()> {
-        let (r0, r1, c0, c1) = b.map_or((r, r, c, c), |(r0, r1, c0, c1)| (r0.min(r), r1.max(r), c0.min(c), c1.max(c)));
-        b = Some((r0, r1, c0, c1));
-        let cells = ((r1 - r0) as usize + 1).saturating_mul((c1 - c0) as usize + 1);
-        if cells > MAX_CELLS {
-            return Err(DataError::Format(format!(
-                "sheet '{sheet}' is too large (cells from row {} to {}, column {} to {})",
-                r0 + 1,
-                r1 + 1,
-                column_letter(c0 as usize),
-                column_letter(c1 as usize)
-            )));
-        }
-        Ok(())
-    };
     let bad = |e: String| DataError::Format(format!("sheet '{sheet}': {e}"));
     match wb {
         Sheets::Xlsx(x) => {
             let mut cells = x.worksheet_cells_reader(sheet).map_err(|e| bad(e.to_string()))?;
             while let Some(c) = cells.next_cell().map_err(|e| bad(e.to_string()))? {
-                grow(c.get_position())?;
+                grow_sheet_bounds(&mut b, c.get_position(), sheet)?;
             }
         }
         Sheets::Xlsb(x) => {
             let mut cells = x.worksheet_cells_reader(sheet).map_err(|e| bad(e.to_string()))?;
             while let Some(c) = cells.next_cell().map_err(|e| bad(e.to_string()))? {
-                grow(c.get_position())?;
+                grow_sheet_bounds(&mut b, c.get_position(), sheet)?;
             }
         }
         Sheets::Xls(_) | Sheets::Ods(_) => {}
@@ -721,6 +740,21 @@ pub fn xlsx(sheets: &[(&str, &[&[&str]])]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::Value;
+
+    /// The independent short-cell fixture must be refused, never imported without attributes.
+    #[test]
+    fn loss_coverage_xlsb_short_cells() {
+        let clean = include_bytes!("../../engine/testdata/reading-losses/book-clean.xlsb");
+        let short = include_bytes!("../../engine/testdata/reading-losses/book-short.xlsb");
+        let (ds, report) = read(clean, "a", None, &Default::default()).unwrap();
+        assert_eq!(ds.fields.len(), 2);
+        assert_eq!(ds.value(0, 0), &crate::Value::Int(7));
+        assert!(report.messages.is_empty());
+        let error = read(short, "a", None, &Default::default()).unwrap_err().to_string();
+        assert!(error.contains("unsupported XLSB short-cell records"), "{error}");
+        assert!(sheet_names(short).unwrap_err().to_string().contains("short-cell"));
+        assert!(columns(short, None, None).unwrap_err().to_string().contains("short-cell"));
+    }
 
     #[test]
     fn dates_and_letters() {
@@ -1668,5 +1702,17 @@ mod tests {
         let (ds, _) = read(&book, "t", None, &CsvOptions::default()).unwrap();
         let names: Vec<&str> = ds.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["name", "D"]);
+    }
+
+    #[test]
+    fn sheet_bounds_never_overflow_u32_max() {
+        let mut bounds = None;
+        grow_sheet_bounds(&mut bounds, (0, 0), "S").unwrap();
+        let err = grow_sheet_bounds(&mut bounds, (u32::MAX, 0), "S").unwrap_err().to_string();
+        assert!(err.contains("row 1 to 4294967296"), "{err}");
+
+        let mut col_bounds = None;
+        grow_sheet_bounds(&mut col_bounds, (0, 0), "S").unwrap();
+        assert!(grow_sheet_bounds(&mut col_bounds, (0, u32::MAX), "S").is_err());
     }
 }

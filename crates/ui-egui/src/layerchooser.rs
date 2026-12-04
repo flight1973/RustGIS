@@ -16,6 +16,7 @@ pub struct Chooser {
     /// Its layers, and whether each is ticked.
     layers: Vec<(String, bool)>,
     filter: String,
+    encoding: String,
     /// Whether its layers are chosen (Ask Which Layers to Add on, and a file that lists them).
     pick: bool,
     /// Copy into the project or link to the file, for a file Add Data can link (`"link"`).
@@ -92,6 +93,11 @@ pub fn lists_layers(path: &str) -> bool {
 pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
     // Opening a project replaces this one: asked about first when it has unsaved changes. Only
     // the interface comes here (drops, Add Data, the Browser pane, `ui.addFile`).
+    // A project template starts a new project from it, named after the file.
+    if path.trim().to_ascii_lowercase().ends_with(".rgistemplate") {
+        let name = std::path::Path::new(path.trim()).file_stem().map(|s| s.to_string_lossy().into_owned());
+        return app.run_by_user("project.fromTemplate", json!({"path": path, "name": name}));
+    }
     let command = rustgis_engine::project::open_command(path);
     if command != "layer.addData" {
         return app.run_by_user(command, json!({"path": path}));
@@ -116,6 +122,7 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
         listing: Some(slot),
         layers: Vec::new(),
         filter: String::new(),
+        encoding: String::new(),
         pick,
         link: None,
         opened,
@@ -156,7 +163,7 @@ fn list_layers(path: &str, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) 
 }
 
 /// Adds a file, read on a thread of its own when the desktop app reads it so ([`crate::readjob`]).
-fn add(app: &mut RustGisApp, p: Value) -> Result<Value, String> {
+pub(crate) fn add(app: &mut RustGisApp, p: Value) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     return crate::readjob::run(app, "layer.addData", p);
     #[cfg(target_arch = "wasm32")]
@@ -165,10 +172,13 @@ fn add(app: &mut RustGisApp, p: Value) -> Result<Value, String> {
 
 /// Adds the layers ticked, each by name (a failure is told, by the command, and the rest still
 /// added), or the whole file when none are listed; `linked` as the user answered (#2350).
-fn add_chosen(app: &mut RustGisApp, path: &str, layers: &[String], linked: Option<bool>) {
+fn add_chosen(app: &mut RustGisApp, path: &str, layers: &[String], linked: Option<bool>, encoding: &str) {
     let with = |mut p: Value| {
         if let Some(linked) = linked {
             p["stream"] = json!(linked);
+        }
+        if !encoding.is_empty() {
+            p["encoding"] = json!(encoding);
         }
         p
     };
@@ -257,6 +267,14 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 && c.layers.is_empty()
             {
                 link_choice(ui, link, &t);
+                if c.path.to_ascii_lowercase().ends_with(".shp") {
+                    ui.horizontal_wrapped(|ui| {
+                        let label = ui.label(tl!("dBASE encoding"));
+                        ui.add(egui::TextEdit::singleline(&mut c.encoding).hint_text(tl!("Automatic")).desired_width(144.0))
+                            .labelled_by(label.id)
+                            .on_hover_text(tl!("Enter a code page name or number, such as Shift_JIS or 932."));
+                    });
+                }
                 ui.horizontal(|ui| {
                     if crate::widgets::dialog_button(ui, tl!("Add"), Some(t.accent), egui::vec2(84.0, 28.0)).clicked()
                         || (keys_free && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))
@@ -317,8 +335,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         // would decide by its count once it is read in place.
         let geojson = path.trim().to_ascii_lowercase().ends_with(".geojson");
         let linked = c.link.as_ref().filter(|l| geojson || l.answered || l.linked != l.rule).map(|l| l.linked);
+        let encoding = c.encoding.trim().to_owned();
         app.ui.choosing.remove(0);
-        add_chosen(app, &path, &layers, linked);
+        add_chosen(app, &path, &layers, linked, &encoding);
     } else if cancel || !open {
         app.ui.choosing.remove(0);
     }
@@ -401,6 +420,7 @@ mod tests {
             listing: Some(slot),
             layers: Vec::new(),
             filter: String::new(),
+            encoding: String::new(),
             pick: true,
             link: None,
             opened,

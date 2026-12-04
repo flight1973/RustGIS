@@ -129,12 +129,27 @@ struct Original {
 
 /// Reads an original file at `p`, `None` when absent. The caller supplies format-specific size advice.
 fn read_part(p: &Path, size_error: fn(&str, u64) -> String) -> Result<Option<Vec<u8>>> {
-    match std::fs::metadata(p) {
-        Ok(m) if m.len() > crate::io::max_bytes() => Err(DataError::Format(size_error(&p.to_string_lossy(), crate::io::max_bytes()))),
-        Ok(_) => Ok(Some(std::fs::read(p)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    use std::io::Read;
+    let file = match crate::dbf::open_regular_file(p) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Err(refused(p, "not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let max = crate::io::max_bytes();
+    let too_large = || DataError::Format(size_error(&p.to_string_lossy(), max));
+    let len = file.metadata()?.len();
+    if len > max {
+        return Err(too_large());
     }
+    let mut bytes = Vec::new();
+    let capacity = usize::try_from(len).map_err(|_| too_large())?;
+    bytes.try_reserve_exact(capacity).map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(too_large());
+    }
+    Ok(Some(bytes))
 }
 
 impl Original {
@@ -222,7 +237,10 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     let mut encoding_notes = crate::loss::Notes::new();
     let ldid = original.dbf.get(29).copied().unwrap_or(0);
     let style = DbfStyle {
-        encoding: crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut encoding_notes),
+        encoding: match ds.dbf_encoding.as_deref() {
+            Some(label) => crate::dbf::DbfEncoding::parse(label)?,
+            None => crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut encoding_notes),
+        },
         ldid,
         columns: table.columns.clone(),
     };
@@ -234,12 +252,12 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
 
     // 1. It reads as the layer was read: in the layer's system, and in the file's own
     // coordinates (the system taken for longitude/latitude, which converts nothing).
-    let (as_read, _) = crate::io::read_shapefile_parts(original.parts(), &name, ds.crs)?;
+    let (as_read, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, ds.crs, ds.dbf_encoding.as_deref())?;
     if synced.digest_of(&as_read)? != synced.digest() {
         // Define Projection changes the layer's CRS, which is part of its digest. The
         // unedited file must still reproduce the saved baseline in its own CRS. Keep the
         // current-CRS read above for imports with an override and native-coordinate reuse.
-        let (baseline, _) = crate::io::read_shapefile_parts(original.parts(), &name, None)?;
+        let (baseline, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, None, ds.dbf_encoding.as_deref())?;
         if synced.digest_of(&baseline)? != synced.digest() {
             return Err(refused(
                 path,
@@ -248,7 +266,9 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
         }
     }
     let raw = match crs {
-        Some(_) => Some(crate::io::read_shapefile_parts(original.parts(), &name, Some(Crs::LonLat))?.0),
+        Some(_) => {
+            Some(crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, Some(Crs::LonLat), ds.dbf_encoding.as_deref())?.0)
+        }
         None => None,
     };
     let as_held = raw.as_ref().map(|raw| (&as_read, raw));
@@ -282,14 +302,26 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     }
     retain_source_numbers(&mut parts, &table, raw.as_ref().unwrap_or(&as_read), &file_layer)?;
     drop(file_layer);
+    // The `.cpg` as the file had it, unless the layer was read with an encoding given for it: the
+    // `.dbf` is written in that one, so the `.cpg` names it (one is added if the file had none),
+    // and the file reads back as it was written without the encoding given again.
+    let cpg_text = |bytes: &[u8]| std::str::from_utf8(bytes).ok().map(|t| t.trim().trim_start_matches('\u{feff}').trim().to_string());
+    let cpg: Option<(PathBuf, Vec<u8>)> = match ds.dbf_encoding.as_deref().map(str::trim) {
+        Some(label) if original.cpg.as_ref().and_then(|(_, b)| cpg_text(b)).as_deref() != Some(label) => {
+            let at = original.cpg.as_ref().map_or_else(|| crate::io::shapefile_part(path, "cpg"), |(p, _)| p.clone());
+            notes.push(format!("{}: its .cpg now says {label}, the encoding its text is written in", path.display()));
+            Some((at, label.as_bytes().to_vec()))
+        }
+        _ => original.cpg.clone(),
+    };
     let back = ShapefileParts {
         shp: part(&parts, "shp"),
         shx: Some(part(&parts, "shx")),
         dbf: part(&parts, "dbf"),
         prj: None,
-        cpg: original.cpg.as_ref().map(|(_, b)| b.clone()),
+        cpg: cpg.as_ref().map(|(_, b)| b.clone()),
     };
-    let (read_back, _) = crate::io::read_shapefile_parts(back, &name, crs)?;
+    let (read_back, _) = crate::io::read_shapefile_parts_with_encoding(back, &name, crs, ds.dbf_encoding.as_deref())?;
     // Compared as they are when the layer holds its coordinates in the system the file is read
     // back in (its own): written unconverted, they read back exactly. Otherwise both in
     // longitude/latitude, so compared alike whatever systems the two hold them in.
@@ -379,8 +411,8 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
         .into_iter()
         .map(|(e, bytes)| (if e == "dbf" { original.dbf_path.clone() } else { crate::io::shapefile_part(path, e) }, bytes))
         .collect();
-    if let Some((cpg, bytes)) = &original.cpg {
-        targets.push((cpg.clone(), bytes.clone()));
+    if let Some((at, bytes)) = &cpg {
+        targets.push((at.clone(), bytes.clone()));
     }
     let (rows, native) = crate::sync::digests(&read_back)?;
     // The record of the files as they will be, made before any is placed: once they are, the
@@ -516,6 +548,9 @@ fn retain_source_numbers(parts: &mut [(&str, Vec<u8>)], original: &RawTable<'_>,
     };
     let le16 = |at| bytes.get(at..at + 2).and_then(|v| <[u8; 2]>::try_from(v).ok()).map(u16::from_le_bytes).map(usize::from);
     let (Some(header), Some(stride)) = (le16(8), le16(10)) else { return Ok(()) };
+    // Each numeric column's place in the original table, found once rather than for every row.
+    let source_of: Vec<Option<usize>> =
+        columns.iter().map(|c| if matches!(c.ty, b'N' | b'F') { original.columns.iter().position(|old| old == c) } else { None }).collect();
     let mut by_shape = std::collections::HashMap::<u64, Option<usize>>::new();
     for (i, row) in source.features.iter().enumerate() {
         crate::progress::check()?;
@@ -530,10 +565,7 @@ fn retain_source_numbers(parts: &mut [(&str, Vec<u8>)], original: &RawTable<'_>,
         for (column_index, column) in columns.iter().enumerate() {
             let start = header.checked_add(row_index.saturating_mul(stride)).and_then(|v| v.checked_add(offset));
             offset = offset.saturating_add(usize::from(column.len));
-            if !matches!(column.ty, b'N' | b'F') {
-                continue;
-            }
-            let Some(source_column) = original.columns.iter().position(|old| old == column) else { continue };
+            let Some(Some(source_column)) = source_of.get(column_index).copied() else { continue };
             let Some(old) = before.attrs.get(source_column) else { continue };
             let Some(current) = row.attrs.get(column_index) else { continue };
             if old != current || !matches!(old, Value::Int(_) | Value::Float(_)) {
@@ -887,6 +919,18 @@ mod tests {
     use super::*;
     use crate::{Coord, Field, GeometryType};
 
+    /// A part just above a growth boundary needs one part's storage, rather than double capacity.
+    #[test]
+    fn original_part_buffer_follows_the_file_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.dbf");
+        let len = 1024 * 1024 + 1;
+        std::fs::File::create(&path).unwrap().set_len(len as u64).unwrap();
+        let bytes = read_part(&path, crate::io::shapefile_size_error).unwrap().unwrap();
+        assert_eq!(bytes.len(), len);
+        assert!(bytes.capacity() <= len + 4096, "{} bytes reserved for a {len}-byte part", bytes.capacity());
+    }
+
     /// A layer held in the file's own system (#2032 C2) is written as it is held; one held in
     /// another is converted from it, without matching the file as read in longitude/latitude.
     #[test]
@@ -935,6 +979,71 @@ mod tests {
         let (read, files) = FileSync::around(path, || crate::io::read_path(path).unwrap()).unwrap();
         let rows = crate::sync::rows_digest(&read.0).unwrap();
         (read.0, Synced { files: files.unwrap(), rows, native: None })
+    }
+
+    /// Publishing must refuse a skipped FIFO spelling without waiting for a pipe writer.
+    #[cfg(unix)]
+    #[test]
+    fn publish_cpg_fifo_does_not_block() {
+        use std::process::Command;
+        if std::env::var_os("RUSTGIS_PUBLISH_CPG_CHILD").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("parcels.shp");
+            written(&parcels(), &path);
+            std::fs::remove_file(path.with_extension("cpg")).unwrap();
+            assert!(Command::new("mkfifo").arg(path.with_extension("cpg")).status().unwrap().success());
+            // The two spellings are distinct only on a case-sensitive filesystem.
+            if path.with_extension("CPG").exists() {
+                return;
+            }
+            std::fs::write(path.with_extension("CPG"), b"UTF-8").unwrap();
+            let (mut ds, sync) = read(&path);
+            assert!(sync.files.changed(&path).unwrap().is_empty());
+            ds.features.set_value(0, 0, Value::Text("Smyth".into()));
+            let before = std::fs::read(path.with_extension("dbf")).unwrap();
+            let error = shapefile(&ds, &path, &sync).err().unwrap().to_string();
+            assert!(error.contains("regular file"), "{error}");
+            assert_eq!(std::fs::read(path.with_extension("dbf")).unwrap(), before);
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "publish::tests::publish_cpg_fifo_does_not_block", "--nocapture"])
+            .env("RUSTGIS_PUBLISH_CPG_CHILD", "1")
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if std::time::Instant::now() >= until {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("Publish blocked on a CPG FIFO");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: bound the child when a FIFO blocks Publish; no completion signal on failure.
+        }
+    }
+
+    /// A layer read with an encoding given for it is written in that encoding, and the `.cpg`
+    /// that said another now names it, so the file reads back right without the encoding given
+    /// again; the change is said.
+    #[test]
+    fn a_layer_read_with_a_given_encoding_is_saved_with_a_cpg_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parcels.shp");
+        written(&parcels(), &path);
+        std::fs::write(path.with_extension("cpg"), b"UTF-8").unwrap();
+        let (mut ds, sync) = read(&path);
+        // Its ASCII text reads the same in Shift_JIS, as the file the encoding was given for.
+        ds.dbf_encoding = Some("932".into());
+        ds.features.set_value(0, 0, Value::Text("東京".into()));
+        let published = shapefile(&ds, &path, &sync).unwrap();
+        assert_eq!(std::fs::read(path.with_extension("cpg")).unwrap(), b"932");
+        assert!(published.notes.iter().any(|n| n.contains("its .cpg now says 932")), "{:?}", published.notes);
+        let (again, _) = crate::io::read_path(&path).unwrap();
+        assert_eq!(again.value(0, 0), &Value::Text("東京".into()));
     }
 
     /// An edit is written back: the file reads as the layer, keeps its columns and `.prj`, and

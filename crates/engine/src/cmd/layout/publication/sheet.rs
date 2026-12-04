@@ -55,6 +55,17 @@ pub const PUBLICATION_STYLES: &[(&str, &str)] = &[
     ("edge", "Edge"),
 ];
 
+/// The mosaic style, which `"style"` takes with a list of `"panels"`: not in [`PUBLICATION_STYLES`],
+/// which lists the styles that need no more than their name (the one-click menu makes those), and
+/// listed by the layout wizard, which asks for the panels.
+pub const PUBLICATION_MOSAIC: (&str, &str) = ("mosaic", "Mosaic");
+
+/// The most panels a mosaic takes: past six, A4's cells are too small to read.
+pub const PUBLICATION_MAX_PANELS: usize = 6;
+
+/// The most characters a mosaic panel's label takes.
+pub const PUBLICATION_MAX_PANEL_LABEL: usize = 80;
+
 /// The credit line `layout.publication` writes when `"author"` isn't given (`{date}` is filled
 /// with today's date when the layout is drawn).
 pub const PUBLICATION_DEFAULT_CREDIT: &str = "Made with RustGIS · {date}";
@@ -62,6 +73,10 @@ pub const PUBLICATION_DEFAULT_CREDIT: &str = "Made with RustGIS · {date}";
 /// The headings of a publication's sources and cartographic reference when `"headings"` doesn't
 /// give them.
 pub const PUBLICATION_HEADINGS: [&str; 2] = ["Sources", "Cartographic reference"];
+
+/// The publication's layout name when `"name"` doesn't give one (numbered when a layout already
+/// has it): data, not translated.
+pub const PUBLICATION_NAME: &str = "Publication";
 
 /// The cartographic reference's lines when `"reference"` isn't given, with a graticule or without
 /// one (`{projection}`, `{datum}` and `{grid}` are filled with the sheet's).
@@ -114,6 +129,10 @@ pub(in crate::cmd::layout) enum Style {
     /// the title over it, up to three headline figures under it, the footer unboxed under a thin
     /// rule.
     Edge,
+    /// A classic sheet whose map area holds a key map and detail frames numbered on it (#3513).
+    /// Not in [`PUBLICATION_STYLES`], which lists the styles that need no more than their name (see [`PUBLICATION_MOSAIC`]):
+    /// this one takes `"panels"`.
+    Mosaic,
 }
 
 impl Style {
@@ -126,6 +145,7 @@ impl Style {
             "modular" => Some(Style::Modular),
             "poster" => Some(Style::Poster),
             "edge" => Some(Style::Edge),
+            "mosaic" => Some(Style::Mosaic),
             _ => None,
         }
     }
@@ -139,6 +159,7 @@ impl Style {
             Style::Modular => "modular",
             Style::Poster => "poster",
             Style::Edge => "edge",
+            Style::Mosaic => "mosaic",
         }
     }
 
@@ -146,7 +167,7 @@ impl Style {
     /// edge sheet's brick red, the same on a light paper and on a dark one.
     pub(in crate::cmd::layout) fn accent(self) -> Rgba {
         match self {
-            Style::Classic => Rgba::rgb(0x2B, 0x26, 0x20),
+            Style::Classic | Style::Mosaic => Rgba::rgb(0x2B, 0x26, 0x20),
             Style::Banner => Rgba::rgb(0x4A, 0x34, 0x26),
             Style::Panel => Rgba::rgb(0x2E, 0x5E, 0x3A),
             Style::Editorial => Rgba::rgb(0x1F, 0x2D, 0x4D),
@@ -206,4 +227,34 @@ pub(in crate::cmd::layout) const VISUAL_CENTRE_DOWN: f64 = 0.45;
 /// How far `at` (page mm) is from the visual centre of a page `page` (mm) wide and tall.
 pub(in crate::cmd::layout) fn visual_centre_offset(at: (f64, f64), (w, h): (f64, f64)) -> f64 {
     (at.0 - w / 2.0).hypot(at.1 - h * VISUAL_CENTRE_DOWN)
+}
+
+/// `accent` as a small text on `paper`: as given where it reaches [`TEXT_CONTRAST`] against it,
+/// else mixed toward `ink`, that paper's text colour, in twentieths until it does. A paper on
+/// which no mix reaches it (a mid grey) gives `ink`, as the other texts have.
+pub(in crate::cmd::layout) fn accent_ink(accent: Rgba, paper: Rgba, ink: Rgba) -> Rgba {
+    (0..20u8)
+        .map(|step| {
+            let t = f64::from(step) / 20.0;
+            let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
+            Rgba::rgb(mix(accent.r(), ink.r()), mix(accent.g(), ink.g()), mix(accent.b(), ink.b()))
+        })
+        .find(|&c| contrast(c, paper) >= TEXT_CONTRAST)
+        .unwrap_or(ink)
+}
+
+/// The least contrast WCAG asks of a small text against its background.
+const TEXT_CONTRAST: f64 = 4.5;
+
+/// The WCAG contrast ratio of two opaque colours, 1 to 21.
+fn contrast(a: Rgba, b: Rgba) -> f64 {
+    let luminance = |c: Rgba| {
+        let linear = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }

@@ -168,9 +168,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
                     "as nothing: no category is drawn"
                 };
                 // (Quoted up to 80 characters: one too long to read is longer than `expr::MAX_LEN`.)
-                let a = attr.trim();
-                let shown: String = a.chars().take(80).collect();
-                let shown = if shown.len() < a.len() { format!("{shown}…") } else { shown };
+                let shown = super::quoted_expression(attr);
                 report.approximated(
                     layer,
                     format!("its classes by the expression `{shown}`, empty or too long to read: every feature drawn {drawn}"),
@@ -216,6 +214,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
         for v in values {
             // An empty value is QGIS's "all other values".
             if v.is_empty() || v == "NULL" {
+                style.other_values = true;
                 other = c.symbol;
                 other_strokes = if c.stacked() { c.strokes.clone() } else { Vec::new() };
                 other_fills.clone_from(&c.fills);
@@ -254,6 +253,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
         class_fills,
         other_fills,
         expression,
+        keep_order: false,
     });
     // Its boolean categories, matched to the layer's field or the expression's value where the
     // layer is added (each value once).
@@ -454,6 +454,8 @@ fn unique(
     other: Option<&Converted>,
     other_label: Option<String>,
 ) {
+    // A rule for the rest: QGIS's "all other values".
+    style.other_values |= other.is_some();
     let mut class_strokes = BTreeMap::new();
     let mut class_fills = BTreeMap::new();
     let mut class_labels = BTreeMap::new();
@@ -486,6 +488,7 @@ fn unique(
         class_fills,
         other_fills,
         expression,
+        keep_order: false,
     });
 }
 

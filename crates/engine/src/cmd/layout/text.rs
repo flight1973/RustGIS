@@ -2,37 +2,40 @@
 
 use super::*;
 
-/// For each layout, the map its `{map}` texts name: the one its first map frame shows, as the
-/// project names it; None when that frame or its map is gone.
-pub(crate) fn maps_layouts_name(project: &crate::project::Project) -> Vec<Option<String>> {
+/// For each layout, the map its `{map}` texts name: the id of its first map frame and the map it
+/// shows, as the project names it; None when that frame or its map is gone.
+pub(crate) fn maps_layouts_name(project: &crate::project::Project) -> Vec<Option<(u32, String)>> {
     let named = |l: &Layout| {
         let frame = l.first_frame().and_then(|id| l.element(id))?;
         let ElementKind::MapFrame { map, .. } = &frame.kind else { return None };
-        crate::render::layout::map_index(&project.maps, map).and_then(|i| project.maps.get(i)).map(|m| m.name.clone())
+        crate::render::layout::map_index(&project.maps, map).and_then(|i| project.maps.get(i)).map(|m| (frame.id, m.name.clone()))
     };
     project.layouts.iter().map(named).collect()
 }
 
 /// Says which `{map}` texts a change (`before` it, [`maps_layouts_name`], layouts in the same
 /// order) left naming another map or none: `{map}` follows the layout's first map frame, which
-/// is the lowest in the drawing order, so removing or reordering frames can change it. One
-/// notice for each, with the count.
-pub(crate) fn say_map_texts(s: &mut Session, before: &[Option<String>]) {
+/// is the lowest in the drawing order, so removing or reordering frames can change it, and
+/// renaming its map renames it. One notice for each, with the count.
+pub(crate) fn say_map_texts(s: &mut Session, before: &[Option<(u32, String)>]) {
     let after = maps_layouts_name(&s.project);
-    let (mut empty, mut moved) = (Vec::new(), Vec::new());
+    let (mut empty, mut moved, mut renamed) = (Vec::new(), Vec::new(), Vec::new());
     // The layouts whose first frame shows another map, or none: their texts' layer statistics
     // (#2853) are read from it.
     let mut figures = Vec::new();
     for (i, (l, (was, now))) in s.project.layouts.iter().zip(before.iter().zip(&after)).enumerate() {
-        let Some(was) = was else { continue };
-        if now.as_ref().is_none_or(|now| !now.eq_ignore_ascii_case(was)) {
+        let Some((was_frame, was)) = was else { continue };
+        if now.as_ref().is_none_or(|(_, now)| !now.eq_ignore_ascii_case(was)) {
             figures.push(i);
         }
         let n = l.elements.iter().filter(|e| matches!(&e.kind, ElementKind::Text { text, .. } if text.contains("{map}"))).count();
         match now {
             _ if n == 0 => {}
             None => empty.push((l.name.as_str(), n)),
-            Some(now) if !now.eq_ignore_ascii_case(was) => moved.push((l.name.as_str(), n, now.as_str())),
+            // The same frame showing another name: its map was renamed (a map's frame follows its
+            // renames, and no other map takes a name one has), not another frame made first.
+            Some((frame, now)) if !now.eq_ignore_ascii_case(was) && frame == was_frame => renamed.push((l.name.as_str(), n, now.as_str())),
+            Some((_, now)) if !now.eq_ignore_ascii_case(was) => moved.push((l.name.as_str(), n, now.as_str())),
             Some(_) => {}
         }
     }
@@ -46,8 +49,22 @@ pub(crate) fn say_map_texts(s: &mut Session, before: &[Option<String>]) {
     let mut said = Vec::new();
     if let Some(whose) = notice {
         let have = if n == 1 { "has" } else { "have" };
-        said.push(format!("{whose} {have} no map frame showing a map to name, so {{map}} draws empty"));
+        said.push(format!("{whose} {have} no first map frame showing a map in the project, so {{map}} draws empty"));
     }
+    let n: usize = renamed.iter().map(|(_, n, _)| n).sum();
+    let notice = match renamed.as_slice() {
+        [] => None,
+        [(name, _, map)] => {
+            Some(format!("Layout '{name}': its map is now named '{map}', so {} {} it", texts(n), if n == 1 { "names" } else { "name" }))
+        }
+        more => Some(format!(
+            "{} layouts: their map was renamed, so {} {} it by its new name",
+            more.len(),
+            texts(n),
+            if n == 1 { "names" } else { "name" }
+        )),
+    };
+    said.extend(notice);
     let n: usize = moved.iter().map(|(_, n, _)| n).sum();
     let notice = match moved.as_slice() {
         [] => None,
@@ -127,16 +144,17 @@ pub(crate) fn align_footer(
     }
 }
 
-pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends and scale bars take textSize";
+pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends, scale bars, tables and colorbars take textSize";
 
 /// Says how many lines of the text `id` of the layout `li` don't fit its box (#2346), as the
 /// layout view and an export count them: on the series' current page, measured at 300 dpi as a
 /// wrapped text is broken, and, a notice of its own, that its ink runs off the page (#2703). A
 /// `lines` of false (a move or a turn, which change no line) says only the edge. For a scale bar
-/// `id`, whether its box is too short for its labels or one runs off the page (#2581).
+/// `id`, whether its box is too short for its labels or one runs off the page (#2581). A legend's
+/// title is said as a text's lines are, its wrapped lines that its box has no height for (#3129).
 pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, lines: bool) {
     let bar = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
-        Some(ElementKind::Text { .. }) => false,
+        Some(ElementKind::Text { .. } | ElementKind::Legend { .. }) => false,
         Some(ElementKind::ScaleBar { .. }) => true,
         _ => return,
     };
@@ -172,17 +190,21 @@ pub(in crate::cmd::layout) fn first_frame_map(s: &Session, li: usize) -> Option<
     }
 }
 
-/// [`say_text_statistics`] for every text of the layout `li`, a publication's or an import's, which
-/// come with their texts already in it.
+/// What [`say_text_statistics`] says, for every text of the layout `li`, a publication's or an
+/// import's, which come with their texts already in it; their figures read together, one pass over
+/// each layer.
 pub(in crate::cmd::layout) fn say_layout_text_statistics(s: &mut Session, li: usize) {
-    let texts: Vec<u32> = s
-        .project
-        .layouts
-        .get(li)
-        .map(|l| l.elements.iter().filter(|e| matches!(e.kind, ElementKind::Text { .. })).map(|e| e.id).collect())
-        .unwrap_or_default();
-    for id in texts {
-        say_text_statistics(s, li, id);
+    let Some(l) = s.project.layouts.get(li) else { return };
+    let texts: Vec<&str> = l
+        .elements
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ElementKind::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    for w in rustgis_render::layout::statistic_notices_each(l, &s.project.maps, &texts).into_iter().flatten() {
+        s.warn(w);
     }
 }
 
@@ -204,10 +226,22 @@ pub(in crate::cmd::layout) fn say_text_statistics(s: &mut Session, li: usize, id
 
 /// What the element `id` of the layout `li` loses of its text on the page its series shows, as
 /// an export at 300 dpi measures it ([`rustgis_render::layout::text_loss`]).
-pub(in crate::cmd::layout) fn text_fit_loss(s: &Session, li: usize, id: u32) -> Option<rustgis_render::layout::TextLoss> {
+pub(in crate::cmd::layout) fn text_fit_loss(s: &mut Session, li: usize, id: u32) -> Option<rustgis_render::layout::TextLoss> {
     let l = s.project.layouts.get(li)?;
     let page = l.series.as_ref().map_or(0, |sr| sr.page);
-    let series = series_info(s, li, page);
+    let reads_page = matches!(&l.element(id)?.kind, ElementKind::Text { text, .. }
+        if rustgis_map::layout::PAGE_TOKENS.iter().any(|(token, _)| *token != "{layout}" && text.contains(token)));
+    let series = if reads_page {
+        match series_info(s, li, page) {
+            Ok(series) => series,
+            Err(error) => {
+                s.warn(error);
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     let info = rustgis_render::layout::PageInfo {
         page: page + 1,
         pages: series.as_ref().map_or(1, |i| i.0),
@@ -316,10 +350,42 @@ pub(crate) fn text_block_settings(p: &Value, current: (TextVAlign, f64, TextCase
     Ok((valign, spacing, case))
 }
 
-/// What a `font` given for an element that isn't a text is told.
-pub(in crate::cmd::layout) const ONLY_TEXT_FONT: &str = "only text elements take a font or a fallback";
+/// The keys a scale bar's (#3633) or north arrow's (#3645) halo is given by.
+pub(in crate::cmd::layout) const HALO_KEYS: [&str; 3] = ["halo", "haloColor", "haloWidth"];
 
-/// Whether `p` gives a `font` or a `fallback`, which only text elements take.
+/// What halo keys given for an element that takes none are told.
+pub(in crate::cmd::layout) const ONLY_HALO: &str = "only scale bars and north arrows take a halo";
+
+/// An element's halo from [`HALO_KEYS`] in `p` over `current`, its colour and width read as
+/// `labels.style` reads a label's: ""/null the automatic colour, a width held to its range and
+/// null the default one.
+pub(in crate::cmd::layout) fn text_halo(p: &Value, current: TextHalo) -> Result<TextHalo, String> {
+    let on = match p.get("halo") {
+        None | Some(Value::Null) => current.on,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("halo is true or false".into()),
+    };
+    let color = match p.get("haloColor") {
+        None => current.color,
+        Some(Value::Null) => None,
+        Some(Value::String(c)) if c.trim().is_empty() => None,
+        Some(v) => Some(v.as_str().and_then(Rgba::from_hex).ok_or("haloColor must be #RRGGBB or #RRGGBBAA")?),
+    };
+    let range = rustgis_map::symbology::HALO_WIDTH;
+    let width = match p.get("haloWidth") {
+        None => current.width,
+        Some(Value::Null) => TEXT_HALO_PT,
+        Some(_) => f(p, "haloWidth").ok_or("haloWidth must be a number of points, or null")?.clamp(*range.start(), *range.end()),
+    };
+    Ok(TextHalo { on, color, width })
+}
+
+/// What a `font` given for an element that draws no text of a chosen family is told.
+pub(in crate::cmd::layout) const ONLY_TEXT_FONT: &str =
+    "only text elements, north arrows, scale bars and legends take a font or a fallback";
+
+/// Whether `p` gives a `font` or a `fallback`, which only text elements, north arrows,
+/// scale bars and legends take.
 pub(in crate::cmd::layout) fn gives_font(p: &Value) -> bool {
     ["font", "fallback"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
 }

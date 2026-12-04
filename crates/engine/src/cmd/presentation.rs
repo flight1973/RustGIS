@@ -1,7 +1,6 @@
 //! Publish › Presentation (New and Import Presentation), Publish › Page (Map, Blank, Image, Video), and
 //! Publish › Save As (Presentation File) and Output (Export Presentation): presentations.
 
-use base64::Engine;
 use rustgis_geom::Coord;
 use rustgis_map::Rgba;
 use rustgis_map::layout::{ElementKind, FrameShape, Layout};
@@ -414,6 +413,8 @@ pub fn page_layout(s: &Session, pres: &Presentation, page: &Page) -> Layout {
                     extent_of: None,
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,
                     extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+                    more_extents: Vec::new(),
+                    extent_numbers: false,
                     border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                     border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                     bearing: 0.0,
@@ -431,7 +432,11 @@ pub fn page_layout(s: &Session, pres: &Presentation, page: &Page) -> Layout {
                 let k = (bw / iw.max(1) as f64).min(bh / ih.max(1) as f64);
                 (iw as f64 * k, ih as f64 * k)
             });
-            l.add("Picture", (m + (bw - pw) / 2.0, top + (bh - ph) / 2.0, pw, ph), ElementKind::Picture { image: image.clone() });
+            l.add(
+                "Picture",
+                (m + (bw - pw) / 2.0, top + (bh - ph) / 2.0, pw, ph),
+                ElementKind::Picture { image: image.clone(), source: None },
+            );
             if let PageKind::Video { source, .. } = &page.kind {
                 l.add(
                     "Play",
@@ -513,8 +518,8 @@ pub fn export_bytes(s: &mut Session, i: usize, format: &str, dpi: f64) -> Result
     export_within(s, i, format, dpi, super::exports::Output::UNLIMITED)
 }
 
-/// [`export_bytes`] for the file `out` describes: a downloaded PDF or slideshow stops at the page
-/// that passes its room.
+/// [`export_bytes`] for the file `out` describes: a downloaded file, and the pages of a PDF or
+/// slideshow as they are drawn, are stopped as they pass its room.
 fn export_within(s: &mut Session, i: usize, format: &str, dpi: f64, out: super::exports::Output<'_>) -> Result<(Vec<u8>, usize), String> {
     let revision = |s: &Session| {
         rustgis_render::archive_revisions(s.project.presentations.get(i).into_iter().flat_map(|p| {
@@ -525,11 +530,39 @@ fn export_within(s: &mut Session, i: usize, format: &str, dpi: f64, out: super::
         }))
     };
     let before = revision(s);
-    let result = super::share::saying_shadows(s, "The presentation", |s| export_bytes_inner(s, i, format, dpi, out));
+    // The frames whose credits the pages cut off, each named by its page ([`page_credited`]).
+    let mut credits = Vec::new();
+    let result = super::share::saying_shadows(s, "The presentation", |s| export_bytes_inner(s, i, format, dpi, out, &mut credits));
     let (bytes, pages) = before.finish_revision(revision(s), Some(result), "could not draw the presentation")??;
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, true) {
+        s.warn(format!("The presentation: {note}"));
+    }
     // With what a PDF or a slideshow holds around its pages.
     out.check(bytes.len())?;
     Ok((bytes, pages))
+}
+
+/// `f`, drawing page `k` of presentation `i`, and the map frames of it whose credits were cut
+/// off, added to `kept` named by their page: each page is a layout of its own, its elements
+/// numbered from 1 and its name its title, which two pages can share, so only the page's number
+/// tells the frames apart. A page drawn twice (a vector page too large, redrawn as a picture) is
+/// kept once.
+fn page_credited<T>(
+    s: &mut Session,
+    i: usize,
+    k: usize,
+    kept: &mut Vec<rustgis_render::layout::CutCredit>,
+    f: impl FnOnce(&mut Session) -> T,
+) -> T {
+    let title = s.project.presentations.get(i).and_then(|p| p.pages.get(k)).map(|p| p.title.clone()).unwrap_or_default();
+    let (out, found) = rustgis_render::layout::cut_credits(|| f(s));
+    for mut c in found {
+        c.layout = Some(format!("{title} (page {})", k + 1));
+        if !kept.contains(&c) {
+            kept.push(c);
+        }
+    }
+    out
 }
 
 fn export_bytes_inner(
@@ -538,6 +571,7 @@ fn export_bytes_inner(
     format: &str,
     dpi: f64,
     out: super::exports::Output<'_>,
+    credits: &mut Vec<rustgis_render::layout::CutCredit>,
 ) -> Result<(Vec<u8>, usize), String> {
     // Only the size and name are copied: the pages can hold many megabytes of pictures, so each
     // is read in place after it's drawn.
@@ -547,8 +581,8 @@ fn export_bytes_inner(
         return Err("the presentation has no pages".into());
     }
     if format == "png" {
-        let img = draw_page(s, i, 0, dpi)?;
-        return Ok((img.encode_png().map_err(|e| e.to_string())?, 1));
+        let img = page_credited(s, i, 0, credits, |s| draw_page(s, i, 0, dpi))?;
+        return Ok((out.held_to(|limit| rustgis_render::png::within(&img, limit))?, 1));
     }
     let mut pdf_pages = Vec::new();
     let mut slides = String::new();
@@ -557,20 +591,24 @@ fn export_bytes_inner(
     let (mut frames_pictured, mut pages_pictured) = (Vec::new(), Vec::new());
     for k in 0..n {
         if format == "pdf" {
-            let (page, pictured) = pdf_page(s, i, k, dpi, (width, height))?;
+            let (page, pictured) = page_credited(s, i, k, credits, |s| pdf_page(s, i, k, dpi, (width, height)))?;
             if page.overflowed() {
                 // Too large for vectors all the same: the page as one picture.
                 pages_pictured.push(k + 1);
-                pdf_pages.push(rustgis_render::pdf::Page::new(&draw_page(s, i, k, dpi)?, width, height));
+                pdf_pages.push(rustgis_render::pdf::Page::new(
+                    &page_credited(s, i, k, credits, |s| draw_page(s, i, k, dpi))?,
+                    width,
+                    height,
+                ));
             } else {
                 frames_pictured.extend(pictured);
                 pdf_pages.push(page);
             }
             held += pdf_pages.last().map_or(0, rustgis_render::pdf::Page::len);
         } else {
-            let img = draw_page(s, i, k, dpi)?;
+            let img = page_credited(s, i, k, credits, |s| draw_page(s, i, k, dpi))?;
             let page = s.project.presentations.get(i).and_then(|p| p.pages.get(k)).ok_or("no page")?;
-            let png = base64::engine::general_purpose::STANDARD.encode(img.encode_png().map_err(|e| e.to_string())?);
+            let png = out.held_to(|limit| rustgis_render::png::base64_within(&img, limit, slides.len()))?;
             held += png.len();
             let body = match &page.kind {
                 // The poster is the drawn page, which already shows the title and caption. The
@@ -608,7 +646,7 @@ fn export_bytes_inner(
     crate::durable::notify(s, &output_report);
     if format == "pdf" {
         super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
-        return Ok((rustgis_render::pdf::write(&pdf_pages, &name), n));
+        return Ok((out.held_to(|limit| rustgis_render::pdf::write_within(&pdf_pages, &name, limit))?, n));
     }
     let html = format!(
         r#"<!doctype html>

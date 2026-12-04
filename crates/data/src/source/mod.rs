@@ -207,7 +207,7 @@ impl SourceInfo {
 /// The note of some columns a reader left out, counting them and naming the first 12 with their
 /// kind ("photo (binary)"): `what` says it for one column, then for several. `None` when there
 /// are none.
-pub(crate) fn columns_note(cols: &[(String, String)], what: [&str; 2]) -> Option<String> {
+pub(crate) fn columns_note(cols: &[(String, String)], what: [&str; 2]) -> Option<crate::loss::Note> {
     const NAMED: usize = 12;
     let [one, several] = what;
     let n = cols.len();
@@ -218,7 +218,10 @@ pub(crate) fn columns_note(cols: &[(String, String)], what: [&str; 2]) -> Option
     };
     let named: Vec<String> = cols.iter().take(NAMED).map(|(name, kind)| format!("{name} ({kind})")).collect();
     let more = if n > NAMED { format!(" and {} more", n - NAMED) } else { String::new() };
-    Some(format!("{n} column{} {what}: {}{more}", if n == 1 { "" } else { "s" }, named.join(", ")))
+    Some(crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedColumn,
+        format!("{n} column{} {what}: {}{more}", if n == 1 { "" } else { "s" }, named.join(", ")),
+    ))
 }
 
 /// A read: the features intersecting `extent` (longitude/latitude; `None` = all), at most `limit`.
@@ -470,11 +473,8 @@ pub fn not_utf8_note(fields: &[crate::Field], counts: &[usize], encoding: &str) 
         return None;
     }
     // A GeoPackage's text is UTF-8 by its standard: no file chooses another.
-    let (encoding, cause) = if encoding == GEOPACKAGE_TEXT {
-        ("UTF-8", "a GeoPackage holds its text in UTF-8".to_string())
-    } else {
-        (encoding, crate::dbf::cause(encoding))
-    };
+    let (encoding, cause) =
+        if encoding == GEOPACKAGE_TEXT { ("UTF-8", "a GeoPackage holds its text in UTF-8") } else { (encoding, crate::dbf::ENCODING_HINT) };
     let what = if total == 1 {
         format!("1 text value isn't valid {encoding} and was")
     } else {
@@ -520,6 +520,20 @@ pub fn rounded_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<c
         }
     };
     Some(crate::loss::Note::loss(crate::loss::LossCode::ChangedRounded, text))
+}
+
+/// What a read proves about its window's positions in the layer.
+#[derive(Clone, Copy)]
+pub enum WindowRowOrder {
+    /// The read returned every feature in layer order.
+    WholeLayer,
+    /// IDs are increasing and are the zero-based layer positions plus this first ID.
+    IdsStartingAt(u64),
+}
+
+/// A view containing the file prefix can prove its record ids are dense row numbers.
+fn dense_one_based_prefix(rows: &[Feature]) -> Option<WindowRowOrder> {
+    rows.iter().enumerate().all(|(i, row)| row.id == i as u64 + 1).then_some(WindowRowOrder::IdsStartingAt(1))
 }
 
 /// A vector data source read in place.
@@ -589,6 +603,13 @@ pub trait FeatureSource: Send + Sync {
         let in_own = req.own.is_some_and(|(crs, _)| crs == self.coord_crs());
         self.visit_chunks(if in_own { None } else { req.extent }, bytes, visit)
     }
+    /// Whether [`FeatureSource::visit_request_chunks`] narrows a box in the source's own system
+    /// itself (an index read by that box, as a Shapefile's), rather than visiting every feature:
+    /// a caller sampling a view walks the request only where this costs no more than the extent.
+    /// Not [`FeatureSource::reads_own_box`], which is about `read` and is true for more sources.
+    fn walks_own_box(&self) -> bool {
+        false
+    }
     fn info(&self) -> &SourceInfo;
     /// The coordinate system of the features it gives: a file read in place gives them as the file
     /// holds them, in its own system (Shapefile, GeoPackage, FlatGeobuf, GeoParquet, GeoJSON); a
@@ -603,11 +624,17 @@ pub trait FeatureSource: Send + Sync {
     /// ([`Request::own`]) tests its features against that box (a file read in place, PostGIS), so
     /// a map in that system keeps its window in map units for it. A complete visit does so only
     /// where the source says so through [`FeatureSource::visit_request_chunks`]. A source that reads by the longitude/latitude extent
-    /// whatever it is given (another database, a service, a converted copy) says no: its window is
+    /// whatever it is given (another database, a service) says no: its window is
     /// kept in longitude/latitude, as it reads.
     fn reads_own_box(&self) -> bool {
         false
     }
+    /// The window's ordering, when it proves the positions of its rows in the whole layer.
+    /// Physical record positions alone are insufficient when earlier records can be skipped.
+    fn window_row_order(&self, _batch: &Batch) -> Option<WindowRowOrder> {
+        None
+    }
+
     /// The encoding the source's text values are read in, for the notice of those that aren't
     /// valid in it ([`not_utf8_note`]).
     fn text_encoding(&self) -> &'static str {
@@ -629,9 +656,10 @@ pub trait FeatureSource: Send + Sync {
     fn field_range(&self, _field: &str) -> Option<(f64, f64)> {
         None
     }
-    /// Whether the source holds more features than the `n` read, asked of it when its count
-    /// ([`SourceInfo::count`]) may be wrong and it can tell without reading them all (a
-    /// GeoPackage's kept count, #2898); `None` when its count is taken as it is, or it can't tell.
+    /// Whether the source holds more features than the `n` read, where it can tell without reading
+    /// them all and its [`SourceInfo::count`] may be wrong (a GeoPackage's kept count, #2898).
+    /// Asked of every source by `SourceLayer::holds_only`; `None` when its count is taken as it
+    /// is, or it can't tell.
     fn holds_more_than(&self, _n: u64) -> Option<bool> {
         None
     }
@@ -688,13 +716,24 @@ pub trait FeatureSource: Send + Sync {
     fn remote(&self) -> Option<std::sync::Arc<remote::Remote>> {
         None
     }
+    /// Keeps only the fields `names` names, in that order, leaving the others unread, for a source
+    /// that can (a Parquet table, #3539): `false` for one that reads them all.
+    fn keep_fields(&mut self, _names: &[String]) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Opens a file through its provider. `layer` names a table in a GeoPackage (default: the first).
 pub fn open_path(path: &Path, layer: Option<&str>) -> Result<Box<dyn FeatureSource>> {
+    open_path_for_fields(path, layer, &[])
+}
+
+/// Opens a linked file. GeoJSON reads properties by name and presents the saved names first.
+/// Formats with a declared column order retain that order.
+pub fn open_path_for_fields(path: &Path, layer: Option<&str>, saved: &[crate::Field]) -> Result<Box<dyn FeatureSource>> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     match ext(path).as_str() {
-        "parquet" | "geoparquet" => Ok(Box::new(parquet::ParquetSource::open_path(path, &name)?)),
+        "parquet" | "geoparquet" => parquet::open_any_path(path, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_path(path, &name)?)),
         "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path(path, &name)?)),
         #[cfg(not(target_arch = "wasm32"))]
@@ -702,12 +741,12 @@ pub fn open_path(path: &Path, layer: Option<&str>) -> Result<Box<dyn FeatureSour
         // Only large GeoJSON files are read in place (see `geojson`); `is_source_name` leaves
         // them out.
         #[cfg(not(target_arch = "wasm32"))]
-        "geojson" | "json" => Ok(Box::new(geojson::GeoJsonSource::open_path(path, &name)?)),
+        "geojson" | "json" => Ok(Box::new(geojson::GeoJsonSource::open_path_for_fields(path, &name, saved)?)),
         // Only large Shapefiles are read in place (see `shp`); `is_source_name` leaves them out.
         #[cfg(not(target_arch = "wasm32"))]
         "shp" => Ok(Box::new(shp::ShpSource::open_path(path, &name)?)),
         other => {
-            let _ = layer;
+            let _ = (layer, saved);
             Err(DataError::Unsupported(other.to_string()))
         }
     }
@@ -734,7 +773,7 @@ pub fn open_shared(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, layer: Optio
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let bytes = Shared(bytes);
     match ext(path).as_str() {
-        "parquet" | "geoparquet" => Ok(Box::new(parquet::ParquetSource::open_shared(bytes, &name)?)),
+        "parquet" | "geoparquet" => parquet::open_any_shared(bytes, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_shared(bytes, &name)?)),
         "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes(bytes.as_ref(), &name)?)),
         // The desktop reads GeoPackages with SQLite (and its R-tree); the browser, which has no
@@ -811,6 +850,42 @@ pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
     remote::drive_blocking(file, std::sync::Arc::new(move || open_file_now(f.clone())))
 }
 
+/// What reads a Parquet table by its web address, by range with only the columns `fields` names
+/// ([`parquet::read_table_now`], #3539), and the file it reads.
+type TableWork = std::sync::Arc<dyn Fn() -> Result<Option<(Dataset, ReadReport)>> + Send + Sync>;
+fn table_work(url: &str, fields: Option<Vec<String>>) -> (std::sync::Arc<remote::Remote>, TableWork) {
+    let file = remote::file(url);
+    let (f, name) = (file.clone(), url_name(file.url()));
+    (
+        file,
+        std::sync::Arc::new(move || {
+            // Caught on the desktop wherever a round runs (the read's thread, or a fetch's): a bug must
+            // not leave its read waiting forever, so it ends the read with the bug's message. A round
+            // that asked for parts before it panicked has those fetched first, and a later round
+            // ends the read. The browser's build aborts on a panic, so nothing is caught there.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parquet::read_table_now(&f, &name, fields.as_deref())))
+                .unwrap_or_else(|payload| Err(crate::DataError::Format(crate::incident::bug("Reading the table", payload.as_ref()))))
+        }),
+    )
+}
+
+/// A Parquet table by its web address, read by range with only the columns `fields` names
+/// ([`parquet::read_table_now`], #3539). As [`remote::drive`] runs it, the first read (parts
+/// already fetched decoded) is on the caller's thread, and the reads after it as the fetches land.
+/// A read's decode runs to its end once started: a `remote::Still` stops only the fetches between
+/// reads. `done` gets `None` for a file with a geometry column.
+pub fn read_table_url(url: &str, fields: Option<Vec<String>>, done: Box<dyn FnOnce(Result<Option<(Dataset, ReadReport)>>) + Send>) {
+    let (file, work) = table_work(url, fields);
+    remote::drive(file, work, done);
+}
+
+/// [`read_table_url`], waiting for it: `None` for a file with a geometry column.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_table_url_blocking(url: &str, fields: Option<Vec<String>>) -> Result<Option<(Dataset, ReadReport)>> {
+    let (file, work) = table_work(url, fields);
+    remote::drive_blocking(file, work)
+}
+
 /// What a [`query_url`] read: the fields (the file's, then the nested columns asked for) and the
 /// rows.
 pub type Queried = (Vec<crate::Field>, Batch);
@@ -818,6 +893,10 @@ pub type Queried = (Vec<crate::Field>, Batch);
 fn query_now(file: &std::sync::Arc<remote::Remote>, columns: &[String], req: &Request) -> Result<Queried> {
     let cols: Vec<&str> = columns.iter().map(String::as_str).collect();
     let src = parquet::ParquetSource::open_remote(file.clone(), &url_name(file.url()))?.with_columns(&cols).exact();
+    // A caller takes the rows' places for longitude/latitude, and has no notices.
+    if let Some(why) = src.refusal() {
+        return Err(DataError::Format(format!("GeoParquet: {why}")));
+    }
     let batch = src.read(req)?;
     Ok((src.info().fields.clone(), batch))
 }
@@ -910,6 +989,10 @@ impl FeatureSource for Fetching {
 
     fn holds_more_than(&self, n: u64) -> Option<bool> {
         self.0.holds_more_than(n)
+    }
+
+    fn window_row_order(&self, batch: &Batch) -> Option<WindowRowOrder> {
+        self.0.window_row_order(batch)
     }
 
     fn says_unplaced_at_open(&self) -> bool {

@@ -45,6 +45,7 @@ const DATA_EXTS: &[&str] = &[
     "shx",
     "prj",
     "cpg",
+    "cst",
     "kml",
     "kmz",
     "gpx",
@@ -298,7 +299,13 @@ pub fn start() {
             match result {
                 Ok(()) => el.remove(),
                 Err(e) => {
-                    el.set_inner_html(&format!("<p>RustGIS failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>"))
+                    el.set_text_content(None);
+                    for line in [format!("RustGIS failed to start: {e:?}"), "A browser with WebGPU or WebGL2 is required.".into()] {
+                        if let Ok(p) = document.create_element("p") {
+                            p.set_text_content(Some(&line));
+                            let _ = el.append_child(&p);
+                        }
+                    }
                 }
             }
         }
@@ -381,8 +388,12 @@ impl Embed {
             if !e.source().is_some_and(|s| js_sys::Object::is(&s, &from)) {
                 return;
             }
+            let sender = e.origin();
+            if !crate::embed::valid_origin(&sender) {
+                return;
+            }
             let mut origin = o.borrow_mut();
-            if origin.as_deref().is_some_and(|known| known != e.origin()) {
+            if origin.as_deref().is_some_and(|known| known != sender) {
                 return;
             }
             let Some(text) = js_sys::JSON::stringify(&e.data()).ok().and_then(|t| t.as_string()) else {
@@ -392,7 +403,7 @@ impl Embed {
                 return;
             };
             if crate::embed::parse(&value).is_some() {
-                origin.get_or_insert_with(|| e.origin());
+                origin.get_or_insert(sender);
                 q.borrow_mut().push(value);
                 ctx.request_repaint();
             }
@@ -530,9 +541,19 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
         );
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
     }
+    let markers = if mark.is_empty() || mark == rustgis_ui_egui::SHAPEFILE_PICK {
+        crate::picker::cst_markers(files.iter().map(|file| file.name()))
+    } else {
+        Default::default()
+    };
     let mut too_large = Vec::new();
     for file in files {
         let name = file.name();
+        // Data sidecars travel as presence markers; script and tool pickers keep their own reads.
+        if markers.contains(&name.to_ascii_lowercase()) {
+            read.push((name, Vec::new()));
+            continue;
+        }
         let shortcut = mark == rustgis_ui_egui::SHORTCUT_PICK || (mark.is_empty() && name.to_ascii_lowercase().ends_with(".rgisshortcuts"));
         if shortcut && file.size() > rustgis_ui_egui::SHORTCUT_FILE_MAX_BYTES as f64 {
             notes
@@ -558,6 +579,7 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
             read.push((name, bytes));
         }
     }
+    crate::picker::discard_failed_cst_markers(&mut read, &markers);
     if let Some(first) = too_large.first() {
         let why = rustgis_ui_egui::rustgis_assistant::attach::too_large(first.clone());
         let text = if too_large.len() == 1 {
@@ -686,8 +708,8 @@ fn read_bitmap(bitmap: &web_sys::ImageBitmap, w: u32, h: u32) -> Result<Vec<u8>,
 /// How long a tile or document fetch may go without anything coming in: the answer's headers,
 /// or the next part of its body. A slow but steady answer is never cut off; one that stalls is
 /// given up, so it doesn't stay under way forever, holding its server's place in the queue.
-/// So is a picture the pop-up fetches. Downloads the user asked for have none
-/// (`cache::gives_up_when_stalled`).
+/// So are a picture the pop-up fetches and the parts of a file read in place. Whole downloads
+/// the user asked for have none (`cache::gives_up_when_stalled`).
 const STALL_MS: i32 = 30_000;
 
 /// What a step of a fetch waits for, or `None` once it has gone [`STALL_MS`] with nothing (the
@@ -767,6 +789,11 @@ async fn fetch_reached(
                 let max = limit.map(|n| n as u64).unwrap_or(64 << 20);
                 let (url, tail) = cache::split_tail(url);
                 let (url, range) = cache::split_range(url);
+                if let Some((a, b)) = range
+                    && cache::range_len(a, b).is_none()
+                {
+                    return Err("byte range is inverted or its length overflows".into());
+                }
                 // Share native GET routing: explicit service logins outrank implicit S3 endpoint signing.
                 let bound = url;
                 let prepared = cache::prepare_get(url)?;
@@ -796,7 +823,7 @@ async fn fetch_reached(
                 };
                 // A Copernicus Data Space sign-in's token goes to its data hosts only, as on the
                 // desktop; the request then refuses any redirect, so it never leaves them.
-                let copernicus = if prepared.signed || login.is_some() { None } else { copernicus::authorization(url) };
+                let copernicus = crate::request::copernicus_authorization(bare, login.is_some(), url);
                 // Only the request carries credentials: messages and cache keys keep the original address.
                 let request = arcgis.as_deref().unwrap_or(login_url);
                 // URL parsing in a browser can normalize a numeric or escaped hostname. Judge
@@ -1179,13 +1206,15 @@ async fn http(
     let limit = reply_limit(&req);
     let err = |e: wasm_bindgen::JsValue| format!("{e:?}");
     if !allowed_url(&req.url) {
-        return Err(format!("{}: only HTTPS addresses, or plain HTTP on this computer or network, are allowed", req.url).into());
+        return Err(crate::request::disallowed_assistant_url_error(&req.url).into());
     }
     let window = web_sys::window().ok_or("no window")?;
     let init = web_sys::RequestInit::new();
     init.set_method(req.method);
-    // The API key is never carried on to another address.
+    // The API key is never carried on to another address; no cookies or referrer leave with it.
     init.set_redirect(web_sys::RequestRedirect::Error);
+    init.set_credentials(web_sys::RequestCredentials::Omit);
+    init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
     let headers = web_sys::Headers::new().map_err(err)?;
     for (k, v) in &req.headers {
         headers.set(k, v).map_err(err)?;
@@ -1389,7 +1418,7 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             } else if purpose == "script" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Script"), &["txt"])
             } else if purpose == "shapefile" {
-                rfd::AsyncFileDialog::new().add_filter("Shapefile", &["shp", "dbf", "shx", "prj", "cpg", "zip"])
+                rfd::AsyncFileDialog::new().add_filter("Shapefile", &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"])
             } else if let Some(exts) = crate::picker::filter_extensions(purpose) {
                 let label = if purpose == "project" {
                     rustgis_ui_egui::tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")

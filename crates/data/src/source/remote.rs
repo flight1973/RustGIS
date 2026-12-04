@@ -515,7 +515,9 @@ impl Remote {
     }
 
     /// The requests that fetch what reads found missing: rounded out, merged and split into
-    /// pieces of a bounded size. Forgets them.
+    /// pieces of a bounded size. Forgets them. Parts asked for exactly ([`Remote::want`], a read's
+    /// plan of the columns it keeps) are merged only when they touch, so the bytes between them
+    /// (columns left out) aren't fetched; others are merged across a [`GAP`].
     fn take_missing(&self, drive: u64) -> Vec<Want> {
         let mut s = self.lock();
         let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut s.missing).into_iter().partition(|m| m.0 == drive);
@@ -524,27 +526,30 @@ impl Remote {
         let (tails, others): (Vec<_>, Vec<_>) = std::mem::take(&mut s.missing_tail).into_iter().partition(|t| t.0 == drive);
         s.missing_tail = others.into_iter().filter(|t| t.0 != 0).collect();
         let tail = tails.into_iter().map(|t| t.1).max();
-        let mut ranges: Vec<(u64, u64)> = mine
+        let mut ranges: Vec<(u64, u64, bool)> = mine
             .into_iter()
             .map(|(_, a, b, exact)| {
                 let (a, b) = if exact { (a, b) } else { (a / MIN_FETCH * MIN_FETCH, b.div_ceil(MIN_FETCH).saturating_mul(MIN_FETCH)) };
                 match s.end {
-                    Some(end) => (a.min(end), b.min(end)),
-                    None => (a, b),
+                    Some(end) => (a.min(end), b.min(end), exact),
+                    None => (a, b, exact),
                 }
             })
-            .filter(|(a, b)| a < b)
+            .filter(|(a, b, _)| a < b)
             .collect();
         ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in ranges {
+        let mut merged: Vec<(u64, u64, bool)> = Vec::new();
+        for (a, b, exact) in ranges {
             match merged.last_mut() {
-                Some(last) if a <= last.1.saturating_add(GAP) => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
+                Some(last) if a <= last.1 || (!exact && !last.2 && a <= last.1.saturating_add(GAP)) => {
+                    last.1 = last.1.max(b);
+                    last.2 &= exact;
+                }
+                _ => merged.push((a, b, exact)),
             }
         }
         let mut out = Vec::new();
-        for (a, b) in merged {
+        for (a, b, _) in merged {
             let mut at = a;
             // `at < b`, so each piece ends past where it starts, even at the end of the range.
             while at < b {
@@ -663,6 +668,14 @@ pub fn forget() {
 /// Forgets the fetched parts of one file (after the address's login changed).
 pub fn forget_file(url: &str) {
     files().lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.url != url);
+}
+
+/// Forgets the fetched parts of every file of `urls`, going through the files once for them all.
+pub fn forget_files(urls: &std::collections::HashSet<String>) {
+    if urls.is_empty() {
+        return;
+    }
+    files().lock().unwrap_or_else(|e| e.into_inner()).retain(|r| !urls.contains(&r.url));
 }
 
 /// The error a read that needs bytes gives (it runs again once they are fetched).
@@ -1004,6 +1017,19 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
 
+    /// Forgetting files together drops each of them and keeps the others.
+    #[test]
+    fn forgetting_files_together_drops_each_and_keeps_the_rest() {
+        let urls = ["https://forget-files.test/a.fgb", "https://forget-files.test/b.fgb", "https://forget-files.test/c.fgb"];
+        for url in urls {
+            file(url);
+        }
+        forget_files(&std::collections::HashSet::from([urls[0].to_string(), urls[1].to_string()]));
+        let held: Vec<String> = files().lock().unwrap().iter().map(|r| r.url.clone()).filter(|u| u.contains("forget-files.test")).collect();
+        assert_eq!(held, [urls[2]]);
+        forget_file(urls[2]);
+    }
+
     #[test]
     fn held_ranges_and_late_publications_are_revoked() {
         crate::login_address::set_validator(testing::validate_login);
@@ -1024,6 +1050,18 @@ mod tests {
         let replacement = crate::login_address::bind("eeeeeeeeeeeeeeee", "https://revoked.test", "https://revoked.test/file.fgb").unwrap();
         assert!(file(&replacement).bytes(0, 4).is_none());
         assert!(file("https://revoked.test/file.fgb").bytes(0, 4).is_none());
+    }
+
+    /// Parts a read plans (the columns it keeps) are fetched as asked: those a column left out
+    /// lies between are two requests, touching ones one, and neither takes the bytes between.
+    #[test]
+    fn planned_parts_leave_the_bytes_between_them() {
+        let r = Remote::new("https://x.org/t.parquet");
+        assert!(!r.want(100, 50) && !r.want(1_150, 50) && !r.want(150, 25));
+        assert_eq!(r.take_missing(0), vec![Want::Range(100, 175), Want::Range(1_150, 1_200)]);
+        // A part a read didn't plan is still rounded out, but a planned one near it stays apart.
+        assert!(r.bytes(10, 5).is_none() && !r.want(MIN_FETCH + 100, 10));
+        assert_eq!(r.take_missing(0), vec![Want::Range(0, MIN_FETCH), Want::Range(MIN_FETCH + 100, MIN_FETCH + 110)]);
     }
 
     #[test]

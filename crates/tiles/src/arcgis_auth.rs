@@ -898,7 +898,7 @@ mod native {
         if status >= 500 {
             return Err(format!("the portal answered HTTP {status}"));
         }
-        resp.into_body().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string())
+        crate::cache::read_bounded(resp.into_body(), 1 << 20)
     }
 
     /// Request preparation (including TLS setup) can wait; the final send has its own check.
@@ -919,7 +919,7 @@ mod native {
             .header("Accept", "application/json")
             .call()
             .map_err(|e| e.to_string())?;
-        resp.into_body().with_config().limit(4 << 20).read_to_vec().map_err(|e| e.to_string())
+        crate::cache::read_bounded(resp.into_body(), 4 << 20)
     }
 
     /// Starts signing in to `portal` (blank: ArcGIS Online) with an OAuth app's `client_id`:
@@ -1192,6 +1192,13 @@ mod native {
         assert!(revoke_all_with(refuse, vec![r(), r()]).is_err_and(|unsent| unsent == vec![r(), r()]));
         assert!(revoke_all_with(|_| Ok(()), vec![r()]).is_ok());
         assert!(revoke_all_with(refuse, Vec::new()).is_ok());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn sign_in_agents_use_no_proxy() {
+        assert!(agent(true).config().proxy().is_none());
+        assert!(agent(false).config().proxy().is_none());
     }
 
     /// The request line's target of an HTTP request.

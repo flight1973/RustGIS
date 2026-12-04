@@ -1189,8 +1189,8 @@ fn forgotten_as(url: &str) -> &str {
 
 /// Forgets every resource of `resources` ([`forgotten_as`]) as [`forget`] does, and every cached
 /// answer whose canonical resource is one of `bases`. The cached answers are gone through once for
-/// all of them; the archives, COG tiles and remote files of each resource are forgotten one
-/// resource at a time, each going through its own cache. Reads under way are kept, and [`request`]
+/// all of them, and so are the archives, COG tiles and remote files, each cache once. Reads under
+/// way are kept, and [`request`]
 /// and [`peek_from`] refuse what they complete under a wider reach.
 fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::collections::HashSet<String>) {
     // First: a tile answered from here on is dropped, and one answered before goes with the rest.
@@ -1207,11 +1207,9 @@ fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::
     });
     c.bytes = c.slots.values().map(Slot::bytes).sum();
     drop(c);
-    for url in resources {
-        crate::pmtiles::forget_archive(url);
-        crate::cog::forget_file(url);
-        rustgis_data::source::remote::forget_file(url);
-    }
+    crate::pmtiles::forget_archives(resources);
+    crate::cog::forget_files(resources);
+    rustgis_data::source::remote::forget_files(resources);
     // Map tiles made from a service's pictures, kept only while one is missing or on its way,
     // and their plans: all are made again (those kept in the cache stay till `clear`).
     crate::warp::forget();
@@ -1567,6 +1565,11 @@ fn decode_with(
 /// a fragment, so it never reaches the server, which gets a `Range` header instead.
 pub const RANGE: &str = "#rustgis-range=";
 
+/// Length of an inclusive byte range `a..=b`, or `None` when `a > b` or `b - a + 1` overflows `u64`.
+pub fn range_len(a: u64, b: u64) -> Option<u64> {
+    b.checked_sub(a)?.checked_add(1)
+}
+
 /// Splits an address into the address to fetch and the byte range it asks for, if any.
 pub fn split_range(url: &str) -> (&str, Option<(u64, u64)>) {
     match url.rsplit_once(RANGE) {
@@ -1631,9 +1634,14 @@ pub fn split_download_limit(url: &str) -> (&str, Option<usize>) {
 /// Whether the browser gives up a fetch of `url` that stalls, as an installed fetcher is handed it
 /// with `ceiling`. Tiles and documents are given up. So is a download kept to internet addresses
 /// ([`download_public_limited`]): its address comes from data, like a picture for the pop-up.
-/// A download the user named is not given up.
+/// A part of a file read in place (a byte range, or its last bytes) is given up too, as each read
+/// holds its place in the app's reads under way until its parts land (#3539). A whole download
+/// the user named is not given up.
 pub fn gives_up_when_stalled(url: &str, ceiling: crate::address::Reach) -> bool {
-    url.starts_with(TILE_SAMPLE) || split_download_limit(url).1.is_none() || ceiling == crate::address::Reach::Public
+    let (rest, limit) = split_download_limit(url);
+    let (rest, tail) = split_tail(rest);
+    let part = tail.is_some() || split_range(rest).1.is_some();
+    url.starts_with(TILE_SAMPLE) || limit.is_none() || part || ceiling == crate::address::Reach::Public
 }
 
 pub(crate) fn download_address(url: &str, max: usize) -> String {
@@ -2563,6 +2571,20 @@ fn premultiply(data: &mut [u8]) {
     }
 }
 
+/// Reads at most `max` decoded bytes from a response body, refusing a larger one ("larger than
+/// `max` bytes"): the wire bytes are bounded too, so a compressed answer can't expand past it. For
+/// the sign-in answers of Copernicus Data Space and ArcGIS portals.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_bounded(mut body: ureq::Body, max: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    body.with_config().limit(max as u64 + 2).reader().take(max as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    if buf.len() > max {
+        return Err(format!("larger than {max} bytes"));
+    }
+    Ok(buf)
+}
+
 /// Builds a native agent with `config` whose DNS resolver rejects forbidden addresses (such as
 /// link-local and cloud metadata endpoints) while still allowing loopback and local-network hosts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2577,10 +2599,10 @@ mod native {
     //! A tile costs one or two round trips plus the server's own time (Esri's World Imagery
     //! Wayback answers every tile with a redirect first), and the connections stay open between
     //! tiles, so fetching is bound by latency: how many requests are under way at once. Each
-    //! server gets up to [`PER_HOST`] of them (OpenStreetMap's tile servers [`PER_HOST_OSM`],
-    //! each of CDSE's data servers [`crate::copernicus::PER_HOST`], the connections its quota gives
-    //! a general account), and the workers share one agent, so a server never sees more open
-    //! connections than that.
+    //! server gets up to [`crate::schedule::cap`] of them ([`PER_HOST`], OpenStreetMap's tile
+    //! servers [`crate::schedule::PER_HOST_OSM`], each of CDSE's data servers
+    //! [`crate::copernicus::PER_HOST`], the connections its quota gives a general account), and the
+    //! workers share one agent, so a server never sees more open connections than that.
 
     use std::collections::HashMap;
     use std::sync::{Condvar, Mutex, OnceLock};
@@ -2645,12 +2667,9 @@ mod native {
     }
 
     /// Fetches under way at once, over all servers: two servers at their cap.
-    const WORKERS: usize = 2 * PER_HOST;
+    pub(super) const WORKERS: usize = 2 * PER_HOST;
     /// Fetches under way at once from one server.
-    const PER_HOST: usize = 16;
-    /// From the OpenStreetMap Foundation's tile servers, which ask for restraint: what every
-    /// version of RustGIS before this one used in all.
-    const PER_HOST_OSM: usize = 8;
+    const PER_HOST: usize = crate::schedule::PER_HOST;
     /// Requests waiting beyond this many are dropped, oldest first: the view moved on.
     const QUEUE: usize = 512;
 
@@ -2694,18 +2713,11 @@ mod native {
         crate::schedule::server(rest.get(..end).unwrap_or(rest))
     }
 
-    /// How many fetches may be under way at once from `host`.
+    /// How many fetches may be under way at once from `host`: [`crate::schedule::cap`]'s, except
+    /// that local reads (`""`) may take every worker here ([`WORKERS`]), whatever the browser's
+    /// scheduler allows them ([`crate::schedule::LOCAL`]; today both are 32).
     pub(super) fn cap(host: &str) -> usize {
-        let name = host.split(':').next().unwrap_or(host);
-        if host.is_empty() {
-            WORKERS
-        } else if name == "tile.openstreetmap.org" || name.ends_with(".tile.openstreetmap.org") {
-            PER_HOST_OSM
-        } else if crate::copernicus::has_quota(name) {
-            crate::copernicus::PER_HOST
-        } else {
-            PER_HOST
-        }
+        if host.is_empty() { WORKERS } else { crate::schedule::cap(host) }
     }
 
     /// The newest waiting job whose server is below its cap.
@@ -3713,7 +3725,8 @@ mod native {
             if let Some(local) = url.strip_prefix(LOCAL) {
                 let (path, range) = super::split_range(local);
                 let (a, b) = range.ok_or("a local read without a range")?;
-                return crate::pmtiles::read_file(path, a, b - a + 1)
+                let len = super::range_len(a, b).ok_or("a local read with an overflowing range")?;
+                return crate::pmtiles::read_file(path, a, len)
                     .map(|bytes| Fetched { bytes, origin: Origin::named(url) })
                     .map_err(Failure::from);
             }
@@ -3721,6 +3734,11 @@ mod native {
             let max = limit.unwrap_or(MAX_BYTES);
             let (url, mut tail) = super::split_tail(url);
             let (url, mut range) = super::split_range(url);
+            if let Some((a, b)) = range
+                && super::range_len(a, b).is_none()
+            {
+                return Err("byte range is inverted or its length overflows".into());
+            }
             // The last bytes asked for, while the file's length is asked for instead (see below).
             let mut measuring: Option<u64> = None;
             // Explicit service logins outrank implicit S3 endpoint signing.
@@ -3924,10 +3942,11 @@ mod native {
                 return Err(format!("larger than {max} bytes").into());
             }
             if let Some((a, b)) = range.filter(|_| whole) {
-                if buf.len() as u64 > b - a + 1 {
+                let len = super::range_len(a, b).ok_or("byte range is inverted or its length overflows")?;
+                if buf.len() as u64 > len {
                     return Err(rustgis_data::diagnostics::message_with_address(url, super::NO_RANGES).into());
                 }
-                buf.truncate(usize::try_from(b - a + 1).unwrap_or(usize::MAX));
+                buf.truncate(usize::try_from(len).unwrap_or(usize::MAX));
             }
             Ok(Fetched { bytes: buf, origin })
         };
@@ -4007,6 +4026,18 @@ mod native {
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
+    /// A sign-in answer of `max` bytes is read whole; one byte more is refused, as is an endless
+    /// one, which stops at `max + 1` bytes instead of growing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn read_bounded_refuses_an_answer_past_its_limit() {
+        let body = |n: usize| ureq::Body::builder().data(vec![b'a'; n]);
+        assert_eq!(read_bounded(body(16), 16).unwrap(), vec![b'a'; 16]);
+        assert!(read_bounded(body(17), 16).unwrap_err().contains("larger than 16 bytes"));
+        let endless = ureq::Body::builder().reader(std::io::repeat(b'x'));
+        assert!(read_bounded(endless, 64).unwrap_err().contains("larger than 64 bytes"));
+    }
+
     #[test]
     fn policy_refusals_group_paths_without_evicting_other_diagnostics() {
         let _turn = turn();
@@ -4889,8 +4920,9 @@ mod tests {
         assert_eq!(*ceilings.lock().unwrap(), [Reach::Public, Reach::Local]);
     }
 
-    /// A picture for the pop-up is given up in the browser when it stalls, as a tile is; a
-    /// download the user named, with or without a smaller budget, is not.
+    /// A picture for the pop-up is given up in the browser when it stalls, as a tile is, and so is
+    /// a part of a file read in place; a whole download the user named, with or without a smaller
+    /// budget, is not.
     #[test]
     fn only_downloads_the_user_named_wait_out_a_stall() {
         use crate::address::Reach;
@@ -4926,6 +4958,12 @@ mod tests {
             ]
         );
         assert!(gives_up_when_stalled("https://tiles.example/1/2/3.png", crate::address::Reach::Local));
+        // A part of a file read in place is given up; the whole file the user named is not.
+        let file = "https://data.example/t.parquet";
+        for part in [format!("{DOWNLOAD}{file}{RANGE}0-99"), format!("{DOWNLOAD}{file}{TAIL}8")] {
+            assert!(gives_up_when_stalled(&part, Reach::Local), "{part}");
+        }
+        assert!(!gives_up_when_stalled(&format!("{DOWNLOAD}{file}"), Reach::Local));
     }
 
     #[test]
@@ -6946,7 +6984,8 @@ Connection: close
         assert!(crate::s3::prepare(&child).is_err());
     }
 
-    /// A cached DNS refusal reaches the drawing, while ordinary missing tiles stay quiet.
+    /// A cached DNS refusal reaches the drawing, while a missing tile is said only as the server
+    /// having none of the tiles in view, not as a failure of its own.
     #[test]
     fn cached_destination_failures_reach_raster_drawing() {
         let _turn = turn();
@@ -6968,7 +7007,9 @@ Connection: close
             draw_cached_raster(&url, from.clone());
             wait(std::time::Duration::from_secs(2));
             let (image, drawn) = draw_cached_raster(&url, from.clone());
+            let missing = crate::draw::none_on_the_server(404);
             assert_eq!(drawn.error.is_some(), case == "local", "{case}: {:?}", drawn.error);
+            assert_eq!(drawn.absent, (case == "missing").then_some(missing), "{case}");
             assert_eq!(image.pixel(32, 32).unwrap().alpha() > 0, case == "public");
         }
     }
@@ -7191,6 +7232,11 @@ Connection: close
         assert!(native::cap("tile.openstreetmap.org") < native::cap("example.org"));
         assert_eq!(native::cap("a.tile.openstreetmap.org"), native::cap("tile.openstreetmap.org"));
         assert!(native::cap("") >= native::cap("example.org"));
+        // One rule for servers, shared with the browser's scheduler; local reads take every worker.
+        for host in ["tile.openstreetmap.org", "b.tile.openstreetmap.org:443", "download.dataspace.copernicus.eu", "example.org"] {
+            assert_eq!(native::cap(host), crate::schedule::cap(host), "{host}");
+        }
+        assert_eq!(native::cap(""), native::WORKERS);
         // Copernicus Data Space's data servers get an account's quota; its catalog has none.
         for host in ["download", "zipper", "eodata"] {
             assert_eq!(native::cap(&format!("{host}.dataspace.copernicus.eu:443")), 4);
@@ -8211,5 +8257,21 @@ Connection: close
         let tile = crate::template::expand(template, crate::template::TileId { z: 0, x: 0, y: 0 }, 256, false, &[]);
         assert_eq!(ceiling_for(&tile), crate::address::Reach::Public);
         assert!(matches!(get_tile(&tile, Want::Image), State::Failed(_)));
+    }
+
+    #[test]
+    fn byte_range_overflow_is_rejected() {
+        assert_eq!(range_len(5, 5), Some(1));
+        assert_eq!(range_len(10, 5), None);
+        assert_eq!(range_len(0, u64::MAX), None);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _turn = turn();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let url = format!("https://example.invalid/data.bin{RANGE}0-{}", u64::MAX);
+            native::fetch_reached(url, crate::address::Reach::Public, Box::new(move |r| tx.send(r).unwrap()), &[]);
+            let err = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap_err();
+            assert!(err.contains("overflows"), "{err}");
+        }
     }
 }

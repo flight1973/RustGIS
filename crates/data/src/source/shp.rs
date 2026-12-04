@@ -135,6 +135,16 @@ impl ShpSource {
     /// Opens a Shapefile with an optional source CRS replacing its `.prj`. The spatial index
     /// stays in native coordinates; requests and results use the chosen CRS for conversion.
     pub fn open_path_in(path: &Path, name: &str, crs: Option<crate::raster::Crs>) -> Result<ShpSource> {
+        Self::open_path_with_encoding(path, name, crs, None)
+    }
+
+    /// Opens a linked Shapefile with optional CRS and dBASE encoding overrides.
+    pub fn open_path_with_encoding(
+        path: &Path,
+        name: &str,
+        crs: Option<crate::raster::Crs>,
+        override_name: Option<&str>,
+    ) -> Result<ShpSource> {
         if let Some(c) = crs {
             c.transformer().map_err(DataError::Format)?;
         }
@@ -146,8 +156,13 @@ impl ShpSource {
         let stamps = [Stamp::of(path), Stamp::of(&dbf)];
         let mut notes = crate::loss::Notes::new();
         let table = read_table(&dbf)?;
-        let cpg = crate::dbf::read_cpg(path, &mut notes);
-        let encoding = crate::dbf::encoding(cpg.as_deref(), table.ldid, &mut notes);
+        let encoding = match override_name {
+            Some(label) => crate::dbf::DbfEncoding::parse(label)?,
+            None => {
+                let cpg = crate::dbf::cpg_for_read(path, table.ldid, None, &mut notes)?;
+                crate::dbf::encoding(cpg.as_deref(), table.ldid, &mut notes)
+            }
+        };
         let shp_len = std::fs::metadata(path)?.len();
         if shp_len > u64::from(u32::MAX) {
             return Err(bad("the .shp is larger than the format's 4 GB"));
@@ -291,9 +306,10 @@ impl ShpSource {
         Narrowing { own, everywhere, by_area: req.extent.is_some() || (own.is_some() && !everywhere) }
     }
 
-    /// A complete visit of a request's records, or of those numbered `numbered` (from 0, in
-    /// order), parsed and given a chunk at a time ([`FeatureSource::visit_request_chunks`],
-    /// [`FeatureSource::visit_ids_chunks`]). Only a whole read looks at the stored boxes.
+    /// A complete visit of a request's records, or of those numbered `numbered` (from 0, given
+    /// in any order and each visited once, in file order), parsed and given a chunk at a time
+    /// ([`FeatureSource::visit_request_chunks`], [`FeatureSource::visit_ids_chunks`]). Only a
+    /// whole read looks at the stored boxes.
     fn visit_with(
         &self,
         req: &Request,
@@ -334,8 +350,7 @@ impl ShpSource {
         // The same directory, ordering, extent rules and read-only scan fallback as sampled
         // reads, with no interaction row cap. The index visits records without materializing
         // their directory or the complete feature collection in memory.
-        // Every record id fits u32. This format bound visits them all while keeping SQLite's
-        // LIMIT within its signed integer range on 64-bit hosts.
+        // Every record number fits u32 (a Shapefile's index holds fewer).
         crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
         let mut each = |i: u32, place: Place| -> Result<()> {
             crate::progress::step(1)?;
@@ -381,9 +396,8 @@ impl ShpSource {
                     return Ok(());
                 }
             };
-            // As in `read`, the shape itself is checked.
-            // As a read by area, its box in the file's own system included, gives no rows
-            // without a shape.
+            // As in `read`, the shape itself is checked: a read by area, its box in the file's own
+            // system included, gives no rows without a shape.
             if geometry.as_ref().map_or(by_area, |g| !g.inside) {
                 boxed_off += u64::from(no_number == Some(true));
                 return Ok(());
@@ -438,6 +452,11 @@ impl ShpSource {
 impl FeatureSource for ShpSource {
     fn info(&self) -> &SourceInfo {
         &self.info
+    }
+
+    /// A read assigns physical record ids even when records are skipped.
+    fn window_row_order(&self, batch: &Batch) -> Option<super::WindowRowOrder> {
+        super::dense_one_based_prefix(&batch.features)
     }
 
     fn reads_own_box(&self) -> bool {
@@ -621,6 +640,9 @@ impl FeatureSource for ShpSource {
     /// when it gives one ([`Request::own`]), and each shape's own box tested against it.
     fn visit_request_chunks(&self, req: &Request, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         self.visit_with(req, None, bytes, visit)
+    }
+    fn walks_own_box(&self) -> bool {
+        true
     }
     fn visits_ids(&self) -> bool {
         true

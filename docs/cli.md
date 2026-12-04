@@ -145,7 +145,9 @@ and before `--save`. That command, including a failed one, has already run: a fi
 project `--save` wrote when the save itself reported the loss, is already there. Standard error
 lists each loss by code, with how many notices reported it (each notice says how much it lost)
 and what to do about it. Other failures
-still exit with status 1.
+still exit with status 1. The check runs after each top-level `--cmd`, and after each `--data` or
+`--project` load and `--save`, so the steps inside one `script.run` or `model.run` aren't stopped
+one by one: a script runs to its end, and the stop comes after it.
 
 Repeat `--allow` to accept the losses a job expects, by kind (`dropped`, `changed`, `approximated`
 or `assumed`) or by code:
@@ -188,8 +190,9 @@ rustgis-cli ask --login                             # sign in with ChatGPT to us
 rustgis-cli ask --sample --provider chatgpt "Zoom to Tokyo"
 ```
 
-The provider is `--provider` (`anthropic`, `openai`, `chatgpt`, `gemini`, `openrouter`, `ollama`, `custom`, `requesty`, `trustedrouter`, `opper`, `mistral`),
-else `RUSTGIS_ASSISTANT_PROVIDER`, else the first with a key in the environment, else the app's
+The provider is `--provider` (`anthropic`, `openai`, `chatgpt`, `gemini`, `openrouter`, `ollama`, `custom`, `requesty`, `trustedrouter`, `opper`, `mistral`, `ollama-cloud`),
+else `RUSTGIS_ASSISTANT_PROVIDER`, else the first with a key in the environment (not Ollama Cloud,
+which `OLLAMA_API_KEY` alone never selects), else the app's
 saved provider when `--use-saved-secrets` is set, else Ollama. ChatGPT sign-in is used only when
 that provider is selected. Account management and `--models` do not read saved API keys:
 model listing uses environment API keys (or the selected ChatGPT sign-in), whereas a prompt
@@ -221,9 +224,14 @@ VS Code, which then run commands, look at the map and search the documentation t
 claude mcp add rustgis -- rustgis-cli mcp --sample
 ```
 
+The private server starts at Ask. Use `--access project` to use the saved project's folder
+or `--access full` for Full access. It refuses actions that need interactive approval. It can
+start a new project or load the sample in its own session at any level.
+
 To use the already-open desktop project instead, enable its MCP Relay and register
 `rustgis-cli mcp --attach`. Do not combine `--attach` with `--sample`, `--project` or `--data`.
-File and network commands require `--yes` unless the app's agent-control setting grants access.
+Attached commands follow the desktop app's **Connected agent access** setting. With
+`--attach`, `--yes` applies only to legacy relays.
 
 `mcp-register --client claude` registers the open desktop app's MCP over HTTP with Claude Code,
 for when agents are turned on in the app. Without `--client`, it prints the configuration;
