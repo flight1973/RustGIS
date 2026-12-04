@@ -225,8 +225,8 @@ fn groups_named(pdf: &Pdf, decode: Decode) -> (Vec<Group>, usize, usize) {
     let (on, off) = d.as_ref().map(|d| (set(d, b"ON"), set(d, b"OFF"))).unwrap_or_default();
     let (member, mut seen): (HashSet<_>, HashSet<_>) = (all.iter().copied().collect(), HashSet::new());
     // The characters that couldn't be read of the labels `walk` meets, and of the names given
-    // (each group's once, and only the first MAX_LAYERS are named).
-    let mut unreadable = 0usize;
+    // (each group's once, and only the first MAX_LAYERS are named, with their ancestors' names).
+    let (mut unreadable, mut counted) = (0usize, HashSet::new());
     let mut listed = Vec::new();
     if let Some(order) = d.as_ref().and_then(|d| d.get::<Array>(b"Order".as_slice())) {
         walk(&order, xref, &member, ("", &[]), (&mut listed, &mut seen, &mut unreadable), (decode, 0));
@@ -241,7 +241,13 @@ fn groups_named(pdf: &Pdf, decode: Decode) -> (Vec<Group>, usize, usize) {
         if i < MAX_LAYERS {
             let (first, was_cut, bad) = full_name(xref, &prefix, id, decode);
             cut += usize::from(was_cut);
-            unreadable = unreadable.saturating_add(bad);
+            // An ancestor's name is part of this one, even when the ancestor is past the cap.
+            for a in ancestors.iter().copied().filter(|a| counted.insert(*a)) {
+                unreadable = unreadable.saturating_add(group_name(xref, a, decode).2);
+            }
+            if counted.insert(id) {
+                unreadable = unreadable.saturating_add(bad);
+            }
             let mut n = next.get(&first).copied().unwrap_or(1);
             name.clone_from(&first);
             while !taken.insert(name.clone()) {
@@ -2939,6 +2945,24 @@ mod tests {
         objects[4] = "<< /Type /OCG /Name <FEFF0041D800> >>".into();
         let all = read_layers("m", build(&objects).into(), None, true).unwrap();
         assert!(said(&all, "2 characters").is_some(), "{:?}", all.lost);
+        // A parent past the first MAX_LAYERS whose children are not: its name is in theirs, and
+        // counted once. Children are listed before their parent, so the parent is the 65th.
+        let mut objects = layered_objects("", "<< >>");
+        let kids: Vec<String> = (9..9 + MAX_LAYERS).map(|n| format!("{n} 0 R")).collect();
+        objects[0] = format!(
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R {k}] /D << /Order [5 0 R [{k}]] >> >> >>",
+            k = kids.join(" ")
+        );
+        objects.extend((9..9 + MAX_LAYERS).map(|n| format!("<< /Type /OCG /Name (C{n}) >>")));
+        let (named, _, unreadable) = groups(&Pdf::new(build(&objects)).unwrap());
+        assert_eq!((named[0].name.as_str(), named[MAX_LAYERS].name.as_str()), ("Relevo / C9", ""));
+        assert_eq!(unreadable, 0);
+        objects[4] = "<< /Type /OCG /Name <FEFF0041D800> >>".into();
+        let (named, _, unreadable) = groups(&Pdf::new(build(&objects)).unwrap());
+        assert_eq!(named[0].name, "A\u{FFFD} / C9");
+        assert_eq!(unreadable, 1);
+        let all = read_layers("m", build(&objects).into(), None, true).unwrap();
+        assert!(said(&all, "1 character").is_some(), "{:?}", all.lost);
         // Clean names and labels: nothing said of them.
         for d in ["<< >>", "<< /Order [[(Base) 5 0 R]] >>"] {
             let all = read_layers("m", layered_pdf(d).into(), None, true).unwrap();
@@ -3009,6 +3033,48 @@ mod tests {
         // A page that draws cleanly says nothing of the kind.
         let all = read_layers("m", layered_pdf("<< >>").into(), None, true).unwrap();
         assert!(!all.lost.texts().any(|t| t.contains("can't be") || t.contains("stand-in")), "{:?}", all.lost);
+    }
+
+    #[test]
+    fn what_cant_be_drawn_in_nested_layers_is_said_once_for_each() {
+        // Relevo's content holds Água's (nested in it in /Order). Água is drawn with Relevo on,
+        // and only what `hayro` warns of beyond Relevo's drawing is its own, so what each draws is
+        // said once for it, never Relevo's again for Água.
+        let page = |content: &str, resources: &str, object: String| {
+            let mut objects = layered_objects(content, "<< /Order [5 0 R [6 0 R]] >>");
+            objects[2] = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 36] /Contents 4 0 R \
+                 /Resources << /Properties << /a 5 0 R /b 6 0 R /c 7 0 R >> {resources} >> >>"
+            );
+            objects.push(object);
+            build(&objects)
+        };
+        let check = |pdf: Vec<u8>, said: &str, child: &str| {
+            let all = read_layers("m", pdf.clone().into(), None, true).unwrap();
+            assert_eq!(all.layers[0].name, "Relevo / Água");
+            assert!(all.lost.says(said), "{:?}", all.lost);
+            // The child opened alone by name says its own, and what is outside every layer.
+            let one = read_bytes("m", pdf, Some(&all.layers[0].subdataset), true).unwrap();
+            assert!(one.lost.says(child), "{:?}", one.lost);
+        };
+        // A junk image drawn in each, and then outside every layer too: `hayro` warns each time
+        // it draws it, so once for Relevo, once for Água and once outside.
+        let junk = "/Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode";
+        let data = "not a jpeg at all";
+        let image = || format!("<< /Type /XObject /Subtype /Image {junk} /Length {} >>\nstream\n{data}\nendstream", data.len());
+        let what = |n: &str| format!("an image or its mask can't be decoded: the image is left blank, or drawn without its mask ({n})");
+        let nested = "/OC /a BDC 0 1 0 rg 20 0 10 10 re f q 10 0 0 10 20 0 cm /Im0 Do Q \
+                      /OC /b BDC 0 0 1 rg 40 0 10 10 re f q 10 0 0 10 40 0 cm /Im0 Do Q EMC EMC";
+        for (outside, total, child) in [("", "2 times", "once"), ("q 10 0 0 10 0 0 cm /Im0 Do Q ", "3 times", "2 times")] {
+            check(page(&format!("{outside}{nested}"), "/XObject << /Im0 9 0 R >>", image()), &what(total), &what(child));
+        }
+        // A font of a kind that doesn't exist, chosen in each: `hayro` warns each time the page
+        // chooses it, shown or hidden, so every drawing has both, and both are said, not three.
+        let font = |n: &str| format!("a font that can't be read is chosen: its text is drawn in a stand-in font ({n})");
+        let nested = "/OC /a BDC 0 1 0 rg 20 0 10 10 re f BT /F1 9 Tf 20 10 Td (Ho) Tj ET \
+                      /OC /b BDC 0 0 1 rg 40 0 10 10 re f BT /F1 9 Tf 40 10 Td (Hu) Tj ET EMC EMC";
+        let nonsense = || "<< /Type /Font /Subtype /Nonsense /BaseFont /Bogus >>".to_string();
+        check(page(nested, "/Font << /F1 9 0 R >>", nonsense()), &font("2 times"), &font("2 times"));
     }
 
     #[test]
