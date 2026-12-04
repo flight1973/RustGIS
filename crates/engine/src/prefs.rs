@@ -145,7 +145,11 @@ static FAILED: Mutex<std::collections::BTreeMap<(PathBuf, String), String>> = Mu
 /// connections, layout arrangements, recent coordinate systems, raster defaults, extensions, the
 /// Assistant's settings) isn't here: dropping it would leave the window's copy to be saved over
 /// the other copy's later anyway, and keeping both needs a merge like the data sources', so a
-/// retry writes it as before.
+/// retry writes it as before. Nor, for now, are the single values the window doesn't read back:
+/// the worldview and its detail, the ribbon minimized, the measurement units, the coordinate
+/// readout's format and the GPU map setting. Dropped, the window would keep showing its own value
+/// and save it again on its next change; a retry writes them as before, until `reload_prefs`
+/// reads them back. Settings saved together are dropped together ([`SAVED_TOGETHER`]).
 pub const DROPPED_WHEN_OVERTAKEN: &[&str] = &[
     "theme",
     "dark",
@@ -160,6 +164,23 @@ pub const DROPPED_WHEN_OVERTAKEN: &[&str] = &[
     "download_datum_grids",
     "sharp_tiles",
 ];
+
+/// Settings of [`DROPPED_WHEN_OVERTAKEN`] the window saves together: the theme's name, whether
+/// it is dark ("auto" to follow the system) and the brightness used when the system's is
+/// unknown. When another copy of RustGIS saved one of them since, the changes here left to save
+/// to the others are dropped with it, so the file never mixes the two copies' choices (that
+/// copy's theme name with this one's "follow the system").
+const SAVED_TOGETHER: &[&[&str]] = &[&["theme", "dark", "dark_fallback"]];
+
+/// Whether another copy of RustGIS saved a key since a change to it was left here: what the file
+/// holds now (`now`, none when it doesn't parse) is neither what it held then (`base`, none when
+/// the file couldn't be read then) nor this change's `value`.
+fn saved_over(base: Option<&Option<Value>>, now: Option<Option<&Value>>, value: &str) -> bool {
+    match (base, now) {
+        (Some(base), Some(now)) => now != base.as_ref() && now != Some(&Value::String(value.to_string())),
+        _ => false,
+    }
+}
 
 /// What the file held for each key left to save when the change was left ([`write_in`]): none
 /// for a key that wasn't there. A key with no entry was left while the file couldn't be read.
@@ -283,21 +304,39 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
             // What is left is read and written under the same lock a write takes, so a value
             // written meanwhile is never put back with an older one.
             let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The settings saved together ([`SAVED_TOGETHER`]) dropped in this pass, by file.
+            let mut dropped_groups = std::collections::BTreeSet::new();
             for ((path, key), value) in todo() {
                 let id = (path.clone(), key.clone());
                 let base = BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
+                let group = SAVED_TOGETHER.iter().position(|group| group.contains(&key.as_str()));
                 let mut overtaken = false;
                 let done = update_file_raw(
                     &path,
                     &key,
                     |held| {
-                        // Another copy saved the key since the change was made here: what the
-                        // file holds now (it parses) isn't what it held then, nor this value.
-                        if let (Some(base), Some(now)) = (&base, held)
-                            && DROPPED_WHEN_OVERTAKEN.contains(&key.as_str())
-                            && now != base.as_ref()
-                            && now != Some(&Value::String(value.clone()))
-                        {
+                        // Another copy saved the key since the change was made here; or one
+                        // saved with it, read again under the same lock, or dropped already in
+                        // this pass (its others left to save are dropped with it).
+                        let own = DROPPED_WHEN_OVERTAKEN.contains(&key.as_str()) && saved_over(base.as_ref(), held, &value);
+                        let with = group.is_some_and(|group| {
+                            dropped_groups.contains(&(path.clone(), group))
+                                || SAVED_TOGETHER.get(group).is_some_and(|keys| {
+                                    keys.iter().filter(|other| **other != key).any(|other| {
+                                        let other_id = (path.clone(), other.to_string());
+                                        let left = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&other_id).cloned();
+                                        let other_base =
+                                            BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&other_id).cloned();
+                                        left.is_some_and(|left| {
+                                            let now = stored_value(&path, other);
+                                            saved_over(other_base.as_ref(), now.as_ref().map(Option::as_ref), &left)
+                                        })
+                                    })
+                                })
+                        });
+                        // A value the file holds already isn't lost when dropped with its group.
+                        let held_already = held == Some(Some(&Value::String(value.clone())));
+                        if own || (with && !held_already) {
                             overtaken = true;
                             return None;
                         }
@@ -305,6 +344,9 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
                     },
                     sync_directory,
                 );
+                if overtaken && let Some(group) = group {
+                    dropped_groups.insert((path.clone(), group));
+                }
                 if done == Ok(Updated::Busy) {
                     busy = true;
                     break;
@@ -1076,6 +1118,60 @@ mod tests {
         let (said, _) = retry(&path);
         assert_eq!(said, [Retried::Saved(None)]);
         assert_eq!(read_at(&path).unwrap().get("connections").and_then(Value::as_str), Some("ours"));
+        assert!(take_overtaken_in(&path).is_empty());
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The theme's settings are saved together, so they are dropped together: "follow the
+    /// system" left to save here over a light theme isn't written next to the light theme
+    /// another copy picked since (its name with this copy's "auto"); each dropped one is said and
+    /// read again. With none of them saved by another copy, all are written (#1962).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn theme_settings_another_copy_saved_since_are_dropped_together() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-saved-together-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        forget_values(&path);
+        let retry = |path: &Path| retry_pending_in(Some(path), std::time::Duration::ZERO);
+        let get = |path: &Path, key: &str| read_at(path).unwrap().get(key).and_then(Value::as_str).map(str::to_string);
+        // Follow the System picked here while another copy saves; that copy then picks "Paper".
+        std::fs::write(&path, r#"{"theme":"Light","dark":"false","size":"1"}"#).unwrap();
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "dark_fallback", "false").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "dark", "auto").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "size", "2").unwrap(), Updated::Busy);
+        std::fs::write(&path, r#"{"theme":"Paper","dark":"false","size":"1"}"#).unwrap();
+        drop(held);
+        let (said, left) = retry(&path);
+        assert!(!left, "{said:?}");
+        let mut dropped: Vec<_> =
+            said.iter().filter_map(|r| if let Retried::Overtaken(key) = r { Some(key.as_str()) } else { None }).collect();
+        dropped.sort_unstable();
+        assert_eq!(dropped, ["dark", "dark_fallback", "theme"], "{said:?}");
+        assert_eq!(get(&path, "theme").as_deref(), Some("Paper"));
+        assert_eq!(get(&path, "dark").as_deref(), Some("false"), "not this copy's \"auto\" beside the other's theme");
+        assert_eq!(get(&path, "dark_fallback"), None);
+        assert_eq!(get(&path, "size").as_deref(), Some("2"), "a setting outside the group is written");
+        let mut reread = take_overtaken_in(&path);
+        reread.sort_unstable();
+        assert_eq!(reread, ["dark", "dark_fallback", "theme"]);
+        // Another copy saved only a setting outside the group: the three are written.
+        std::fs::write(&path, r#"{"theme":"Light","dark":"false","size":"1"}"#).unwrap();
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "dark_fallback", "false").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "dark", "auto").unwrap(), Updated::Busy);
+        std::fs::write(&path, r#"{"theme":"Light","dark":"false","size":"3"}"#).unwrap();
+        drop(held);
+        let (said, left) = retry(&path);
+        assert!(!left && said.len() == 3 && said.iter().all(|r| matches!(r, Retried::Saved(_))), "{said:?}");
+        assert_eq!(get(&path, "theme").as_deref(), Some(""));
+        assert_eq!(get(&path, "dark").as_deref(), Some("auto"));
+        assert_eq!(get(&path, "dark_fallback").as_deref(), Some("false"));
         assert!(take_overtaken_in(&path).is_empty());
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
