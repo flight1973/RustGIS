@@ -2854,6 +2854,44 @@ fn data_sources_notices_are_said_again_only_for_more() {
     assert_eq!(store.lock().unwrap()["data_sources"], bad);
 }
 
+#[test]
+fn replaced_source_details_report_one_coded_loss() {
+    use rustgis_engine::data::loss::LossCode;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let config = |kind: &str| json!({"kind": "service", "name": "Service", "address": "https://h/wms", "extra": {"type": kind}});
+    let mut stored = config("wms");
+    stored["extra"]["layers"] = json!(["roads"]);
+    let newer = json!({"saved": [stored]}).to_string();
+    let empty = json!({"saved": []}).to_string();
+    for (load_first, initial, update, kind, expected) in [
+        (false, &newer, None, "wmts", 1),
+        (true, &newer, None, "wmts", 1),
+        (true, &empty, Some(&newer), "wmts", 1),
+        (true, &newer, None, "wms", 0),
+    ] {
+        let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), initial.clone())])));
+        let mut app = window_over(&store, &PrefOutcomes::default());
+        if load_first {
+            app.run("sources.list", json!({})).unwrap();
+        }
+        if let Some(update) = update {
+            store.lock().unwrap().insert("data_sources".into(), update.clone());
+        }
+        app.run("sources.save", config(kind)).unwrap();
+        let losses: Vec<_> =
+            app.session.notices_since(0).iter().filter(|notice| notice.loss() == Some(LossCode::DroppedSourceDetails)).collect();
+        assert_eq!(losses.len(), expected, "load_first={load_first} kind={kind} fresh={}: {losses:?}", update.is_some());
+        for loss in losses {
+            assert!(loss.text.contains("1 saved data sources"), "{loss:?}");
+        }
+        let saved: serde_json::Value = serde_json::from_str(&store.lock().unwrap()["data_sources"]).unwrap();
+        assert_eq!(saved["saved"][0]["extra"]["type"], kind);
+        assert_eq!(saved["saved"][0]["extra"]["layers"].is_array(), kind == "wms");
+    }
+}
+
 /// As the app closes, data sources left to save are tried again whatever the retry delay,
 /// waiting a little while another copy keeps the preferences busy; what still can't be saved
 /// is said.

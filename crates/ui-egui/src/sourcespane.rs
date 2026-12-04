@@ -125,16 +125,7 @@ pub fn load(app: &mut RustGisApp) {
         // stays; the stored lists are added after it. What of them isn't used here is said.
         let stored = rustgis_engine::sources::Sources::from_json(&text);
         let replaced = app.session.sources.merge(stored);
-        if replaced > 0 {
-            use rustgis_engine::data::loss::{LossCode, Note};
-            app.session.say_warning(Note::loss(
-                LossCode::DroppedSourceDetails,
-                crate::i18n::fmt(
-                    "Unsupported details were removed from {count} saved data sources because this session replaced their configuration.",
-                    &[("count", &replaced.to_string())],
-                ),
-            ));
-        }
+        app.session.say_replaced_source_details(replaced);
         app.ui.sources.last_read = Some(text);
         // After the merge: sources it moved past a list's limit are said too.
         say_unread(app);
@@ -227,7 +218,9 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
             // read finds of them is new, and said whatever was said before.
             let consumed = |kind: &str| fresh && matches!(kind, "secrets" | "cut" | "repeated");
             state.said.retain(|(kind, _)| *kind != "busy" && *kind != "newer-format" && !consumed(kind));
+            let replaced = sources.replaced_details().saturating_sub(app.session.sources.replaced_details());
             app.session.sources = sources;
+            app.session.say_replaced_source_details(replaced);
             app.ui.sources_saved = app.session.sources.generation;
             say_unread(app);
         }

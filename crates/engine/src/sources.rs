@@ -63,6 +63,11 @@ pub struct Sources {
     /// from a newer RustGIS went with the old ones.
     #[serde(skip)]
     details_changed: BTreeSet<(&'static str, String, String)>,
+    /// Details already reported as replaced, for deduplication when saving over the same row.
+    #[serde(skip)]
+    reported_details: BTreeMap<(&'static str, String, String), Value>,
+    #[serde(skip)]
+    replaced_details: usize,
 }
 
 /// The three lists, as the preference names them.
@@ -372,7 +377,7 @@ impl Sources {
     /// ([`Source::is`]) is there already.
     /// Returns the number of stored rows whose unsupported details were replaced by this session.
     pub fn merge(&mut self, mut stored: Sources) -> usize {
-        let mut replaced_details = 0;
+        let mut reported = BTreeMap::new();
         // Stored sources that no longer fit (a change before the first read filled the list) are
         // kept as rows, so they are said and written back.
         let mut over = Vec::new();
@@ -384,8 +389,11 @@ impl Sources {
                 if let Some(mine) = now.iter().find(|n| same(n, &source)) {
                     // This session's own details win; kept details from a newer RustGIS were about
                     // the stored ones, so they go when this session's differ (as keep and note do).
-                    if mine.extra != source.extra && stored.kept.extra.remove(&key_of(list, &source)).is_some() {
-                        replaced_details += 1;
+                    let key = key_of(list, &source);
+                    if mine.extra != source.extra
+                        && let Some(details) = stored.kept.extra.remove(&key)
+                    {
+                        reported.insert(key, details);
                     }
                     continue;
                 }
@@ -416,7 +424,9 @@ impl Sources {
         self.recheck_fields();
         self.generation += 1;
         self.rebases += 1;
-        replaced_details
+        let replaced = reported.len();
+        self.reported_details.extend(reported);
+        replaced
     }
 
     /// Lays this session's changes over the sources kept with the preferences as they are now,
@@ -438,6 +448,7 @@ impl Sources {
             self.touched.clear();
             self.removed.clear();
             self.details_changed.clear();
+            self.reported_details.clear();
             self.generation += 1;
             self.rebases += 1;
             return Ok(());
@@ -455,7 +466,9 @@ impl Sources {
         // session gave other details is written with what it keeps for them (none, when those
         // went with the old details), never the stored row's again; one the stored lists lack
         // is written with what this session keeps for it.
-        let carry = |next: &mut Sources, key: &(&'static str, String, String), stored_had: bool| {
+        next.replaced_details = self.replaced_details;
+        let mut reported = BTreeSet::new();
+        let mut carry = |next: &mut Sources, key: &(&'static str, String, String), stored_had: bool| {
             let own_details = self.details_changed.contains(key);
             if !stored_had {
                 match self.kept.fields.get(key) {
@@ -464,10 +477,18 @@ impl Sources {
                 };
             }
             if !stored_had || own_details {
-                match self.kept.extra.get(key) {
+                let ours = self.kept.extra.get(key);
+                let removed = match ours {
                     Some(newer) => next.kept.extra.insert(key.clone(), newer.clone()),
                     None => next.kept.extra.remove(key),
                 };
+                if let Some(removed) = removed
+                    && Some(&removed) != ours
+                    && self.reported_details.get(key) != Some(&removed)
+                    && reported.insert(key.clone())
+                {
+                    next.replaced_details += 1;
+                }
             }
         };
         for list in LISTS {
@@ -715,7 +736,7 @@ impl Sources {
         let id = identity(&self.recent[0].kind, &self.recent[0].address);
         // Noted with other details, as in [`Sources::keep`].
         if changed {
-            self.kept.extra.remove(&("recent", id.0.clone(), id.1.clone()));
+            self.replace_details(("recent", id.0.clone(), id.1.clone()));
         }
         if changed || new {
             self.details_changed.insert(("recent", id.0.clone(), id.1.clone()));
@@ -727,6 +748,7 @@ impl Sources {
         self.kept.extra.retain(|(list, kind, address), _| still_listed(recent, list, kind, address));
         self.touched.retain(|(list, kind, address)| still_listed(recent, list, kind, address));
         self.details_changed.retain(|(list, kind, address)| still_listed(recent, list, kind, address));
+        self.reported_details.retain(|(list, kind, address), _| still_listed(recent, list, kind, address));
         self.removed.remove(&("recent", id.0.clone(), id.1.clone()));
         self.touched.insert(("recent", id.0, id.1));
         self.recheck_fields();
@@ -757,7 +779,7 @@ impl Sources {
         // Replaced with other details, a source's kept details from a newer RustGIS were about
         // the old ones (a WMS layer kept beside a WMTS source's): they go with them.
         if changed {
-            self.kept.extra.remove(&(list, id.0.clone(), id.1.clone()));
+            self.replace_details((list, id.0.clone(), id.1.clone()));
             self.details_changed.insert((list, id.0.clone(), id.1.clone()));
         }
         self.adopt(list, &id);
@@ -767,6 +789,19 @@ impl Sources {
         self.generation += 1;
         // What was stored (cleaned): the caller reports it, wherever it sits in the list.
         Ok(s)
+    }
+
+    fn replace_details(&mut self, key: (&'static str, String, String)) {
+        if let Some(details) = self.kept.extra.remove(&key) {
+            self.replaced_details += 1;
+            self.reported_details.insert(key, details);
+        }
+    }
+
+    /// Counts the unsupported detail records replaced by edits and successful preference saves
+    /// in this session, for a caller to report the change caused by its operation.
+    pub fn replaced_details(&self) -> usize {
+        self.replaced_details
     }
 
     /// Forgets the source of `kind` at `address` from `list`; whether there was one.
@@ -792,6 +827,7 @@ impl Sources {
                 let key = (list, id.0.clone(), id.1.clone());
                 self.touched.remove(&key);
                 self.details_changed.remove(&key);
+                self.reported_details.remove(&key);
                 self.removed.insert(key);
             }
         }
