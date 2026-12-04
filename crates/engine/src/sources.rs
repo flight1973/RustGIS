@@ -230,8 +230,12 @@ impl Sources {
             for mut row in rows {
                 // An outer source address supplies context for the keys directly inside extra,
                 // including in raw rows retained past the list limit.
+                let has_secret = holds_secret(&row);
                 let web = row.get("address").is_some_and(|address| web_address(address, 0));
-                if web && let Some(extra) = row.get_mut("extra").and_then(Value::as_object_mut) {
+                if web
+                    && !has_secret
+                    && let Some(extra) = row.get_mut("extra").and_then(Value::as_object_mut)
+                {
                     let (safe, removed) = without_secrets(std::mem::take(extra), true);
                     *extra = safe;
                     s.kept.secrets += removed;
@@ -242,7 +246,7 @@ impl Sources {
                     // Details this version doesn't use, from a row without a secret, are kept as
                     // they were: a newer RustGIS may have written them. A row holding a secret
                     // can't be kept as it was, so its details are saved cleaned (and said).
-                    let newer = if holds_secret(&row) { None } else { left_out(&r.source.extra, &cleaned.extra) };
+                    let newer = if has_secret { None } else { left_out(&r.source.extra, &cleaned.extra) };
                     let before = match newer {
                         Some(_) => Source { extra: cleaned.extra.clone(), ..r.source.clone() },
                         None => r.source.clone(),
@@ -269,7 +273,7 @@ impl Sources {
                         }
                         into.push(source);
                     }
-                    _ if holds_secret(&row) => s.kept.secrets += 1,
+                    _ if has_secret => s.kept.secrets += 1,
                     read => {
                         // A readable row past the cap is still the first of its identity, so a
                         // later repeat of it is said as repeated, not counted past the cap again.
