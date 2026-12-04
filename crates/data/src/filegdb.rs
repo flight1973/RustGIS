@@ -389,7 +389,7 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
     // the code places the layer, the WKT is still read for the shifts and grids it gives that the
     // code doesn't apply, which what it lost could hide.
     let wkt_unreadable = table.geometry.as_ref().map_or(0, |g| g.wkt_unreadable);
-    if wkt_unreadable > 0 && wkt.is_some() {
+    if wkt_unreadable > 0 {
         let mut note = encoding(name, "its coordinate system (WKT)", wkt_unreadable);
         note.text.push_str(placed_beside(code, wkt));
         report.messages.push(note);
@@ -547,16 +547,8 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
     if bad_text > 0 {
         report.messages.push(encoding(name, "its text values", bad_text));
     }
-    let rounded: usize = rounded_dates.iter().sum();
-    if rounded > 0 {
-        report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::ChangedRounded,
-            format!(
-                "{name}: {rounded} serial date values were rounded to the nearest microsecond, in {}",
-                crate::io::named_fields(&ds.fields, &rounded_dates)
-            ),
-        ));
-    }
+    report.rounded_dates = crate::source::rounded_serials_note(&ds.fields, &rounded_dates);
+    report.messages.extend(report.rounded_dates.clone());
     report.unread_dates = crate::source::unread_dates_note(&ds.fields, &unread_dates);
     report.messages.extend(report.unread_dates.clone().map(|n| n.prefixed(name)));
     if curves > 0 {
@@ -970,12 +962,14 @@ impl Table {
             let text = |b: &[u8]| if self.utf8 { utf8_text(b) } else { crate::io::utf16_text(b, false) };
             let cell = |value: Value| Cell { value, blob: None, invalid_date: false, rounded_date: false, bad_chars: 0 };
             let date_cell = |days: f64, offset: Option<i16>, only: bool| {
-                let value = match gdb_datetime(days, offset) {
+                let (value, rounded) = gdb_datetime(days, offset);
+                let value = match value {
                     Value::DateTime(t) if only && t.is_date() => Value::Date(t.date()),
                     Value::DateTime(_) if only => Value::Null,
                     v => v,
                 };
-                let rounded_date = !value.is_null() && serial_rounds(days);
+                // A date-only field keeps only the day, so nothing of the microsecond is lost.
+                let rounded_date = rounded && !only && !value.is_null();
                 Cell { invalid_date: value.is_null(), rounded_date, value, blob: None, bad_chars: 0 }
             };
             out.push(match f.kind {
@@ -1018,20 +1012,16 @@ fn float(v: f64) -> Value {
     if v.is_finite() { Value::Float(v) } else { Value::Null }
 }
 
-/// Whether the floating-point serial has precision below the microsecond RustGIS stores.
-fn serial_rounds(days: f64) -> bool {
-    crate::date::serial_datetime(days, -25_569).is_some_and(|(_, rounded)| rounded)
-}
-
 /// FileGDB days count from 1899-12-30. Offset fields store local clock days and minutes east
-/// of UTC. Round the binary floating-point serial to microseconds, retaining its precision.
-fn gdb_datetime(days: f64, offset: Option<i16>) -> Value {
-    let Some((wall, _)) = crate::date::serial_datetime(days, -25_569) else { return Value::Null };
+/// of UTC. Round the binary floating-point serial to microseconds, retaining its precision; the
+/// boolean says the serial held more than the microsecond.
+fn gdb_datetime(days: f64, offset: Option<i16>) -> (Value, bool) {
+    let Some((wall, rounded)) = crate::date::binary_serial_datetime(days, -25_569) else { return (Value::Null, false) };
     let t = match offset {
         None => Some(wall),
         Some(off) => wall.micros().checked_sub(i64::from(off) * 60_000_000).and_then(|v| crate::DateTime::with_offset(v, off)),
     };
-    t.map(Value::DateTime).unwrap_or_default()
+    (t.map(Value::DateTime).unwrap_or_default(), rounded)
 }
 
 /// Days since 1899-12-30 as text in `fmt`.

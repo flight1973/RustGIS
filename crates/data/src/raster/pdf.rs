@@ -730,17 +730,18 @@ fn say_unread(page: &Page<'_>, counts: [usize; 4], asked: bool, lost: &mut crate
     // it can't be told from) each time it is drawn, a font each time it is chosen (`Tf`), whether
     // or not text is then shown in it. The counts are of times, not of images or fonts. The last
     // is for a kind of warning a later `hayro` may add.
+    use crate::loss::{LossCode, Note};
     let warnings = [
-        "an image or its mask can't be decoded: the image is left blank, or drawn without its mask",
-        "a font that can't be read is chosen: its text is drawn in a stand-in font",
-        "an annotation whose appearance can't be found is left out",
-        "something on the page can't be drawn and is left out",
+        (LossCode::DroppedPdfAppearance, "an image or its mask can't be decoded: the image is left blank, or drawn without its mask"),
+        (LossCode::ApproximatedPdfFont, "a font that can't be read is chosen: its text is drawn in a stand-in font"),
+        (LossCode::DroppedPdfAppearance, "an annotation whose appearance can't be found is left out"),
+        (LossCode::DroppedPdfAppearance, "something on the page can't be drawn and is left out"),
     ];
-    for (count, what) in counts.into_iter().zip(warnings) {
+    for (count, (code, what)) in counts.into_iter().zip(warnings) {
         match count {
             0 => {}
-            1 => lost.push(format!("{what} (once)")),
-            n => lost.push(format!("{what} ({n} times)")),
+            1 => lost.push(Note::loss(code, format!("{what} (once)"))),
+            n => lost.push(Note::loss(code, format!("{what} ({n} times)"))),
         }
     }
     // Only when `hayro` asked for a font it carries is the page looked through for which fonts are
@@ -760,7 +761,10 @@ fn say_unread(page: &Page<'_>, counts: [usize; 4], asked: bool, lost: &mut crate
         // Fonts chosen within a Type 3 font's glyphs aren't looked through.
         let tail = if found.type3 && !found.stopped { format!("{tail} (perhaps others, inside Type 3 fonts)") } else { tail };
         if !shown.is_empty() {
-            lost.push(format!("fonts not in the file are drawn in a stand-in font: {}{tail}", shown.join(", ")));
+            lost.push(Note::loss(
+                LossCode::ApproximatedPdfFont,
+                format!("fonts not in the file are drawn in a stand-in font: {}{tail}", shown.join(", ")),
+            ));
         } else if found.stopped {
             lost.push("fonts not in the file may be drawn in a stand-in font (the search for them stopped early)");
         } else if found.type3 {
@@ -1141,8 +1145,13 @@ impl<'a> FontSearch<'a> {
             self.stopped = true;
             return false;
         }
+        let cmap_streams = [b"ToUnicode".as_slice(), b"Encoding"].into_iter().filter_map(|key| font.get::<Stream<'a>>(key));
+        let cid_map = font
+            .get::<Array<'a>>(b"DescendantFonts".as_slice())
+            .and_then(|fonts| fonts.iter::<Dict<'a>>().next())
+            .and_then(|descendant| descendant.get::<Stream<'a>>(b"CIDToGIDMap".as_slice()));
         let mut cost = 0usize;
-        for program in programs {
+        for program in programs.iter().cloned().chain(cmap_streams).chain(cid_map) {
             let size = match self.program_sizes.get(&span(program.dict())) {
                 Some(size) => *size,
                 None => {
@@ -1150,6 +1159,7 @@ impl<'a> FontSearch<'a> {
                     let stored = program.raw_data().len();
                     if stored > self.bytes_left.saturating_sub(cost) {
                         self.stopped = true;
+                        self.work_left = 0;
                         return false;
                     }
                     let size = program.decoded_data().map_or(stored, |data| data.len());
@@ -1158,10 +1168,11 @@ impl<'a> FontSearch<'a> {
                 }
             };
             cost = cost.saturating_add(size);
-        }
-        if cost > self.bytes_left {
-            self.stopped = true;
-            return false;
+            if cost > self.bytes_left {
+                self.stopped = true;
+                self.work_left = 0;
+                return false;
+            }
         }
         self.bytes_left -= cost;
         let rejected = program_rejected(font);
@@ -1276,7 +1287,7 @@ fn font_inputs(font: &Dict<'_>, programs: &[Stream<'_>]) -> String {
     let described = descendant.clone().unwrap_or_else(|| font.clone());
     let descriptor = described.get::<Dict<'_>>(b"FontDescriptor".as_slice()).unwrap_or_default();
     let mut key: Vec<String> =
-        [b"Subtype".as_slice(), b"FirstChar", b"LastChar", b"Widths", b"Encoding"].iter().map(|k| value(font, k)).collect();
+        [b"Subtype".as_slice(), b"FirstChar", b"LastChar", b"Widths", b"Encoding", b"ToUnicode"].iter().map(|k| value(font, k)).collect();
     if let Some(d) = &descendant {
         key.extend([b"Subtype".as_slice(), b"W", b"CIDToGIDMap"].iter().map(|k| value(d, k)));
     }
@@ -1402,8 +1413,6 @@ struct Viewport {
     crs: Crs,
     def: Option<String>,
     note: Option<String>,
-    /// What of its coordinate system's text couldn't be read.
-    text_note: Option<crate::loss::Note>,
 }
 
 impl Viewport {
@@ -1413,27 +1422,35 @@ impl Viewport {
 }
 
 /// The page's GeoPDF viewports, and why any that would place it can't be read.
-fn viewports(page: &Page<'_>) -> (Vec<Viewport>, Unread) {
+fn viewports(page: &Page<'_>) -> (Vec<Viewport>, Unread, usize) {
     let (mut found, mut unread) = (Vec::new(), Unread::default());
-    let Some(vps) = page.raw().get::<Array>(b"VP".as_slice()) else { return (found, unread) };
+    let Some(vps) = page.raw().get::<Array>(b"VP".as_slice()) else { return (found, unread, 0) };
     // An entry that isn't a viewport's dictionary is counted, not passed over.
     let dicts: Vec<Dict> = vps.iter::<Dict>().collect();
     let strays = vps.raw_iter().count().saturating_sub(dicts.len());
     if strays > 0 {
         unread.add("an entry of its viewports isn't one".into(), strays);
     }
+    let mut bad_wkt = 0usize;
     for vp in dicts {
         let Some(measure) = vp.get::<Dict>(b"Measure".as_slice()) else { continue };
         // A measure in plain units (a drawing's scale) says nothing of the ground.
         if measure.get::<Name>(b"Subtype".as_slice()).is_none_or(|n| n.as_str() != "GEO") {
             continue;
         }
-        match viewport(&vp, &measure) {
+        let gcs = measure.get::<Dict>(b"GCS".as_slice());
+        let (text, bad) = gcs
+            .as_ref()
+            .and_then(|c| c.get::<PdfString>(b"WKT".as_slice()))
+            .map(|w| text_string(w.as_bytes()))
+            .map_or((None, 0), |(t, n)| (Some(t), n));
+        bad_wkt = bad_wkt.saturating_add(bad);
+        match viewport(&vp, &measure, gcs.as_ref(), text.as_deref()) {
             Ok(v) => found.push(v),
             Err(why) => unread.add(why, 1),
         }
     }
-    (found, unread)
+    (found, unread, bad_wkt)
 }
 
 /// A page's map frames that can't be used: how many, and why the first can't.
@@ -1463,7 +1480,7 @@ fn pairs(a: &Array, what: &str) -> std::result::Result<Vec<(f64, f64)>, String> 
 }
 
 /// One GeoPDF viewport, or why it can't be used.
-fn viewport(vp: &Dict<'_>, measure: &Dict<'_>) -> std::result::Result<Viewport, String> {
+fn viewport(vp: &Dict<'_>, measure: &Dict<'_>, gcs: Option<&Dict<'_>>, text: Option<&str>) -> std::result::Result<Viewport, String> {
     // Every entry a number, so one that isn't can't shift the corners.
     let bbox = vp.get::<Array>(b"BBox".as_slice());
     let numbers: Vec<f64> = bbox.as_ref().map(|a| a.iter::<f64>().collect()).unwrap_or_default();
@@ -1482,39 +1499,28 @@ fn viewport(vp: &Dict<'_>, measure: &Dict<'_>) -> std::result::Result<Viewport, 
     if !all.into_iter().all(|v| v.is_finite()) {
         return Err("a number in it isn't one".into());
     }
-    let gcs = measure.get::<Dict>(b"GCS".as_slice()).ok_or("it doesn't say its coordinate system")?;
+    let gcs = gcs.ok_or("it doesn't say its coordinate system")?;
     let epsg = gcs.get::<i64>(b"EPSG".as_slice()).and_then(|c| u32::try_from(c).ok());
-    let (text, unread) =
-        gcs.get::<PdfString>(b"WKT".as_slice()).map(|w| text_string(w.as_bytes())).map_or((None, 0), |(t, n)| (Some(t), n));
     // As a `.prj` and a code are read together elsewhere (a GeoPackage's): the code, unless the
     // text gives another shift or body; the text alone when the code isn't one RustGIS knows.
     let unknown = |code: u32| format!("its coordinate system, EPSG:{code}, isn't one RustGIS knows");
     let unreadable = |e: String| format!("its coordinate system can't be read ({e})");
-    let ((crs, note), text_used) = match (text.as_deref(), epsg) {
+    let (crs, note) = match (text, epsg) {
         (Some(t), Some(code)) => match (wkt::read_wkt_over_code(t, code), Crs::from_epsg(code)) {
-            (Some(read), _) => (read.map_err(unreadable)?, true),
-            (None, Some(crs)) => ((crs, None), false),
-            (None, None) => (wkt::read_wkt(t).map_err(|_| unknown(code))?, true),
+            (Some(read), _) => read.map_err(unreadable)?,
+            (None, Some(crs)) => (crs, None),
+            (None, None) => wkt::read_wkt(t).map_err(|_| unknown(code))?,
         },
-        (Some(t), None) => (wkt::read_wkt(t).map_err(unreadable)?, true),
-        (None, Some(code)) => ((Crs::from_epsg(code).ok_or_else(|| unknown(code))?, None), false),
+        (Some(t), None) => wkt::read_wkt(t).map_err(unreadable)?,
+        (None, Some(code)) => (Crs::from_epsg(code).ok_or_else(|| unknown(code))?, None),
         (None, None) => return Err("it doesn't say its coordinate system".into()),
     };
-    // What couldn't be read of the text is said whenever there is text: where the code places the
-    // page, the text was still read to choose the code over itself, which what it lost could change.
-    let text_note = (unread > 0).then(|| {
-        let placed = if text_used { "" } else { "; the page is placed by its EPSG code, which the text was checked against" };
-        crate::loss::Note::loss(
-            crate::loss::LossCode::ChangedEncoding,
-            format!("{} of its coordinate system's text (/WKT) couldn't be read: replaced or left out{placed}", characters(unread)),
-        )
-    });
     let def = match crs {
         Crs::Epsg(c) => crs::epsg_proj4(c).map(str::to_string),
         Crs::Custom(_) => crs.custom_def().map(|d| d.proj4.clone()),
         _ => None,
     };
-    Ok(Viewport { bbox, gpts, lpts, crs, def, note, text_note })
+    Ok(Viewport { bbox, gpts, lpts, crs, def, note })
 }
 
 /// PDFDocEncoding's characters for bytes 18–1F and 80–A0, where they differ from Latin-1's;
@@ -1652,7 +1658,13 @@ fn without_language_escapes(text: &str) -> (String, usize) {
 /// left a scan when it has none, or none that can be used (said in `lost`). Turned north up, it
 /// holds at most `max` samples.
 fn place_by_viewport(mut r: Raster, page: &Page<'_>, scale: f64, max: usize) -> Raster {
-    let (mut found, unread) = viewports(page);
+    let (mut found, unread, bad_wkt) = viewports(page);
+    if bad_wkt > 0 {
+        r.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::ChangedEncoding,
+            format!("{} of its coordinate system's text (/WKT) couldn't be read: replaced or left out", characters(bad_wkt)),
+        ));
+    }
     let unplaced = "it opens without coordinates";
     // The OGC's GeoPDF encoding, older than ISO 32000's viewports, isn't read: said whenever the
     // page is left without coordinates. Its map frames are an entry of the page object only
@@ -1692,7 +1704,6 @@ fn place_by_viewport(mut r: Raster, page: &Page<'_>, scale: f64, max: usize) -> 
                 if let Some(why) = failed.first().or(unread.first.as_ref()) {
                     placed.lost.push(format!("{unusable} of its map frames have coordinates that can't be used ({why}, the first)"));
                 }
-                placed.lost.extend(v.text_note);
                 placed.lost.extend(v.note);
                 if off > 1.0 {
                     placed.lost.push(format!("its map frame's corners don't lie on one flat grid: placed to within {off:.0} pixels"));
@@ -1893,10 +1904,11 @@ mod tests {
         let once = b"q 72 0 0 36 0 0 cm /Im0 Do Q";
         let image = "an image or its mask can't be decoded: the image is left blank, or drawn without its mask";
         let r = read_bytes("x", image_page(junk, b"not a jpeg at all", once), None, true).unwrap();
-        assert_eq!(r.lost, [format!("{image} (once)")]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [format!("{image} (once)")]);
+        assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedPdfAppearance));
         let twice = b"q 36 0 0 36 0 0 cm /Im0 Do Q q 36 0 0 36 36 0 cm /Im0 Do Q";
         let r = read_bytes("x", image_page(junk, b"not a jpeg at all", twice), None, true).unwrap();
-        assert_eq!(r.lost, [format!("{image} (2 times)")]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [format!("{image} (2 times)")]);
         // A sound image whose soft mask is junk: drawn without the mask, and said the same way.
         let red = [255u8, 0, 0].repeat(4);
         let masked =
@@ -1907,24 +1919,25 @@ mod tests {
         );
         let r =
             read_bytes("x", pdf_of("0 0 72 36", "/Resources << /XObject << /Im0 5 0 R >> >>", once, &[masked, mask]), None, true).unwrap();
-        assert_eq!(r.lost, [format!("{image} (once)")]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [format!("{image} (once)")]);
         // A font of a kind that doesn't exist, chosen once and then twice: its text drawn in a
         // stand-in, and said with the times it is chosen, shown or not.
         let nonsense = "<< /Type /Font /Subtype /Nonsense /BaseFont /Bogus >>";
         let font = "a font that can't be read is chosen: its text is drawn in a stand-in font";
         let r = read_bytes("x", text_page(nonsense, b"BT /F1 12 Tf 5 10 Td (Hi) Tj ET"), None, true).unwrap();
-        assert_eq!(r.lost, [format!("{font} (once)")]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [format!("{font} (once)")]);
+        assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::ApproximatedPdfFont));
         let r = read_bytes("x", text_page(nonsense, b"BT /F1 12 Tf 5 10 Td (Hi) Tj /F1 9 Tf ET"), None, true).unwrap();
-        assert_eq!(r.lost, [format!("{font} (2 times)")]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [format!("{font} (2 times)")]);
         // A font not in the file (no program, not one of the standard 14): drawn in a stand-in,
         // and named.
         let arial = "<< /Type /Font /Subtype /TrueType /BaseFont /Arial,Bold /Encoding /WinAnsiEncoding >>";
         let r = read_bytes("x", text_page(arial, b"BT /F1 12 Tf 5 10 Td (Hi) Tj ET"), None, true).unwrap();
-        assert_eq!(r.lost, ["fonts not in the file are drawn in a stand-in font: Arial,Bold"]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), ["fonts not in the file are drawn in a stand-in font: Arial,Bold"]);
         // An annotation whose appearance can't be found: left out, and said.
         let annot = "/Annots [<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] /AP << /D 9 >> >>]";
         let r = read_bytes("x", tiny_pdf("0 0 72 36", annot), None, true).unwrap();
-        assert_eq!(r.lost, ["an annotation whose appearance can't be found is left out (once)"]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), ["an annotation whose appearance can't be found is left out (once)"]);
         // The same kinds, drawable: nothing said. Helvetica, one of the standard 14, isn't a
         // stand-in for anything.
         let r =
@@ -2035,8 +2048,11 @@ mod tests {
         // A code it gives no other shift or body than places it: the text, read to choose the
         // code, is said with that.
         let r = read_bytes("geo", tiny_pdf("0 0 72 36", &geo(&format!("/Type /GEOGCS /EPSG 4326 /WKT {odd}"))), None, true).unwrap();
-        let by_code = format!("{note}; the page is placed by its EPSG code, which the text was checked against");
-        assert!(r.georeferenced && r.lost.texts().eq([by_code.as_str()]), "{:?}", r.lost);
+        assert!(r.georeferenced && r.lost.texts().eq([note]), "{:?}", r.lost);
+        let invalid = geo("/Type /GEOGCS /WKT <FEFF00>");
+        let r = read_bytes("geo", tiny_pdf("0 0 72 36", &invalid), None, true).unwrap();
+        assert!(!r.georeferenced);
+        assert!(r.lost.iter().any(|n| n.loss == Some(crate::loss::LossCode::ChangedEncoding)));
         // Clean text, with a code or without: nothing said.
         let clean = format!("<FEFF{}>", ascii.encode_utf16().map(|u| format!("{u:04X}")).collect::<String>());
         for gcs in [format!("/Type /GEOGCS /WKT {clean}"), format!("/Type /GEOGCS /EPSG 4326 /WKT {clean}")] {
@@ -2109,7 +2125,7 @@ mod tests {
             &[arial.as_bytes().to_vec(), mt.as_bytes().to_vec()],
         );
         let r = read_bytes("x", both, None, true).unwrap();
-        assert_eq!(r.lost, [notice("Arial,Bold")]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [notice("Arial,Bold")]);
         // Chosen only inside an annotation's appearance, a soft-mask group or a tiling pattern:
         // named.
         let text = b"BT /F1 12 Tf 5 10 Td (Hi) Tj ET";
@@ -2123,7 +2139,7 @@ mod tests {
             b"",
             &[appearance, font.clone()],
         );
-        assert_eq!(read_bytes("x", annotated, None, true).unwrap().lost, [notice("Arial,Bold")]);
+        assert_eq!(read_bytes("x", annotated, None, true).unwrap().lost.texts().collect::<Vec<_>>(), [notice("Arial,Bold")]);
         let group = stream(&with_font("/Group << /S /Transparency /CS /DeviceGray >>"), text);
         let masked = pdf_of(
             "0 0 72 36",
@@ -2131,7 +2147,7 @@ mod tests {
             b"/G0 gs 0 0 1 rg 0 0 10 10 re f",
             &[group, font.clone()],
         );
-        assert_eq!(read_bytes("x", masked, None, true).unwrap().lost, [notice("Arial,Bold")]);
+        assert_eq!(read_bytes("x", masked, None, true).unwrap().lost.texts().collect::<Vec<_>>(), [notice("Arial,Bold")]);
         let tile = stream(
             "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 72 36] /XStep 72 /YStep 36 \
              /Resources << /Font << /F1 6 0 R >> >>",
@@ -2139,7 +2155,7 @@ mod tests {
         );
         let patterned =
             pdf_of("0 0 72 36", "/Resources << /Pattern << /P0 5 0 R >> >>", b"/Pattern cs /P0 scn 0 0 72 36 re f", &[tile, font.clone()]);
-        assert_eq!(read_bytes("x", patterned, None, true).unwrap().lost, [notice("Arial,Bold")]);
+        assert_eq!(read_bytes("x", patterned, None, true).unwrap().lost.texts().collect::<Vec<_>>(), [notice("Arial,Bold")]);
         let type3 = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
                      /CharProcs << /H 6 0 R >> /Encoding << /Differences [72 /H] >> /FirstChar 72 /LastChar 72 /Widths [1000] \
                      /Resources << /Font << /F1 7 0 R >> >> >>";
@@ -2163,11 +2179,14 @@ mod tests {
             b"BT /T3 12 Tf 5 10 Td (H) Tj /F2 12 Tf (a) Tj ET",
             &[type3.as_bytes().to_vec(), stream("", b"1000 0 d0"), arial.as_bytes().to_vec()],
         );
-        assert_eq!(read_bytes("x", both, None, true).unwrap().lost, [notice("Arial,Bold (perhaps others, inside Type 3 fonts)")]);
+        assert_eq!(
+            read_bytes("x", both, None, true).unwrap().lost.texts().collect::<Vec<_>>(),
+            [notice("Arial,Bold (perhaps others, inside Type 3 fonts)")]
+        );
         // The stand-in alone: named, with nothing more.
         let alone =
             pdf_of("0 0 72 36", "/Resources << /Font << /F2 5 0 R >> >>", b"BT /F2 12 Tf 5 10 Td (a) Tj ET", &[arial.as_bytes().to_vec()]);
-        assert_eq!(read_bytes("x", alone, None, true).unwrap().lost, [notice("Arial,Bold")]);
+        assert_eq!(read_bytes("x", alone, None, true).unwrap().lost.texts().collect::<Vec<_>>(), [notice("Arial,Bold")]);
         assert_eq!(font_key("Arial,Bold"), font_key("Arial-BoldMT"));
         assert_eq!(font_key("TimesNewRomanPSMT"), font_key("TimesNewRoman"));
         assert_eq!(font_key("TimesNewRomanPS"), font_key("TimesNewRoman"));
@@ -2196,7 +2215,7 @@ mod tests {
         let junk = stream("", b"not a font program at all");
         let font = format!("<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FontDescriptor {} >>", descriptor("/FontFile2 6 0 R"));
         let r = read_bytes("x", page_with(&font, &[junk]), None, true).unwrap();
-        assert_eq!(r.lost, [stand_in("Arial (its program in the file can't be read)")]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [stand_in("Arial (its program in the file can't be read)")]);
         // A Type 1 program hayro loads (its own Helvetica's): nothing said.
         let (program, _) = hayro::hayro_interpret::font::StandardFont::Helvetica.get_font_data();
         let program = stream("", (*program).as_ref());
@@ -2276,13 +2295,19 @@ mod tests {
         assert_eq!(loads(many(true), program.len() / 2), (0, true, 0));
         // A TrueType font without a /BaseFont, not in the file: named as such.
         let r = read_bytes("x", page_with("<< /Type /Font /Subtype /TrueType /Encoding /WinAnsiEncoding >>", &[]), None, true).unwrap();
-        assert_eq!(r.lost, [stand_in("a font without a name")]);
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [stand_in("a font without a name")]);
         // Tf naming a font the resources don't have: drawn in Helvetica, said.
         let missing = pdf_of("0 0 72 36", "/Resources << /Font << >> >>", b"BT /F9 12 Tf 5 10 Td (Hi) Tj ET", &[]);
-        assert_eq!(read_bytes("x", missing, None, true).unwrap().lost, [stand_in("/F9 (not in its resources)")]);
+        assert_eq!(
+            read_bytes("x", missing, None, true).unwrap().lost.texts().collect::<Vec<_>>(),
+            [stand_in("/F9 (not in its resources)")]
+        );
         // One whose name isn't UTF-8 (Shift-JIS): written with `#` and hex, as a PDF name is.
         let missing = pdf_of("0 0 72 36", "/Resources << /Font << >> >>", b"BT /#82#A0 12 Tf 5 10 Td (Hi) Tj ET", &[]);
-        assert_eq!(read_bytes("x", missing, None, true).unwrap().lost, [stand_in("/#82#A0 (not in its resources)")]);
+        assert_eq!(
+            read_bytes("x", missing, None, true).unwrap().lost.texts().collect::<Vec<_>>(),
+            [stand_in("/#82#A0 (not in its resources)")]
+        );
         // Helvetica named: nothing.
         let r = read_bytes("x", page_with("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", &[]), None, true).unwrap();
         assert!(r.lost.is_empty(), "{:?}", r.lost);
@@ -2487,7 +2512,7 @@ mod tests {
         let by_state = |font: Vec<u8>| {
             pdf_of("0 0 72 36", "/Resources << /ExtGState << /GS0 << /Font [5 0 R 12] >> >> >>", b"/GS0 gs BT 5 10 Td (Hi) Tj ET", &[font])
         };
-        assert_eq!(read_bytes("x", by_state(arial.clone()), None, true).unwrap().lost, [notice]);
+        assert_eq!(read_bytes("x", by_state(arial.clone()), None, true).unwrap().lost.texts().collect::<Vec<_>>(), [notice]);
         assert!(read_bytes("x", by_state(helvetica.clone()), None, true).unwrap().lost.is_empty());
         // Form X has no resources and chooses F1: the page's F1 is Helvetica, form Y's is Arial.
         let x = stream("/Type /XObject /Subtype /Form /BBox [0 0 72 36]", b"BT /F1 12 Tf 5 10 Td (Hi) Tj ET");

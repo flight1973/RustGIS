@@ -1237,6 +1237,9 @@ pub struct Session {
     /// ([`cmd::imagery::ZonesAhead`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) zones_ahead: Option<cmd::imagery::ZonesAhead>,
+    /// Full-resolution spectral points read by a script worker, consumed without live file I/O.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) points_ahead: Option<cmd::imagery::PointsAhead>,
     /// Where the requests a copy of the session makes for a model's run ahead go
     /// ([`cmd::workflows::ahead_on_copy`]): the session's own Diagnostics, as when they're made
     /// there. Its notices stay its own: the run there says them.
@@ -1672,6 +1675,8 @@ impl Session {
             grids_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             zones_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            points_ahead: None,
             requests_into: None,
             #[cfg(not(target_arch = "wasm32"))]
             import_opened: None,
@@ -1686,6 +1691,7 @@ impl Session {
         for text in label_notices {
             session.notify_text(text, false);
         }
+        session.say_unread_styles();
         // A project opened: its layers keep new ids above those field packages hold.
         session.keep_field_floors();
         session
@@ -3754,6 +3760,28 @@ impl Session {
         self.notice_redacted(text, if error { Severity::Error } else { Severity::Info });
     }
 
+    /// Says, once, the legends a read of the project or of a layout file left levels of unset.
+    pub(crate) fn say_styles_unread(&mut self, legends: usize) {
+        let count = u32::try_from(legends).unwrap_or(u32::MAX);
+        self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedValue), crate::project::STYLES_UNREAD, count);
+    }
+
+    /// Says, once, the layout elements a read couldn't take a halo of in full, naming their
+    /// layouts.
+    pub(crate) fn say_halos_unread(&mut self, layouts: &[(String, usize)]) {
+        if let Some(text) = crate::project::halos_unread_notice(layouts) {
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text);
+        }
+    }
+
+    /// [`Session::say_styles_unread`] and [`Session::say_halos_unread`] of the project just read.
+    pub(crate) fn say_unread_styles(&mut self) {
+        let legends = std::mem::take(&mut self.project.styles_unread);
+        self.say_styles_unread(legends);
+        let layouts = std::mem::take(&mut self.project.halos_unread);
+        self.say_halos_unread(&layouts);
+    }
+
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter
     /// this channel. Counts saturate and repeated templates with the same code aggregate once
     /// per outer command. Unclassified advisories, such as withheld logins, have no code.
@@ -3926,6 +3954,15 @@ impl Session {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    /// Whether the retained Redo history reaches the given state.
+    pub fn can_redo_to(&self, state: u64) -> bool {
+        self.redo_steps_to(state).is_some()
+    }
+
+    /// How many Redo steps reach this state, starting at the current position.
+    pub fn redo_steps_to(&self, state: u64) -> Option<usize> {
+        self.redo.iter().rev().position(|step| step.4 == state).map(|index| index + 1)
+    }
     /// Who made the step undo would take back: `Some(None)` for the user, `Some(Some(name))`
     /// for an agent ([`Session::actor`]), `None` when there is nothing to undo.
     pub fn undo_actor(&self) -> Option<Option<&str>> {
@@ -3959,14 +3996,19 @@ impl Session {
     /// for it; and the step Undo lands on must be `before`, so a run whose step was merged into an
     /// earlier one, or that made no step, isn't taken back past that earlier command.
     pub fn undo_steps_back_past(&self, before: u64, after: u64) -> Option<usize> {
-        let steps = if self.state == after {
-            1
-        } else {
-            // The step after the change keeps the state the change left.
-            self.undo.len() - self.undo.iter().rposition(|step| step.4 == after)? + 1
+        let (steps, later) = self.undo_span(before, after)?;
+        (steps == 1).then_some(steps + later)
+    }
+
+    /// Counts the retained steps from the starting state to the ending state, and from the
+    /// ending state to the current one. Both endpoints must belong to the current Undo history.
+    pub fn undo_span(&self, before: u64, after: u64) -> Option<(usize, usize)> {
+        let index = |state| {
+            if self.state == state { Some(self.undo.len()) } else { self.undo.iter().rposition(|step| step.4 == state) }
         };
-        let landing = self.undo.len().checked_sub(steps)?;
-        (self.undo.get(landing)?.4 == before).then_some(steps)
+        let end = index(after)?;
+        let start = index(before)?;
+        (start < end).then(|| (end - start, self.undo.len() - end))
     }
 
     /// Identifies the current position and the history it belongs to. Editing and then undoing
