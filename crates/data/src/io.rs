@@ -1609,6 +1609,16 @@ fn write_path_as(
                 Vec::new()
             };
             // Only a caller that takes the notes (`leaving_out`, [`write_path_to`]) can be told.
+            if let Some(prj) = old_prj.first()
+                && !files.file().is_file()
+            {
+                return Err(DataError::Format(format!(
+                    "{}: {} is already there, and {} has no .prj form; remove it or save to another name; nothing was written",
+                    path.display(),
+                    prj.display(),
+                    crs.label()
+                )));
+            }
             if let Some(prj) = old_prj.first().filter(|_| !leaving_out) {
                 return Err(DataError::Format(format!(
                     "{}: {} has no .prj form, and {} would go on saying the old file's system; remove it or save to another name; nothing was written",
@@ -5652,7 +5662,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
 /// `.prj`: `None` for longitude/latitude, or when there's no `.prj` or it isn't understood (said in
 /// the report). Another body's system that can't be read is an error, because its coordinates
 /// would land in the wrong place as longitude/latitude.
-fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Result<Option<(Crs, crate::raster::Transformer)>> {
+pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Result<Option<(Crs, crate::raster::Transformer)>> {
     let Some(prj) = prj else { return Ok(None) };
     let crs = match crate::raster::wkt::read_wkt(prj) {
         Ok((c, note)) => {

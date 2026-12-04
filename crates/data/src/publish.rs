@@ -295,30 +295,25 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     // 1. It reads as the layer was read: in the layer's system, and in the file's own
     // coordinates (the system taken for longitude/latitude, which converts nothing).
     let (as_read, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, ds.crs, ds.dbf_encoding.as_deref())?;
-    if synced.digest_of(&as_read)? != synced.digest() {
-        // Define Projection changes the layer's CRS, which is part of its digest. The
-        // unedited file must still reproduce the saved baseline in its own CRS. Keep the
-        // current-CRS read above for imports with an override and native-coordinate reuse.
-        let (baseline, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, None, ds.dbf_encoding.as_deref())?;
+    let reads_as_recorded = synced.digest_of(&as_read)? == synced.digest();
+    if !reads_as_recorded || !unverified_prj.is_empty() {
+        // The reader preserves native coordinates even with an override. Interpret the same
+        // shared rows in the file's declared CRS to check an older record or a changed override.
+        let text = original.prj.as_deref().and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let declared = crate::io::shapefile_crs(text, &mut crate::ReadReport::default())?.map(|(crs, _)| crs);
+        let mut baseline = as_read.clone();
+        baseline.crs = declared;
+        baseline.held_in = declared.unwrap_or(Crs::LonLat);
         if synced.digest_of(&baseline)? != synced.digest() {
-            return Err(refused(
-                path,
-                "it reads otherwise now than at the saved sync point, even in the file's own coordinate system; the import CRS may differ or RustGIS may read it more fully now: restore the original import CRS or add the file again with the intended CRS",
-            ));
-        }
-    }
-    // A `.prj` the record can't speak for is taken only when the file read in the system it
-    // says is the layer as it was read, so one changed since is never written over unseen.
-    if !unverified_prj.is_empty() {
-        let (own, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, None, ds.dbf_encoding.as_deref())?;
-        if synced.digest_of(&own)? != synced.digest() {
-            return Err(refused(
-                path,
+            let why = if unverified_prj.is_empty() {
+                "it reads otherwise now than at the saved sync point, even in the file's own coordinate system; the import CRS may differ or RustGIS may read it more fully now: restore the original import CRS or add the file again with the intended CRS".to_string()
+            } else {
                 format!(
                     "{} is there, but the layer's record, from an older RustGIS, doesn't say what it held, and the file read in the system it says isn't the layer as it was read; add the file again",
                     unverified_prj.join(", ")
-                ),
-            ));
+                )
+            };
+            return Err(refused(path, why));
         }
     }
     let raw = match crs {
@@ -1746,6 +1741,19 @@ mod tests {
         assert!(e.contains("roads.SHP is there too") && e.contains("nothing was written"), "{e}");
         assert_eq!(file_names(dir.path()), before);
         assert_eq!(bytes(&before), was);
+    }
+
+    #[test]
+    fn saving_a_new_shapefile_preserves_a_stray_prj() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roads.shp");
+        let prj = path.with_extension("PRJ");
+        let gnomonic = Crs::parse("+proj=gnom +lat_0=35 +lon_0=-90 +datum=WGS84 +units=m +no_defs").unwrap();
+        std::fs::write(&prj, crate::io::WGS84_PRJ).unwrap();
+        let error = crate::io::write_path_to(&parcels(), &path, gnomonic, &Default::default()).unwrap_err().to_string();
+        assert!(error.contains("already there") && error.contains("nothing was written"), "{error}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(prj).unwrap(), crate::io::WGS84_PRJ);
     }
 
     /// Saving over a Shapefile in a system no `.prj` can describe writes none and removes the
