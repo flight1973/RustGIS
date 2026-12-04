@@ -128,7 +128,7 @@ loss_codes! {
     ChangedStaleSidecar => (
         "changed.stale-sidecar",
         Changed,
-        "A companion file could not be removed and no longer matches the data written.",
+        "A companion file was left behind and may no longer match the data written.",
         "Remove the named companion file before using the data in another program."
     ),
     DroppedEpoch => (

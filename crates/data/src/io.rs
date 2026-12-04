@@ -1467,7 +1467,8 @@ pub(crate) struct ShapefileSaved {
 impl ShapefileSaved {
     /// What to say of it, each note naming `path`.
     pub(crate) fn notes(&self, path: &str) -> crate::loss::Notes {
-        let mut notes: crate::loss::Notes = self.kept.iter().cloned().collect();
+        let mut notes: crate::loss::Notes =
+            self.kept.iter().cloned().map(|text| crate::loss::Note::loss(crate::loss::LossCode::ChangedStaleSidecar, text)).collect();
         if !self.removed_prj.is_empty() {
             let names: Vec<String> =
                 self.removed_prj.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();

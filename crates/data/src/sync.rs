@@ -239,6 +239,24 @@ mod native {
         Gone,
     }
 
+    /// Records name sibling files, so only a single ordinary path component is usable.
+    fn sibling_name(name: &str) -> bool {
+        use std::path::Component;
+        let mut components = Path::new(name).components();
+        matches!(components.next(), Some(Component::Normal(part)) if part == name)
+            && components.next().is_none()
+            && (!cfg!(windows) || !name.contains(':'))
+    }
+
+    #[test]
+    fn recorded_companions_are_single_file_names() {
+        assert!(sibling_name("Roads.PrJ"));
+        assert!(sibling_name("Québec.shx"));
+        for name in ["", ".", "..", "a/b", "./roads.shp", "roads.shp/"] {
+            assert!(!sibling_name(name), "{name:?}");
+        }
+    }
+
     /// Each recorded entry's [`Pair`] among the parts there now (`now`), and which of `now` are
     /// the record's. A recorded name is the part of that name, else one whose name differs from
     /// it only in ASCII case when the two names reach one file: where the file system ignores
@@ -251,6 +269,10 @@ mod native {
         let mut theirs = vec![false; now.len()];
         let mut pairs = Vec::with_capacity(files.len());
         for (name, was) in files {
+            if !sibling_name(name) {
+                pairs.push(Pair::Gone);
+                continue;
+            }
             let one_file =
                 |(n, p): &(String, PathBuf)| n.eq_ignore_ascii_case(name) && crate::sidecar::same_file(&p.with_file_name(name), p);
             let exact = now.iter().position(|(n, _)| n == name);
@@ -432,6 +454,9 @@ mod native {
         fn sized_as_recorded(&self, path: &Path) -> bool {
             let shapefile = shapefile_record(&self.files);
             self.files.iter().all(|(name, was)| {
+                if !sibling_name(name) {
+                    return false;
+                }
                 let p = path.with_file_name(name);
                 let sized = match was {
                     Some(was) => len(&p).is_ok_and(|l| l == Some(was.len)),
@@ -480,6 +505,10 @@ mod native {
             let total = self.files.iter().filter_map(|(_, s)| s.as_ref()).map(|s| s.len).sum();
             crate::progress::begin(count(total));
             for ((name, was), pair) in self.files.iter().zip(&pairs) {
+                if !sibling_name(name) {
+                    changed.push(name.clone());
+                    continue;
+                }
                 let part = match pair {
                     Pair::Missed => continue,
                     Pair::At(i) => now.get(*i),
@@ -521,6 +550,10 @@ mod native {
             let mut differ: Vec<String> =
                 now.iter().zip(&theirs).filter(|((_, p), theirs)| !**theirs && p.exists()).map(|((n, _), _)| n.clone()).collect();
             for ((name, was), pair) in self.files.iter().zip(&pairs) {
+                if !sibling_name(name) {
+                    differ.push(name.clone());
+                    continue;
+                }
                 let part = match pair {
                     Pair::Missed => continue,
                     Pair::At(i) => now.get(*i),

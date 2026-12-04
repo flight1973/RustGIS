@@ -224,7 +224,7 @@ Positions were moved to fit the coordinate system they were written in, for exam
 
 ### `changed.stale-sidecar` { #changed.stale-sidecar }
 
-A companion file could not be removed and no longer matches the data written.
+A companion file was left behind and may no longer match the data written.
 
 **What to do:** Remove the named companion file before using the data in another program.
 

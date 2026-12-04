@@ -543,7 +543,7 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     // Its spatial indexes would no longer match; its other spellings of a part stay, as said.
     let stale: Vec<PathBuf> = crate::sidecar::SHAPEFILE_INDEXES.iter().flat_map(|e| again.spellings(e)).map(Path::to_path_buf).collect();
     let (kept, stale_left) = crate::io::place_shapefile(files.file(), &staged, &stale)?;
-    notes.extend(again.duplicates_note());
+    notes.extend(again.duplicates_note().map(|text| crate::loss::Note::loss(crate::loss::LossCode::ChangedStaleSidecar, text)));
     notes.extend(crate::io::kept_backups_note(path, &kept));
     notes.extend(crate::io::kept_indexes_note(path, &stale_left));
     Ok(Published { files: record, read: read_back, rows, native, features: ds.features.len(), notes })
@@ -1716,6 +1716,7 @@ mod tests {
         let (back, report) = crate::io::read_path(&path).unwrap();
         assert_eq!(back.features.len(), 1);
         assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].loss, Some(crate::loss::LossCode::ChangedStaleSidecar));
         let note = notes[0].as_str();
         assert!(note.contains("ROADS.dbf (not ROADS.DBF)") && note.contains("leaves the others as they are"), "{note}");
         assert!(report.messages.iter().any(|m| m.as_str() == note), "{:?}", report.messages);
