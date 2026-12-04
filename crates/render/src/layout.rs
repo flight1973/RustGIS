@@ -8,10 +8,10 @@ use rustgis_data::GeometryType;
 use rustgis_data::query::{Env, SeriesPage};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
-    ArrowStyle, COLORBAR_TEXT_PT, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK, LAYOUT_TEXT_SIZE,
-    LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle,
-    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign, TickSide,
-    UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    ArrowStyle, COLORBAR_TEXT_PT, ChartForm, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK,
+    LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT,
+    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign,
+    TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -743,6 +743,8 @@ fn draw_page(
                 patch_height,
                 font,
                 font_name,
+                styles,
+                halo,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -785,6 +787,8 @@ fn draw_page(
                         sizes: *sizes,
                         patch: Patch::new(*patch_width, *patch_height),
                         face: legend_face(*font, font_name.as_deref()),
+                        styles: *styles,
+                        halo: *halo,
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -845,7 +849,7 @@ fn draw_page(
                 valign,
                 line_spacing,
                 case,
-                ..
+                halo,
             } => {
                 let first = layout.first_frame().and_then(frame);
                 let style =
@@ -854,10 +858,13 @@ fn draw_page(
                 let s = expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
                 let s = drawn_text(s, *case, *wrap, e.w, *size, style);
                 if *rotation == 0.0 {
-                    text_block(&mut pm, r, &s, *size as f32, *color, style, ppp);
+                    text_block(&mut pm, r, &s, *size as f32, *color, *halo, style, ppp);
                 } else if let Some(area) = text_area(r, &s, *size as f32, style, ppp) {
+                    // Room for its halo, which may reach farther than the margin round its letters.
+                    let reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32) * 1.33 * ppp as f32);
+                    let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {
-                        text_block(c, r, &s, *size as f32, *color, style, ppp * k)
+                        text_block(c, r, &s, *size as f32, *color, *halo, style, ppp * k)
                     });
                 }
             }
@@ -903,7 +910,11 @@ fn draw_page(
                 match data {
                     Some(data) => {
                         drawn_chart(e.id, &data);
-                        let look = e.kind.chart_look().unwrap_or_default();
+                        // What the page shows under it: its paper, and its background over that.
+                        let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
+                        let paper =
+                            e.background.as_ref().map_or(paper, |b| paper.lerp(b.fill.with_alpha(255), f64::from(b.fill.a()) / 255.0));
+                        let look = ChartLook { paper, ..e.kind.chart_look().unwrap_or_default() };
                         chart(&mut pm, r, &data, &look, color.unwrap_or(INK), ppp, layout.decimal_comma)
                     }
                     None => placeholder(&mut pm, r, "Chart", ppp),
@@ -1274,6 +1285,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             font: Default::default(),
             font_name: None,
+            styles: Default::default(),
+            halo: Default::default(),
         };
         f(&mut kind);
         l.add("Legend", at, kind);
@@ -1458,3 +1471,7 @@ mod extent_tests;
 #[cfg(test)]
 #[path = "layout/page_scale_tests.rs"]
 mod page_scale_tests;
+
+#[cfg(test)]
+#[path = "layout/off_page_tests.rs"]
+mod off_page_tests;
