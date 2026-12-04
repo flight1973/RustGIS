@@ -370,7 +370,9 @@ impl Sources {
     /// Takes in the sources kept with the preferences, keeping what this session already has:
     /// in-memory entries stay (and first), stored ones are added after them unless the same source
     /// ([`Source::is`]) is there already.
-    pub fn merge(&mut self, mut stored: Sources) {
+    /// Returns the number of stored rows whose unsupported details were replaced by this session.
+    pub fn merge(&mut self, mut stored: Sources) -> usize {
+        let mut replaced_details = 0;
         // Stored sources that no longer fit (a change before the first read filled the list) are
         // kept as rows, so they are said and written back.
         let mut over = Vec::new();
@@ -382,8 +384,8 @@ impl Sources {
                 if let Some(mine) = now.iter().find(|n| same(n, &source)) {
                     // This session's own details win; kept details from a newer RustGIS were about
                     // the stored ones, so they go when this session's differ (as keep and note do).
-                    if mine.extra != source.extra {
-                        stored.kept.extra.remove(&key_of(list, &source));
+                    if mine.extra != source.extra && stored.kept.extra.remove(&key_of(list, &source)).is_some() {
+                        replaced_details += 1;
                     }
                     continue;
                 }
@@ -414,6 +416,7 @@ impl Sources {
         self.recheck_fields();
         self.generation += 1;
         self.rebases += 1;
+        replaced_details
     }
 
     /// Lays this session's changes over the sources kept with the preferences as they are now,
@@ -2036,12 +2039,12 @@ MIIE
             |kind: &str| Source { kind: "service".into(), name: "S".into(), address: "https://h/wms".into(), extra: json!({"type": kind}) };
         let mut s = Sources::default();
         s.keep("favourites", source("wmts")).unwrap();
-        s.merge(Sources::from_json(&stored));
+        assert_eq!(s.merge(Sources::from_json(&stored)), 1);
         let written: Value = serde_json::from_str(&s.to_json()).unwrap();
         assert_eq!(written["favourites"][0]["extra"], json!({"type": "wmts"}), "{written}");
         let mut s = Sources::default();
         s.keep("favourites", source("wms")).unwrap();
-        s.merge(Sources::from_json(&stored));
+        assert_eq!(s.merge(Sources::from_json(&stored)), 0);
         let written: Value = serde_json::from_str(&s.to_json()).unwrap();
         assert_eq!(written["favourites"][0]["extra"], json!({"type": "wms", "layers": ["a", "b"]}), "{written}");
     }

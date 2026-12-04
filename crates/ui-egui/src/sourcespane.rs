@@ -124,7 +124,17 @@ pub fn load(app: &mut RustGisApp) {
         // What this session already has (added, saved or made favourite before the first read)
         // stays; the stored lists are added after it. What of them isn't used here is said.
         let stored = rustgis_engine::sources::Sources::from_json(&text);
-        app.session.sources.merge(stored);
+        let replaced = app.session.sources.merge(stored);
+        if replaced > 0 {
+            use rustgis_engine::data::loss::{LossCode, Note};
+            app.session.say_warning(Note::loss(
+                LossCode::DroppedSourceDetails,
+                crate::i18n::fmt(
+                    "Unsupported details were removed from {count} saved data sources because this session replaced their configuration.",
+                    &[("count", &replaced.to_string())],
+                ),
+            ));
+        }
         app.ui.sources.last_read = Some(text);
         // After the merge: sources it moved past a list's limit are said too.
         say_unread(app);
@@ -368,7 +378,7 @@ pub fn retry_prefs(app: &mut RustGisApp) -> Option<std::time::Duration> {
     }
     let state = &mut app.ui.sources.prefs_retry;
     if left {
-        state.failed(now, std::time::Duration::from_millis(250), std::time::Duration::from_secs(5));
+        state.failed(now, BUSY_RETRY.0, BUSY_RETRY.1);
         state.wait(now)
     } else {
         state.done();

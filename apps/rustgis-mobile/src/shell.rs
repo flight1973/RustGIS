@@ -1026,7 +1026,10 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                         *reread.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
                         ready.lock().unwrap_or_else(|e| e.into_inner()).append(&mut pending);
                     }
-                    Err(_) => return Some(rustgis_ui_egui::PrefsLeft::Busy),
+                    Err(error) => {
+                        settings_saved(Err(error));
+                        return Some(rustgis_ui_egui::PrefsLeft::Failed);
+                    }
                 }
             }
             left.map(|why| match why {

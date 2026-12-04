@@ -154,6 +154,12 @@ may be left out, or a fallback shape may be used for a character marker.
 **What to do:** Make a font that covers those characters available to RustGIS and draw or export again.
 For Japanese, Chinese or Korean, try Noto Sans CJK.
 
+### `dropped.source-details` { #dropped.source-details }
+
+Unsupported details of a saved data source were left out when this session replaced its configuration.
+
+**What to do:** Review the saved data source and re-enter its details in a version of RustGIS that supports them.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
