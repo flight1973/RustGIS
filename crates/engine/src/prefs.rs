@@ -169,7 +169,9 @@ pub const DROPPED_WHEN_OVERTAKEN: &[&str] = &[
 /// it is dark ("auto" to follow the system) and the brightness used when the system's is
 /// unknown. When another copy of RustGIS saved one of them since, the changes here left to save
 /// to the others are dropped with it, so the file never mixes the two copies' choices (that
-/// copy's theme name with this one's "follow the system").
+/// copy's theme name with this one's "follow the system"). They are still written one lock at a
+/// time, so another copy saving between two of those writes can still split them: that is said
+/// and read again like any key dropped.
 const SAVED_TOGETHER: &[&[&str]] = &[&["theme", "dark", "dark_fallback"]];
 
 /// Whether another copy of RustGIS saved a key since a change to it was left here: what the file
@@ -286,6 +288,13 @@ fn left_why() -> Left {
     if !pending.is_empty() && pending.keys().all(|id| failed.contains_key(id)) { Left::Failed } else { Left::Busy }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run after each key a retry pass tried, given the key (in tests: another copy taking the
+    /// lock partway through a pass).
+    static AFTER_KEY: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// [`retry_pending`], of the file at `only` alone when given (a test folder in tests).
 fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retried>, bool) {
     let todo = || -> Vec<((PathBuf, String), String)> {
@@ -304,49 +313,54 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
             // What is left is read and written under the same lock a write takes, so a value
             // written meanwhile is never put back with an older one.
             let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            // The settings saved together ([`SAVED_TOGETHER`]) dropped in this pass, by file.
-            let mut dropped_groups = std::collections::BTreeSet::new();
             for ((path, key), value) in todo() {
                 let id = (path.clone(), key.clone());
+                #[cfg(test)]
+                let tried = key.clone();
+                // Dropped already in this pass with a setting saved together with it.
+                if !PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&id) {
+                    continue;
+                }
                 let base = BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
-                let group = SAVED_TOGETHER.iter().position(|group| group.contains(&key.as_str()));
+                let group = SAVED_TOGETHER.iter().find(|group| group.contains(&key.as_str())).copied().unwrap_or_default();
                 let mut overtaken = false;
+                // The others of its group left to save, when it is dropped: each with whether the
+                // file holds its value already, read under the same lock.
+                let mut siblings = Vec::new();
                 let done = update_file_raw(
                     &path,
                     &key,
                     |held| {
-                        // Another copy saved the key since the change was made here; or one
-                        // saved with it, read again under the same lock, or dropped already in
-                        // this pass (its others left to save are dropped with it).
+                        let left = |other: &str| {
+                            let other_id = (path.clone(), other.to_string());
+                            let value = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&other_id).cloned()?;
+                            let base = BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&other_id).cloned();
+                            let now = stored_value(&path, other);
+                            Some((other.to_string(), value, base, now))
+                        };
+                        let others: Vec<_> = group.iter().filter(|other| **other != key).filter_map(|other| left(other)).collect();
+                        // Another copy saved the key since the change was made here, or one saved
+                        // together with it.
                         let own = DROPPED_WHEN_OVERTAKEN.contains(&key.as_str()) && saved_over(base.as_ref(), held, &value);
-                        let with = group.is_some_and(|group| {
-                            dropped_groups.contains(&(path.clone(), group))
-                                || SAVED_TOGETHER.get(group).is_some_and(|keys| {
-                                    keys.iter().filter(|other| **other != key).any(|other| {
-                                        let other_id = (path.clone(), other.to_string());
-                                        let left = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&other_id).cloned();
-                                        let other_base =
-                                            BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&other_id).cloned();
-                                        left.is_some_and(|left| {
-                                            let now = stored_value(&path, other);
-                                            saved_over(other_base.as_ref(), now.as_ref().map(Option::as_ref), &left)
-                                        })
-                                    })
-                                })
-                        });
+                        let with =
+                            others.iter().any(|(_, value, base, now)| saved_over(base.as_ref(), now.as_ref().map(Option::as_ref), value));
                         // A value the file holds already isn't lost when dropped with its group.
                         let held_already = held == Some(Some(&Value::String(value.clone())));
                         if own || (with && !held_already) {
                             overtaken = true;
+                            siblings = others
+                                .into_iter()
+                                .map(|(other, value, _, now)| {
+                                    let held_already = now.as_ref().is_some_and(|now| now.as_ref() == Some(&Value::String(value)));
+                                    (other, held_already)
+                                })
+                                .collect();
                             return None;
                         }
                         Some(value.clone())
                     },
                     sync_directory,
                 );
-                if overtaken && let Some(group) = group {
-                    dropped_groups.insert((path.clone(), group));
-                }
                 if done == Ok(Updated::Busy) {
                     busy = true;
                     break;
@@ -359,13 +373,26 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
                 }
                 match done {
                     // Another copy's later save of the key is kept: this change is dropped, said,
-                    // and kept for the app to read the key again.
+                    // and kept for the app to read the key again. So are the others of its group
+                    // left to save, at once, so a pass cut short by a busy lock can't write them
+                    // later beside the other copy's value; one the file holds already is saved.
                     Ok(Updated::Unchanged) if overtaken => {
-                        // Logged too, as a drop in the pass at exit has no window left to say it.
-                        log::warn!("the setting {key} changed here isn't saved: another copy of RustGIS saved it since");
-                        FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
-                        OVERTAKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(id);
-                        said.push(Retried::Overtaken(key));
+                        let mut dropped = vec![(key, false)];
+                        dropped.extend(siblings);
+                        for (key, held_already) in dropped {
+                            let id = (path.clone(), key.clone());
+                            PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+                            BASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+                            FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+                            if held_already {
+                                said.push(Retried::Saved(None));
+                                continue;
+                            }
+                            // Logged too, as a drop in the pass at exit has no window left to say it.
+                            log::warn!("the setting {key} changed here isn't saved: another copy of RustGIS saved it since");
+                            OVERTAKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(id);
+                            said.push(Retried::Overtaken(key));
+                        }
                     }
                     // Refused once, it isn't tried again (not on the next pass at exit either),
                     // and is said once.
@@ -394,6 +421,12 @@ fn retry_pending_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retr
                         }));
                     }
                 }
+                #[cfg(test)]
+                AFTER_KEY.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().as_mut() {
+                        hook(&tried);
+                    }
+                });
             }
         }
         if busy && start.elapsed() < wait {
@@ -1173,6 +1206,58 @@ mod tests {
         assert_eq!(get(&path, "dark").as_deref(), Some("auto"));
         assert_eq!(get(&path, "dark_fallback").as_deref(), Some("false"));
         assert!(take_overtaken_in(&path).is_empty());
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A pass that drops one of the theme's settings drops the others left to save at once: when
+    /// another copy takes the lock right after the drop, a later pass doesn't write them beside
+    /// that copy's value (#1962).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pass_cut_short_after_a_drop_still_drops_the_rest_of_the_theme() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-cut-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        forget_values(&path);
+        let retry = |path: &Path| retry_pending_in(Some(path), std::time::Duration::ZERO);
+        let get = |path: &Path, key: &str| read_at(path).unwrap().get(key).and_then(Value::as_str).map(str::to_string);
+        std::fs::write(&path, r#"{"theme":"Light","dark":"false"}"#).unwrap();
+        let held = lock(&path).unwrap();
+        assert_eq!(write_in(&path, "theme", "").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "dark", "auto").unwrap(), Updated::Busy);
+        assert_eq!(write_in(&path, "dark_fallback", "false").unwrap(), Updated::Busy);
+        // The other copy picks a dark look, then takes the lock again right after "dark" (the
+        // first key tried) is dropped here.
+        std::fs::write(&path, r#"{"theme":"Light","dark":"true"}"#).unwrap();
+        drop(held);
+        let again = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let taken = again.clone();
+        let hook_path = path.clone();
+        AFTER_KEY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |key: &str| {
+                if key == "dark" && taken.borrow().is_none() {
+                    *taken.borrow_mut() = Some(lock(&hook_path).unwrap());
+                }
+            }) as Box<dyn FnMut(&str)>)
+        });
+        let (mut said, _) = retry(&path);
+        drop(again.borrow_mut().take());
+        AFTER_KEY.with(|hook| *hook.borrow_mut() = None);
+        let (later, left) = retry(&path);
+        said.extend(later);
+        assert!(!left, "{said:?}");
+        let mut dropped: Vec<_> =
+            said.iter().filter_map(|r| if let Retried::Overtaken(key) = r { Some(key.as_str()) } else { None }).collect();
+        dropped.sort_unstable();
+        assert_eq!(dropped, ["dark", "dark_fallback", "theme"], "{said:?}");
+        assert_eq!(get(&path, "theme").as_deref(), Some("Light"), "not this copy's \"\" beside the other's dark look");
+        assert_eq!(get(&path, "dark").as_deref(), Some("true"));
+        assert_eq!(get(&path, "dark_fallback"), None);
+        let mut reread = take_overtaken_in(&path);
+        reread.sort_unstable();
+        assert_eq!(reread, ["dark", "dark_fallback", "theme"]);
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
     }
