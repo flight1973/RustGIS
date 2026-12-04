@@ -13,6 +13,19 @@ mod annotation;
 mod diagram;
 mod expr;
 mod labels;
+mod layout;
+#[cfg(test)]
+mod layout_atlas_tests;
+#[cfg(test)]
+mod layout_grid_tests;
+#[cfg(test)]
+mod layout_legend_tests;
+#[cfg(test)]
+mod layout_surround_tests;
+#[cfg(test)]
+mod layout_table_tests;
+#[cfg(test)]
+mod layout_tests;
 mod raster;
 mod renderer;
 mod source;
@@ -31,6 +44,10 @@ use crate::effects::Blend;
 use crate::symbology::{Labeling, LineStroke, MarkerRotation, Renderer};
 pub use annotation::{Annotation, MAX_ITEMS as MAX_ANNOTATIONS};
 pub use expr::{reads_measure, to_sql};
+pub use layout::{
+    ATLAS_TEXTS_LEFT, LayoutFrame, LayoutPicture, LayoutSeries, LayoutTable, MAX_LAYOUTS, ProjectLayout, atlas_texts, picture_named,
+    unquoted_field,
+};
 use rustgis_data::loss::LossCode;
 pub use source::{
     ImageSource, MAX_MEMORY_FIELDS, Source, VirtualFrom, WebOptions, check_resolved_image_source, is_drive_relative, is_relative,
@@ -137,6 +154,21 @@ impl Report {
         self.note_coded(layer, kind, None, text.into());
     }
 
+    /// Takes `other`'s notes as notes about `layer`, each with its count and loss code.
+    /// `other`'s closing notes (past its cap) are counted in this report's, never listed.
+    pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
+        for (i, n) in other.notes.iter().enumerate() {
+            if other.closing.get(&(n.kind, n.loss)) == Some(&i) {
+                self.count_past_cap(n.kind, n.loss, other.more.get(&(n.kind, n.loss)).copied().unwrap_or(n.count));
+                continue;
+            }
+            // Once per occurrence, so a note past the cap is counted in the closing note too.
+            for _ in 0..n.count {
+                self.note_coded(layer, n.kind, n.loss, n.text.clone());
+            }
+        }
+    }
+
     fn note_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String) {
         let key: NoteKey = (layer.to_string(), kind, loss, text);
         if let Some(n) = self.index.get(&key).and_then(|&i| self.notes.get_mut(i)) {
@@ -146,23 +178,30 @@ impl Report {
             let (layer, kind, loss, text) = key;
             self.notes.push(Note { layer, kind, text, count: 1, loss });
         } else {
-            // Past the cap, a new note is counted in the one closing note of its kind and code,
-            // never listed itself (a loss keeps its code there).
-            let at = (kind, loss);
-            let more = self.more.get(&at).copied().unwrap_or(0).saturating_add(1);
-            let text = format!("{more} more note(s) not listed");
-            match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i)) {
-                Some(closing) => {
-                    closing.text = text;
-                    closing.count = closing.count.saturating_add(1);
-                }
-                None => {
-                    self.notes.push(Note { layer: String::new(), kind, text, count: 1, loss });
-                    self.closing.insert(at, self.notes.len() - 1);
-                }
-            }
-            self.more.insert(at, more);
+            self.count_past_cap(kind, loss, 1);
         }
+    }
+
+    /// Past the cap, `n` new notes are counted in the one closing note of their kind and code,
+    /// never listed themselves (a loss keeps its code there).
+    fn count_past_cap(&mut self, kind: NoteKind, loss: Option<LossCode>, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let at = (kind, loss);
+        let more = self.more.get(&at).copied().unwrap_or(0).saturating_add(n);
+        let text = format!("{more} more note(s) not listed");
+        match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i)) {
+            Some(closing) => {
+                closing.text = text;
+                closing.count = closing.count.saturating_add(n);
+            }
+            None => {
+                self.notes.push(Note { layer: String::new(), kind, text, count: n, loss });
+                self.closing.insert(at, self.notes.len() - 1);
+            }
+        }
+        self.more.insert(at, more);
     }
 
     pub fn approximated(&mut self, layer: &str, text: impl Into<String>) {
@@ -232,6 +271,10 @@ pub struct Style {
     /// The scaled diagram's original classification, for checking once the destination fields
     /// are known. Import metadata only, not a saved diagram setting.
     pub diagram_by: Option<String>,
+    /// Drawn by categories or rules, one of them QGIS's "all other values" (a category of an
+    /// empty or NULL value, an ELSE rule taken as the rest), whatever its symbol: a legend's
+    /// `<all other values>` row. Import metadata only, not a saved setting.
+    pub other_values: bool,
     /// 0 opaque to 100 invisible.
     pub transparency: Option<f32>,
     /// The field whose dates the time slider reads (QGIS's time settings). Not applied by
@@ -563,6 +606,8 @@ pub struct Project {
     pub bookmarks: Vec<ProjectBookmark>,
     /// Its relations between layers.
     pub relations: Vec<ProjectRelation>,
+    /// Its print layouts, each page a layout of its own ([`layout`]).
+    pub layouts: Vec<ProjectLayout>,
 }
 
 /// A group of a QGIS project's layer tree.
@@ -642,6 +687,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         rotation: 0.0,
         bookmarks: Vec::new(),
         relations: Vec::new(),
+        layouts: Vec::new(),
     };
     // The layer tree (QGIS 2's legend before it): the order layers draw in (top first), which
     // are checked, and their groups.
@@ -767,6 +813,13 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     layers.sort_by_key(|(at, _)| at.unwrap_or(usize::MAX));
     project.layers = layers.into_iter().map(|(_, l)| l).collect();
     resolve_virtual_layers(&mut project.layers, report);
+    // The print layouts, after the layers: their legends list the layers as the import made them.
+    project.layouts = layout::read_layouts(
+        root,
+        dir,
+        (&project.title, project.crs.as_deref(), &project.layers, project.main_annotations.as_ref()),
+        report,
+    );
     group_notes(&tree, &blended, &effects, report);
     if !unkept.is_empty() {
         let names = unkept.iter().take(8).map(String::as_str).collect::<Vec<_>>().join(", ");
@@ -1099,14 +1152,10 @@ fn layer_notes(node: Node, layer: &str, report: &mut Report) {
     }
 }
 
-/// Notes the project's parts RustGIS has no place for: print layouts, annotations of QGIS's
-/// older kind and map themes.
+/// Notes the project's parts RustGIS has no place for: annotations of QGIS's older kind and map
+/// themes (print layouts: [`layout::read_layouts`]).
 fn project_notes(root: Node, report: &mut Report) {
     let count = |list: &str, item: &str| child(root, list).map_or(0, |l| l.children().filter(|c| c.has_tag_name(item)).count());
-    let layouts = count("Layouts", "Layout") + root.children().filter(|c| c.has_tag_name("Composer")).count();
-    if layouts > 0 {
-        report.skipped("", format!("its print layouts ({layouts})"));
-    }
     // QGIS 3's older annotations, kept beside the annotation layers (form, HTML, SVG and text
     // balloons).
     let balloons = child(root, "Annotations").map_or(0, |a| a.children().filter(Node::is_element).count());

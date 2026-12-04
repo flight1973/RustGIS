@@ -36,10 +36,10 @@ fn need_report(s: &Session) -> Option<&'static str> {
 pub fn commands() -> Vec<C> {
     vec![
         C::new("report.new", "New Report", "Publish › Report", new_report).inputs(new_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer"?: name (default: the selected layer), "name"?, "title"?, "fields"?: [names] (default: all), "where"?: sql, "selectedOnly"?: bool, "groups"?: [fields], "sort"?: field, "descending"?: bool, "page"?: "letter"|"a4"|…, "orientation"?: "portrait"|"landscape"}"#,
+            r#"{"layer"?: name|id (default: the selected layer), "name"?, "title"?, "fields"?: [names] (default: all), "where"?: sql, "selectedOnly"?: bool, "groups"?: [fields], "sort"?: field, "descending"?: bool, "page"?: "letter"|"a4"|…, "orientation"?: "portrait"|"landscape"}"#,
         ),
         C::new("report.update", "Report Properties", "Report", update).inputs(update_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_report).params(
-            r#"{"report"?: name|index, "name"?, "title"?, "layer"?, "where"?: sql, "selectedOnly"?, "sort"?: field|null, "descending"?, "page"?, "orientation"?, "width"?, "height"?: mm}"#,
+            r#"{"report"?: name|index, "name"?, "title"?, "layer"?: name|id, "where"?: sql, "selectedOnly"?, "sort"?: field|null, "descending"?, "page"?, "orientation"?, "width"?, "height"?: mm}"#,
         ),
         C::new("report.activate", "Open Report", "Browser", |s, p| {
             let i = index(s, p)?;
@@ -253,7 +253,7 @@ pub fn commands() -> Vec<C> {
             .when(need_report)
             .params(r#"{"report"?, "path": "*.rgisrpttemplate"}"#),
         C::new("report.open", "Import Report", "Publish › Report", open).inputs(open_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
-            r#"{"path"?: "*.rgisreport|*.rgisrpttemplate", "text"?: report JSON, "data"?: base64 file, "layer"?: the layer a template reports on (default: the selected layer)}"#,
+            r#"{"path"?: "*.rgisreport|*.rgisrpttemplate", "text"?: report JSON, "data"?: base64 file, "layer"?: name|id of the layer a template reports on (default: the selected layer)}"#,
         ),
     ]
 }
@@ -648,8 +648,8 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     let old_name = r.name.clone();
     let mut renamed = None;
     let mut fitted = Fitted::default();
-    if let Some(n) = ps(p, "layer") {
-        let l = find_layer(s, n).ok_or_else(|| format!("no layer named '{n}'"))?;
+    if let Some(found) = given_layer_map(s, p) {
+        let l = found?.1;
         if l.is_raster() {
             return Err("reports list a feature layer's records, not a raster's".into());
         }
@@ -1331,7 +1331,7 @@ fn report_pages_bytes(
     let (mut frames_pictured, mut pages_pictured) = (Vec::new(), Vec::new());
     // The legends its layouts' pages drew under a fit still cut, and the charts they drew, by
     // layout ([`keep_drawn`]).
-    let (mut unfitted, mut charts) = (Vec::new(), Vec::new());
+    let (mut unfitted, mut charts, mut credits) = (Vec::new(), Vec::new(), Vec::new());
     // The texts cut off on its layouts' pages, by layout and element.
     let mut clipped = ClippedTexts::new();
     // The tables its layouts' pages cut, by layout.
@@ -1356,14 +1356,16 @@ fn report_pages_bytes(
             }
         }
         if !pdf {
-            let (drawn, listed, shown) =
+            let (drawn, listed) =
                 listing(|| rustgis_render::report::draw_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
             let (img, ..) = drawn?;
             keep_tables(s, &mut tables, page_layout, dpi);
-            keep_drawn(&mut unfitted, page_layout, listed);
-            keep_drawn(&mut charts, page_layout, shown);
+            keep_drawn(&mut unfitted, page_layout, listed.legends);
+            keep_drawn(&mut charts, page_layout, listed.charts);
+            keep_drawn(&mut credits, page_layout, listed.credits);
             say_report_unfitted(s, &unfitted);
             say_report_charts(s, &charts);
+            say_report_credits(s, &credits);
             say_report_clipped(s, &clipped);
             say_report_tables(s, tables);
             say_sections_not_drawn(s, pages, 1);
@@ -1371,20 +1373,21 @@ fn report_pages_bytes(
             let png = super::exports::held_to(download, |limit| rustgis_render::png::within(&img, limit))?;
             return Ok((png, pages.len()));
         }
-        let (drawn, listed, shown) =
-            listing(|| rustgis_render::report::pdf_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
+        let (drawn, listed) = listing(|| rustgis_render::report::pdf_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
         let (page, pictured) = drawn?;
         keep_tables(s, &mut tables, page_layout, dpi);
-        keep_drawn(&mut unfitted, page_layout, listed);
-        keep_drawn(&mut charts, page_layout, shown);
+        keep_drawn(&mut unfitted, page_layout, listed.legends);
+        keep_drawn(&mut charts, page_layout, listed.charts);
+        keep_drawn(&mut credits, page_layout, listed.credits);
         if page.overflowed() {
             // Too large for vectors all the same: the page as one picture.
             pages_pictured.push(k + 1);
-            let (drawn, listed, shown) =
+            let (drawn, listed) =
                 listing(|| rustgis_render::report::draw_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
             let (img, w, h) = drawn?;
-            keep_drawn(&mut unfitted, page_layout, listed);
-            keep_drawn(&mut charts, page_layout, shown);
+            keep_drawn(&mut unfitted, page_layout, listed.legends);
+            keep_drawn(&mut charts, page_layout, listed.charts);
+            keep_drawn(&mut credits, page_layout, listed.credits);
             out.push(rustgis_render::pdf::Page::new(&img, w, h));
         } else {
             frames_pictured.extend(pictured);
@@ -1403,6 +1406,7 @@ fn report_pages_bytes(
     }
     say_report_unfitted(s, &unfitted);
     say_report_charts(s, &charts);
+    say_report_credits(s, &credits);
     say_report_clipped(s, &clipped);
     super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
     say_report_tables(s, tables);
@@ -1418,17 +1422,20 @@ fn report_pages_bytes(
 fn keep_tables(s: &Session, kept: &mut Vec<(usize, rustgis_render::layout::TableCut)>, layout: Option<usize>, dpi: f64) {
     let Some((li, layout)) = layout.and_then(|li| Some((li, s.project.layouts.get(li)?))) else { return };
     for mut table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
-        if !kept.iter().any(|(at, t)| *at == li && t.id == table.id) {
-            table.layout = Some(layout.name.clone());
-            kept.push((li, table));
+        table.layout = Some(layout.name.clone());
+        match kept.iter_mut().find(|(at, t)| *at == li && t.id == table.id) {
+            // Not cut where it was first seen, it is counted where it is.
+            Some((_, t)) if !t.is_cut() => *t = table,
+            Some(_) => {}
+            None => kept.push((li, table)),
         }
     }
 }
 
-/// Says the tables [`keep_tables`] kept in one notice however many layouts cut one.
+/// Says the tables [`keep_tables`] kept, one notice of each kind however many layouts have one.
 fn say_report_tables(s: &mut Session, kept: Vec<(usize, rustgis_render::layout::TableCut)>) {
     let cut: Vec<_> = kept.into_iter().map(|(_, table)| table).collect();
-    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
+    for note in rustgis_render::layout::table_notices(&cut) {
         s.warn(format!("The report: {note}"));
     }
 }
@@ -1501,11 +1508,19 @@ fn say_report_pictures(s: &mut Session, pages: &[rustgis_render::report::Page], 
     super::layout::say_pictures_not_drawn(s, &gaps, "The report: ");
 }
 
-/// Runs `f`, and returns its result with the legends it drew under a fit still cut and the charts
-/// it drew.
-fn listing<T>(f: impl FnOnce() -> T) -> (T, Vec<rustgis_render::layout::UnfittedLegend>, Vec<rustgis_render::layout::DrawnChart>) {
-    let ((drawn, legends), charts) = rustgis_render::layout::drawn_charts(|| rustgis_render::layout::unfitted_legends(f));
-    (drawn, legends, charts)
+/// What a page drew that its report says: legends under a fit still cut, charts, and map frames
+/// whose credits are cut off.
+struct Listed {
+    legends: Vec<rustgis_render::layout::UnfittedLegend>,
+    charts: Vec<rustgis_render::layout::DrawnChart>,
+    credits: Vec<rustgis_render::layout::CutCredit>,
+}
+
+/// Runs `f`, and returns its result with what it drew that its report says.
+fn listing<T>(f: impl FnOnce() -> T) -> (T, Listed) {
+    let (((drawn, legends), charts), credits) =
+        rustgis_render::layout::cut_credits(|| rustgis_render::layout::drawn_charts(|| rustgis_render::layout::unfitted_legends(f)));
+    (drawn, Listed { legends, charts, credits })
 }
 
 /// Keeps what a page that draws the layout `layout` (by its index) `listed`, a legend cut under
@@ -1540,6 +1555,15 @@ fn say_report_charts(s: &mut Session, kept: &[(usize, rustgis_render::layout::Dr
     }
 }
 
+/// Says the map frames whose credits [`keep_drawn`] kept as cut off, each named with its
+/// layout, as a layout's export says its own: one notice however many layouts have one.
+fn say_report_credits(s: &mut Session, kept: &[(usize, rustgis_render::layout::CutCredit)]) {
+    let found: Vec<_> = kept.iter().map(|(_, c)| c.clone()).collect();
+    if let Some(note) = rustgis_render::layout::credit_notice(&found, true) {
+        s.warn(format!("The report: {note}"));
+    }
+}
+
 /// The texts cut off on a report's layout pages: each layout's (by its index) elements, by id.
 type ClippedTexts = std::collections::BTreeMap<usize, std::collections::BTreeMap<u32, String>>;
 
@@ -1559,8 +1583,8 @@ fn say_report_clipped(s: &mut Session, clipped: &ClippedTexts) {
 fn new_layer<'a>(input: &'a impl super::InputSource, p: &Value) -> Result<&'a Layer, String> {
     let context = input.input_context();
     let s = &context;
-    Ok(match ps(p, "layer") {
-        Some(n) => find_layer(input, n).ok_or_else(|| format!("no layer named '{n}'"))?,
+    Ok(match given_layer_map(input, p) {
+        Some(found) => found?.1,
         None => s.active_layer.and_then(|id| s.map().layer(id)).ok_or("select a layer, or pass layer")?,
     })
 }
@@ -1569,8 +1593,8 @@ fn new_layer<'a>(input: &'a impl super::InputSource, p: &Value) -> Result<&'a La
 fn import_layer(input: &impl super::InputSource, p: &Value, r: &mut Report) -> Result<(), String> {
     let context = input.input_context();
     let s = &context;
-    if let Some(n) = ps(p, "layer") {
-        r.layer = find_layer(input, n).ok_or_else(|| format!("no layer named '{n}'"))?.name.clone();
+    if let Some(found) = given_layer_map(input, p) {
+        r.layer = found?.1.name.clone();
     } else if find_layer(input, &r.layer).is_none() {
         // A template (or a report on a layer this project lacks) reports on the selected layer.
         r.layer = s
@@ -1592,6 +1616,20 @@ pub(super) fn names_layer(s: &Session, name: &str, id: u32) -> bool {
 /// reads while that map is active.
 pub(super) fn named_elsewhere(s: &Session, name: &str) -> bool {
     s.project.maps.iter().filter(|m| !std::ptr::eq(*m, s.map())).any(|m| m.layer_by_name(name).is_some())
+}
+
+/// The layer `layer` gives: by name as [`find_layer_map`] finds it, else by its id (or its id as
+/// text) in the active map, as `Session::layer_id` reads it (#3509); `None` when not given.
+fn given_layer_map<'a>(input: &'a impl super::InputSource, p: &Value) -> Option<Result<(&'a rustgis_map::Map, &'a Layer), String>> {
+    let context = input.input_context();
+    let map = context.map();
+    // A report finds its layer again by name: an id's layer must be the one its name finds.
+    let by_id = || super::given_layer(map, p, "layer").map(|l| l.and_then(|l| super::own_name(map, l).map(|_| (map, l))));
+    match p.get("layer")? {
+        Value::String(name) => find_layer_map(input, name).map(Ok).or_else(by_id),
+        Value::Number(_) => by_id(),
+        _ => None,
+    }
 }
 
 /// Finds a literal feature layer active-map first, then in project order.
@@ -1688,8 +1726,8 @@ fn update_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
     let s = input;
     let report = s.project.reports.get(index_input(input, p)?).ok_or("no report")?;
     let mut inputs = object_inputs(input, p)?;
-    if let Some(name) = ps(p, "layer") {
-        let (map, layer) = find_layer_map(input, name).ok_or_else(|| format!("no layer named '{name}'"))?;
+    if let Some(found) = given_layer_map(input, p) {
+        let (map, layer) = found?;
         inputs.layers.push((map.instance_id(), layer.id));
         for sec in &report.sections {
             if let Section::Subreport { relationship, .. } = sec
@@ -1706,8 +1744,8 @@ fn update_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
 }
 /// Uses inline data/text precedence for pure import planning; path-held selectors remain unresolved.
 fn open_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    if let Some(name) = ps(p, "layer") {
-        return Ok(super::Inputs::layers([find_layer_map(input, name).ok_or_else(|| format!("no layer named '{name}'"))?]));
+    if let Some(found) = given_layer_map(input, p) {
+        return Ok(super::Inputs::layers([found?]));
     }
     let Some(text) = super::items::inline_text(p)? else {
         return Ok(super::Inputs::unresolved());

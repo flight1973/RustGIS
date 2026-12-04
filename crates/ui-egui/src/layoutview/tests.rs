@@ -16,7 +16,7 @@ fn frame_approximations_are_said_once_a_kind() {
     let mut app = RustGisApp::with_sample();
     let mark = app.session.notice_mark();
     let said = |n: u32| rustgis_engine::render::ShadowsSaid {
-        notices: vec![format!("Roads: {n} dashed line(s) drawn solid")],
+        notices: vec![format!("Roads: {n} dashed line(s) drawn solid").into()],
         keys: vec!["approximated\0Roads\0dashes".to_string()],
         to_come: false,
     };
@@ -35,7 +35,18 @@ fn inked(paper: Rgba, background: Option<Rgba>, under: impl FnOnce(&mut Layout),
     let id = layout.add(
         "Table",
         (10.0, 10.0, 40.0, 40.0),
-        ElementKind::Table { frame: 1, layer: "Cities".into(), rows: 3, color: None, fields: Vec::new(), text_size: 8.0, header: true },
+        ElementKind::Table {
+            frame: 1,
+            layer: "Cities".into(),
+            rows: 3,
+            color: None,
+            fields: Vec::new(),
+            text_size: 8.0,
+            header: true,
+            sort: None,
+            descending: false,
+            selected_only: false,
+        },
     );
     layout.element_mut(id).unwrap().background = background.map(Background::filled);
     over(&mut layout);
@@ -1502,6 +1513,85 @@ fn a_north_arrows_font_is_picked_in_the_format_pane() {
     assert_eq!(family(h.state()), FontFamily::Sans, "one step undoes it");
 }
 
+/// A scale bar's Font in the Format pane (#3468): Serif picked from the list is stored as one
+/// undoable step.
+#[test]
+fn a_scale_bars_font_is_picked_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, FontFamily};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Scale"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let bar = app.session.project.layouts[li].elements.iter().find(|e| e.name == "Scale Bar").unwrap().id;
+    app.layout.selected = Some(bar);
+    let family = move |app: &RustGisApp| match &app.session.project.layouts[li].element(bar).unwrap().kind {
+        ElementKind::ScaleBar { font, .. } => *font,
+        other => panic!("{other:?}"),
+    };
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    assert_eq!(family(h.state()), FontFamily::Sans);
+    h.get_by_role_and_label(Role::ComboBox, "Font").click();
+    h.run_steps(2);
+    h.get_by_label("Serif").click();
+    h.run_steps(3);
+    assert_eq!(family(h.state()), FontFamily::Serif);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(family(h.state()), FontFamily::Sans, "one step undoes it");
+}
+
+/// A family this computer hasn't doesn't widen a scale bar's Format pane (#3468): its long name
+/// is cut in the list and its note wraps in the column the pane already has.
+#[test]
+fn a_scale_bars_missing_font_does_not_widen_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Scale"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let bar = app.session.project.layouts[li].elements.iter().find(|e| e.name == "Scale Bar").unwrap().id;
+    app.layout.selected = Some(bar);
+    // The families indexed, so a name is shown as not installed from the first frame.
+    rustgis_engine::render::families::installed();
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(320.0, 1100.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    // The right edge of the pane's column of fields, as the unit label's field fills it.
+    let column = h.get_by_role_and_label(Role::TextInput, "Unit label").rect().right();
+    let change = json!({"element": bar, "font": "A Family Nobody Has Installed 3468", "fallback": "serif"});
+    h.state_mut().run("layout.update", change).unwrap();
+    h.run_steps(4);
+    for rect in [
+        h.get_by_role_and_label(Role::ComboBox, "Font").rect(),
+        h.get_by_label_contains("This font isn't installed here").rect(),
+        h.get_by_role_and_label(Role::TextInput, "Unit label").rect(),
+    ] {
+        assert!(rect.right() <= column + 0.5, "{rect:?} past {column}");
+    }
+}
+
 /// A text element's "Wrap to the box" (#2346): off as it is added, on when ticked, as one
 /// undoable step, and off again.
 #[test]
@@ -1767,6 +1857,80 @@ fn a_colorbar_takes_its_text_size_and_decimals_in_the_format_pane() {
     h.run_steps(3);
     assert_eq!(set(&h), (14.0, Some(2)));
     assert_eq!(h.state().session.undo_depth(), undo + 2, "one step");
+}
+
+/// A scale bar's halo (#3633) is set in the Format pane, its colour and width shown once on.
+#[test]
+fn a_scale_bar_takes_a_halo_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, TextHalo};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Bar", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let bar = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::ScaleBar { .. })).unwrap().id;
+    app.layout.selected = Some(bar);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let halo = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(bar).unwrap().kind {
+        ElementKind::ScaleBar { halo, .. } => *halo,
+        _ => panic!("a scale bar"),
+    };
+    assert!(h.query_by_label("Halo width").is_none());
+    h.get_by_label("Halo").click();
+    h.run_steps(3);
+    assert_eq!(halo(&h), TextHalo { on: true, ..TextHalo::default() });
+    assert!(h.query_by_label("Halo width").is_some());
+    h.get_by_label("Automatic");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(halo(&h), TextHalo::default());
+}
+
+/// A north arrow's halo (#3645) is set in the Format pane, its colour and width shown once on.
+#[test]
+fn a_north_arrow_takes_a_halo_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, TextHalo};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Arrow", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let arrow = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::NorthArrow { .. })).unwrap().id;
+    app.layout.selected = Some(arrow);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let halo = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(arrow).unwrap().kind {
+        ElementKind::NorthArrow { halo, .. } => *halo,
+        _ => panic!("a north arrow"),
+    };
+    assert!(h.query_by_label("Halo width").is_none());
+    h.get_by_label("Halo").click();
+    h.run_steps(3);
+    assert_eq!(halo(&h), TextHalo { on: true, ..TextHalo::default() });
+    assert!(h.query_by_label("Halo width").is_some());
+    h.get_by_label("Automatic");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(halo(&h), TextHalo::default());
 }
 
 /// A scale bar's details are set in the Format pane through layout.update, each one undo step.
@@ -3560,11 +3724,11 @@ fn a_selected_element_is_formatted_in_its_pane() {
     assert_eq!(h.state().layout.selected, ids.get(1).copied());
     h.state_mut().run("ui.pane.format", json!({})).unwrap();
     h.run_steps(2);
-    // The layout out of sight, under the Model Builder or for the map: nothing to edit.
+    // The layout out of sight, under Model Designer or for the map: nothing to edit.
     let hint = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_by_label("Select an element to format it.").is_some();
     (h.state_mut().mb.open, h.state_mut().mb.active) = (true, true);
     h.run_steps(2);
-    assert!(hint(&h), "under the Model Builder");
+    assert!(hint(&h), "under Model Designer");
     (h.state_mut().mb.open, h.state_mut().mb.active) = (false, false);
     h.run_steps(2);
     assert!(!hint(&h));
@@ -4290,6 +4454,28 @@ fn a_legends_column_breaks_disable_columns_and_the_fits_that_add_them() {
     assert_eq!(disabled(&mut h), (false, [false; 4]), "the breaks taken off");
 }
 
+/// One row takes off the columns and the fit that adds them in the one step, and disables Columns,
+/// those fits and the layers' column checks, as the command refuses them (#3487).
+#[test]
+fn a_legends_one_row_check_takes_its_columns_and_disables_them() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::layout::{ElementKind, LegendFit};
+    let (mut h, li, legend, drawn) = a_legend_to_break(0);
+    h.state_mut().run("layout.update", json!({"element": legend, "columns": 3, "fit": "adjustColumns"})).unwrap();
+    h.run_steps(3);
+    let depth = h.state().session.undo_depth();
+    h.get_by_role_and_label(Role::CheckBox, "One row").click();
+    h.run_steps(3);
+    let kind = h.state().session.project.layouts[li].element(legend).unwrap().kind.clone();
+    let ElementKind::Legend { one_row, columns, fit, .. } = kind else { panic!("a legend") };
+    assert_eq!((one_row, columns, fit), (true, 1, LegendFit::Manual));
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+    assert!(h.get_by_role_and_label(Role::SpinButton, "Columns").accesskit_node().is_disabled());
+    let check = format!("{} starts a column", drawn[1]);
+    assert!(h.get_by_role_and_label(Role::CheckBox, &check).accesskit_node().is_disabled());
+}
+
 /// The sample's layers, as a legend draws them, with `more` copies of the first to reach past the
 /// column limit, and its legend selected in the Format pane with the Layers section open.
 fn a_legend_to_break(more: usize) -> (egui_kittest::Harness<'static, RustGisApp>, usize, u32, Vec<String>) {
@@ -4495,4 +4681,123 @@ fn a_legends_column_breaks_are_all_removed_from_the_pane() {
     assert_eq!(h.state().session.undo_depth(), depth + 1);
     assert!(!h.get_by_role_and_label(Role::SpinButton, "Columns").accesskit_node().is_disabled());
     assert!(h.query_by_label("Remove Column Breaks").is_none());
+}
+
+/// A legend's patch width and height are typed in the Format pane through layout.update, each one
+/// undo step, and a value out of range settles on its limit (#3559).
+#[test]
+fn a_legend_takes_its_patch_size_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::ElementKind;
+    let (mut h, li, legend) = legend_format(vec2(1200.0, 900.0));
+    let patch = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { patch_width, patch_height, .. } => (*patch_width, *patch_height),
+        _ => panic!("a legend"),
+    };
+    assert_eq!(patch(&h), (16.0, 9.0), "the defaults");
+    let type_in = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, label).focus();
+        h.run();
+        h.event(egui::Event::Text(text.into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+    };
+    let undo = h.state().session.undo_depth();
+    type_in(&mut h, "Patch width", "32");
+    assert_eq!(patch(&h), (32.0, 9.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+    type_in(&mut h, "Patch height", "18");
+    assert_eq!(patch(&h), (32.0, 18.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 2, "one step");
+    type_in(&mut h, "Patch width", "500");
+    type_in(&mut h, "Patch height", "1");
+    assert_eq!(patch(&h), (100.0, 3.0), "the limits");
+}
+
+/// A harness on the Format pane, `size` wide and tall, with a map layout's legend selected.
+fn legend_format(size: egui::Vec2) -> (egui_kittest::Harness<'static, RustGisApp>, usize, u32) {
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Fonts", "template": "map"})).unwrap();
+    let legend = app.run("layout.addElement", json!({"kind": "legend"})).unwrap()["element"].as_u64().unwrap() as u32;
+    let li = app.session.active_layout.unwrap();
+    app.layout.selected = Some(legend);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(size).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    (h, li, legend)
+}
+
+/// A legend's Font in the Format pane (#3639): a generic family or a named one's fallback picked
+/// from the list is stored as one undoable step.
+#[test]
+fn a_legends_font_is_picked_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, FontFamily};
+    const MISSING: &str = "A Family Nobody Has Installed 3639";
+    // The families indexed, so a name is shown as not installed from the first frame.
+    rustgis_engine::render::families::installed();
+    let (mut h, li, legend) = legend_format(vec2(1200.0, 1100.0));
+    let saved = move |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind
+    {
+        ElementKind::Legend { font, font_name, .. } => (*font, font_name.clone()),
+        other => panic!("{other:?}"),
+    };
+    let pick = |h: &mut egui_kittest::Harness<'_, RustGisApp>, list: &str, family: &str| {
+        h.get_by_role_and_label(Role::ComboBox, list).click();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, family).click();
+        h.run_steps(3);
+    };
+    assert_eq!(saved(&h), (FontFamily::Sans, None));
+    let undo = h.state().session.undo_depth();
+    pick(&mut h, "Font", "Serif");
+    assert_eq!(saved(&h), (FontFamily::Serif, None));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(saved(&h), (FontFamily::Sans, None), "one step undoes it");
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Fallback").is_none(), "a generic family needs none");
+
+    h.state_mut().run("layout.update", json!({"element": legend, "font": MISSING, "fallback": "serif"})).unwrap();
+    h.run_steps(3);
+    let undo = h.state().session.undo_depth();
+    pick(&mut h, "Fallback", "Sans-serif");
+    assert_eq!(saved(&h), (FontFamily::Sans, Some(MISSING.to_string())), "the name is kept");
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+    pick(&mut h, "Font", "Serif");
+    assert_eq!(saved(&h), (FontFamily::Serif, None), "a generic family drops the name");
+}
+
+/// A family this computer hasn't doesn't widen a legend's Format pane (#3639).
+#[test]
+fn a_legends_missing_font_does_not_widen_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    rustgis_engine::render::families::installed();
+    let (mut h, _, legend) = legend_format(vec2(320.0, 1400.0));
+    // The right edge of the pane's column of fields, as the title's field fills it.
+    let column = h.get_by_role_and_label(Role::TextInput, "Title").rect().right();
+    let change = json!({"element": legend, "font": "A Family Nobody Has Installed 3639", "fallback": "serif"});
+    h.state_mut().run("layout.update", change).unwrap();
+    h.run_steps(4);
+    for rect in [
+        h.get_by_role_and_label(Role::ComboBox, "Font").rect(),
+        h.get_by_label_contains("This font isn't installed here").rect(),
+        h.get_by_role_and_label(Role::TextInput, "Title").rect(),
+    ] {
+        assert!(rect.right() <= column + 0.5, "{rect:?} past {column}");
+    }
 }

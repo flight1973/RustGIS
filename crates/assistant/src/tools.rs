@@ -29,7 +29,7 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "list_layers",
-            description: "Everything about the open project in one call: its path and unsaved changes, the view (centre, lon/lat extent, scale, projection), the active layer, its layers in table-of-contents order, top first (id, name, group, type, source, lon/lat extent, feature count, selection, definition query, renderer, labels, fields, visibility), its web tile layers (XYZ, WMS, vector tiles; index 0 on top, each with the layer it's drawn over, changed with map.setTiles), basemap, tables and layouts with their map frames.",
+            description: "Everything about the open project in one call: its path and unsaved changes, the view (centre, lon/lat extent, scale, projection), the active layer, its layers in table-of-contents order, top first (id, name, group, type, source, lon/lat extent and feature count (the whole table's, whatever its definition query), selection, definition query (with it, shown and shownExtent: the feature count and extent the map draws; for a layer read in place shown counts only the features loaded, shownOf \"loaded\", and shownExtent stays the source's whole extent), renderer, labels, fields, visibility), its web tile layers (XYZ, WMS, vector tiles; index 0 on top, each with the layer it's drawn over, changed with map.setTiles), basemap, tables and layouts with their map frames.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -112,6 +112,15 @@ pub fn defs() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
+            name: "run",
+            description: "Run several RustGIS commands in one call, as one undo step (none when its lines only read the project, moved the view, exported, left a request, or ran a command that reports it changed nothing, such as a move to where the layers already are; a line that sets a value to the one it has still counts): a script with one `command-id {json}` per line (# starts a comment), e.g. `map.basemap {\"name\": \"ocean\"}`. A failing line stops the script, nothing it did to the project is kept (a file an earlier line wrote stays written), and the error names the line. Returns {success, result (the last command's), lines, layersAdded, notices, losses ({code, kind, text, action} for each notice that reports lost data with a loss code), error, duration_s}. Each line follows the same rules as run_command.",
+            schema: json!({
+                "type": "object",
+                "properties": {"script": {"type": "string", "description": "One command per line: id {json}"}},
+                "required": ["script"]
+            }),
+        },
+        ToolDef {
             name: "read_features",
             description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name> (field:field:<name> where that is a field's name too).",
             schema: json!({
@@ -189,7 +198,7 @@ pub fn policy_call(call: &ToolCall) -> Result<Option<Call>, String> {
         "run_tool" => Some(Call::tool(&str_arg(&call.args, "tool").ok_or("tool is required")?, params_arg(&call.args)?)),
         "run" => Some(Call::script(call.args.get("script").and_then(Value::as_str).ok_or("script is required")?)),
         "snapshot" | "view_map" => {
-            let files = call.name == "snapshot" && call.args.get("save_path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty());
+            let files = call.name == "snapshot" && rustgis_engine::policy::snapshot_save_path(&call.args).is_some();
             let effects = if files {
                 rustgis_engine::policy::Effects::NONE.with(rustgis_engine::policy::Effect::Files)
             } else {
@@ -500,20 +509,32 @@ impl From<&str> for Failure {
 
 /// Adapter-owned presentation state for one already-admitted archive command. Execution
 /// authority stays in the engine's ReadAhead/Read, never in this result formatter.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CommandCompletion {
     before: Vec<(String, Vec<u32>)>,
     said: Said,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl CommandCompletion {
     pub(crate) fn capture(s: &Session) -> Self {
         Self { before: layer_snap(s), said: Said::now(s) }
     }
+    /// Retains preparation notices before a wait; unrelated notices during the wait are excluded.
+    pub(crate) fn prepared(&mut self, s: &Session) {
+        self.said.earlier_notices = self.said.notices(s);
+        self.said.earlier_losses = losses_since(s, &self.said);
+    }
+    pub(crate) fn resume(&mut self, s: &Session) {
+        self.before = layer_snap(s);
+        self.said.mark = s.notice_mark();
+        self.said.given = s.losses_given().to_vec();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish(self, s: &mut Session, result: Result<Value, String>) -> Result<String, String> {
+        self.finish_with_budget(s, result, DEFAULT_OUTPUT_TOKENS)
+    }
+    pub(crate) fn finish_with_budget(self, s: &mut Session, result: Result<Value, String>, tokens: usize) -> Result<String, String> {
         result
-            .map(|value| command_result(s, value, &self.before, &self.said, DEFAULT_OUTPUT_TOKENS))
-            .map_err(|e| error_with_notices(e, s, &self.said, DEFAULT_OUTPUT_TOKENS))
+            .map(|value| command_result(s, value, &self.before, &self.said, tokens))
+            .map_err(|e| error_with_notices(e, s, &self.said, tokens))
     }
 }
 
@@ -640,7 +661,7 @@ fn public_metadata(value: Value, depth: usize, withheld: &mut Withheld) -> Value
 fn command_result(s: &mut Session, value: Value, before: &[(String, Vec<u32>)], said: &Said, tokens: usize) -> String {
     let mut withheld = Withheld::default();
     let value = public_addresses(value, 0, &mut withheld);
-    let value = with_notices(with_new_layers(value, s, before), s, said.mark);
+    let value = with_notice_text(with_new_layers(value, s, before), said.notices(s).into_iter().map(public_text).collect());
     // Added after cleaning: its keys and codes are fixed, and its text was cleaned on its own.
     let losses = losses_since(s, said);
     finish_with_losses(s, value, losses, tokens, withheld, false)
@@ -872,6 +893,10 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
 /// were added, a file's warnings), which the status bar shows in the app.
 fn with_notices(r: Value, s: &Session, mark: u64) -> Value {
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| public_text(n.text.clone())).collect();
+    with_notice_text(r, said)
+}
+
+fn with_notice_text(r: Value, said: Vec<String>) -> Value {
     if said.is_empty() {
         return r;
     }
@@ -888,11 +913,18 @@ fn with_notices(r: Value, s: &Session, mark: u64) -> Value {
 struct Said {
     mark: u64,
     given: Vec<(rustgis_engine::data::loss::LossCode, u64)>,
+    earlier_notices: Vec<String>,
+    earlier_losses: Vec<Value>,
 }
 
 impl Said {
     fn now(s: &Session) -> Self {
-        Self { mark: s.notice_mark(), given: s.losses_given().to_vec() }
+        Self { mark: s.notice_mark(), given: s.losses_given().to_vec(), earlier_notices: Vec::new(), earlier_losses: Vec::new() }
+    }
+    fn notices(&self, s: &Session) -> Vec<String> {
+        let mut notices = self.earlier_notices.clone();
+        notices.extend(s.notices_since(self.mark).iter().map(|n| n.text.clone()));
+        notices
     }
 }
 
@@ -915,6 +947,7 @@ fn losses_since(s: &Session, said: &Said) -> Vec<Value> {
             e
         })
         .collect();
+    out.splice(0..0, said.earlier_losses.clone());
     out.extend(kept.into_iter().map(|(code, text)| entry(code, text)));
     out
 }
@@ -1071,7 +1104,7 @@ fn clip_bytes(text: &str, max: usize) -> String {
 /// list fits, a `lossesTrimmed: true` line says the codes were left out.
 fn error_with_notices(e: String, s: &Session, said: &Said, tokens: usize) -> String {
     let told = rustgis_engine::data::diagnostics::redact(&e);
-    let notices: Vec<&str> = s.notices_since(said.mark).iter().map(|n| n.text.as_str()).filter(|t| *t != e && *t != told).collect();
+    let notices: Vec<String> = said.notices(s).into_iter().filter(|t| *t != e && *t != told).collect();
     let Some(losses) = loss_summary(&losses_since(s, said)) else {
         // Preserve the original 8,000-character diagnostic assembly cap for MCP errors;
         // the agent additionally applies its serialized output budget.

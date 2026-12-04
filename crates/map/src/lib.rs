@@ -324,6 +324,11 @@ pub struct Layer {
     /// after saving and reopening the project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anonymous: bool,
+    /// Who the data is from, for the map's credit line and a publication's sources: `None` takes
+    /// what the file says (a GeoTIFF's Copyright tag), `Some("")` shows none, and other text
+    /// replaces it. At most [`MAX_CREDIT`] characters (`layer.credit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<String>,
     /// Process-local identity, preserved by snapshots but never stored in a project.
     #[serde(skip, default = "next_layer_instance")]
     instance_id: u64,
@@ -460,6 +465,7 @@ impl Layer {
             synced: _,
             connection: _,
             anonymous: _,
+            credit: _,
             instance_id: _,
             replacement_rev: _,
             projected: _,
@@ -603,7 +609,7 @@ impl Layer {
                 self.renderer = Renderer::Single(Symbol::default_for(info.geometry_type, seed));
             }
             self.dataset.geometry_type = info.geometry_type;
-            self.dataset.fields = info.fields.clone();
+            self.dataset.fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
             self.dataset.crs = info.coordinate_system();
             // The new source's Z and M, which reading it drops (see `Dataset::zm_dropped`).
             self.dataset.zm_dropped = info.zm_dropped;
@@ -615,6 +621,44 @@ impl Layer {
         moved
     }
 
+    /// Names the first few saved fields a replaced source's `fresh` ones don't have, which go, with the
+    /// names a person gave them.
+    pub fn removed_source_fields_note(&self, fresh: &[rustgis_data::Field]) -> Option<String> {
+        Self::removed_fields_note(&self.dataset.fields, fresh)
+    }
+
+    /// Gives `fresh` fields, read anew, the aliases the layer's own fields of those names have.
+    pub fn keep_aliases(&self, fresh: &mut [rustgis_data::Field]) {
+        for field in fresh {
+            if let Some(alias) = self.dataset.fields.iter().find(|saved| saved.name == field.name).and_then(|saved| saved.alias.clone()) {
+                field.alias = Some(alias);
+            }
+        }
+    }
+
+    fn removed_fields_note(saved: &[rustgis_data::Field], fresh: &[rustgis_data::Field]) -> Option<String> {
+        let removed: Vec<_> = saved.iter().filter(|saved| !fresh.iter().any(|field| field.name == saved.name)).collect();
+        if removed.is_empty() {
+            return None;
+        }
+        let count = removed.len();
+        let columns = if count == 1 { "column" } else { "columns" };
+        let names = removed.iter().take(5).map(|field| format!("'{}'", field.name.escape_debug())).collect::<Vec<_>>().join(", ");
+        let more = if count > 5 { format!(" and {} more", count - 5) } else { String::new() };
+        Some(format!("the replaced source no longer has {count} saved {columns}: {names}{more}"))
+    }
+
+    /// The replacement reader's fields, in the order it decodes them: the saved one where the name and
+    /// type are the same, and the saved alias, the name a person gave it, where only the type changed.
+    fn replacement_fields(saved: &[rustgis_data::Field], fresh: &[rustgis_data::Field]) -> Vec<rustgis_data::Field> {
+        let kept = |field: &rustgis_data::Field| match saved.iter().find(|old| old.name == field.name) {
+            Some(old) if old.ty == field.ty => old.clone(),
+            Some(old) => rustgis_data::Field { alias: old.alias.clone().or_else(|| field.alias.clone()), ..field.clone() },
+            None => field.clone(),
+        };
+        fresh.iter().map(kept).collect()
+    }
+
     /// Reopens a source whose contents a command deliberately replaced. Its new header is
     /// authoritative; retain aliases for unchanged columns, but discard the old window before
     /// any new rows can be paired with it. Obsolete label moves are reset with a counted note,
@@ -624,7 +668,7 @@ impl Layer {
         let moved: usize = std::iter::once(&self.labels.default).chain(&self.labels.classes).map(|class| class.moved.len()).sum();
         self.labels.default.moved.clear();
         self.labels.classes.iter_mut().for_each(|class| class.moved.clear());
-        let reopened = source.reopen();
+        let reopened = source.reopen(&self.dataset.fields);
         if moved > 0 {
             source.saw_read_notes(&[format!("{moved} saved label move(s) reset: replacement data may reuse feature ids").into()]);
         }
@@ -634,34 +678,13 @@ impl Layer {
             return Err(error);
         }
         if let Some(info) = source.info() {
-            let removed: Vec<_> = self
-                .dataset
-                .fields
-                .iter()
-                .filter(|saved| !info.fields.iter().any(|fresh| fresh.name == saved.name))
-                .map(|field| field.name.clone())
-                .collect();
-            self.dataset.fields = info
-                .fields
-                .iter()
-                .map(|fresh| {
-                    self.dataset
-                        .fields
-                        .iter()
-                        .find(|saved| saved.name == fresh.name && saved.ty == fresh.ty)
-                        .cloned()
-                        .unwrap_or_else(|| fresh.clone())
-                })
-                .collect();
+            let removed = Self::removed_fields_note(&self.dataset.fields, &info.fields);
+            self.dataset.fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
             self.dataset.geometry_type = info.geometry_type;
             self.dataset.crs = info.coordinate_system();
             self.dataset.zm_dropped = info.zm_dropped;
-            if !removed.is_empty() {
-                let count = removed.len();
-                let columns = if count == 1 { "column" } else { "columns" };
-                let names = removed.iter().take(5).map(|name| format!("'{}'", name.escape_debug())).collect::<Vec<_>>().join(", ");
-                let more = if count > 5 { format!(" and {} more", count - 5) } else { String::new() };
-                source.saw_read_notes(&[format!("the replaced source no longer has {count} saved {columns}: {names}{more}").into()]);
+            if let Some(removed) = removed {
+                source.saw_read_notes(&[removed.into()]);
             }
         }
         self.touch_replacement();
@@ -722,6 +745,7 @@ impl Layer {
             synced: None,
             connection: String::new(),
             anonymous: false,
+            credit: None,
             projected: Default::default(),
             projected_own: false,
             display: None,
@@ -753,6 +777,21 @@ impl Layer {
         l.labels.enabled = false;
         l.raster = Some(raster);
         l
+    }
+
+    /// The credit the map shows for this layer: its own (`credit`), or else [`Self::file_credit`];
+    /// `None` when there is none or it is set to show none.
+    pub fn credit_shown(&self) -> Option<&str> {
+        match &self.credit {
+            Some(c) => Some(c.trim()).filter(|c| !c.is_empty()),
+            None => self.file_credit(),
+        }
+    }
+
+    /// The credit the layer's file gives: a raster's Copyright tag.
+    pub fn file_credit(&self) -> Option<&str> {
+        let data = self.raster.as_ref().and_then(|r| r.data.as_ref())?;
+        data.copyright.as_deref().map(str::trim).filter(|c| !c.is_empty())
     }
 
     /// A graphics layer.
@@ -798,6 +837,36 @@ impl Layer {
         }
     }
 
+    /// Opens a saved project's source. A linked GeoJSON has already scanned its properties
+    /// by the time it opens, so adopt compatible additions before any window or export reads.
+    /// A refusal also closes the direct chunk paths until the schema is reconciled.
+    pub fn open_saved_source(&mut self) -> Result<Option<rustgis_data::loss::Note>, String> {
+        let Some(source) = &mut self.source else { return Ok(None) };
+        source.open_for_fields(&self.dataset.fields)?;
+        let Some(info) = self.source.as_ref().and_then(source::SourceLayer::info).filter(|info| info.format == "GeoJSON") else {
+            return Ok(None);
+        };
+        match self.fields_from_source(&info.fields, info.format) {
+            Ok(fields) => {
+                // Project repair checks any saved rows against the schema they were saved with.
+                // A normal linked project has no rows to check and can adopt the fields now.
+                if !self.dataset.features.is_empty() {
+                    return Ok(None);
+                }
+                let note = self.added_source_fields_note(&fields);
+                self.dataset.fields = fields;
+                Ok(note)
+            }
+            Err(error) => {
+                if let Some(source) = &mut self.source {
+                    source.schema_refused = true;
+                    source.error = Some(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Keeps a streamed layer's features up with the view (longitude/latitude): takes a finished
     /// read, and starts one when the view has moved beyond what was read. With `block`, reads in
     /// place and waits (for exports). Returns whether a read is still running.
@@ -813,7 +882,7 @@ impl Layer {
         let Some(src) = &mut self.source else { return false };
         if !src.is_open() {
             // Opened once after a project loads; a failure is kept, not retried every frame.
-            if src.error.is_some() || src.open().is_err() {
+            if src.error.is_some() || src.open_for_fields(&self.dataset.fields).is_err() {
                 return false;
             }
             // A source by its web address opens off the frame: an export waits for it.
@@ -1019,7 +1088,7 @@ impl Layer {
             return None;
         }
         let count = fields.len() - saved;
-        let names = fields.iter().skip(saved).take(5).map(|f| format!("'{}'", f.name)).collect::<Vec<_>>().join(", ");
+        let names = fields.iter().skip(saved).take(5).map(|f| format!("'{}'", f.name.escape_debug())).collect::<Vec<_>>().join(", ");
         let more = if count > 5 { format!(" and {} more", count - 5) } else { String::new() };
         Some(format!("the source has {count} field(s) not listed in the saved layer, read with: {names}{more}").into())
     }
@@ -1217,7 +1286,7 @@ impl Layer {
         let Some(src) = &self.source else { return Ok(None) };
         let mut copy = src.clone();
         if !copy.is_open() {
-            copy.open()?;
+            copy.open_for_fields(&self.dataset.fields)?;
             // A source by its web address may still be opening in the background (the view or the
             // project started it): wait for it, as an export does, rather than read nothing.
             copy.wait_open(std::time::Duration::from_secs(30));
@@ -1365,6 +1434,16 @@ impl Layer {
     /// Derived from row allocation identity, so repeated UI checks do not rescan the layer.
     pub fn has_geometry(&self, kind: GeometryType) -> bool {
         kind != GeometryType::None && (self.geometry_type() == kind || self.geometry_kinds.contains(&self.dataset.features, kind))
+    }
+
+    /// Whether the layer's points or lines can be obstacles for labels (#3526, #3613): it has
+    /// some, draws them (not a graphics, cluster or heat map layer), so an obstacle weight above 0
+    /// means something.
+    /// The one rule for `labels.placement`'s `obstacleWeight` and the Labeling pane's row.
+    pub fn takes_obstacle_weight(&self) -> bool {
+        !self.graphics
+            && self.aggregation.is_none()
+            && (self.has_geometry(GeometryType::Point) || self.has_geometry(GeometryType::Polyline))
     }
 
     /// Copies of every geometry in a map projection's coordinates (`key` names the projection),
@@ -1977,7 +2056,8 @@ impl Layer {
     /// A legend's colour classes with the sizes of [`Layer::size_by`] after them, where it applies:
     /// the smallest, middle and largest value, drawn as the first class is. No size rows for a field
     /// the layer doesn't have, which the map can't size by either, under a Size expression, or while
-    /// its points are aggregated into bins, which are drawn instead of them.
+    /// its points are aggregated into bins, which are drawn instead of them. Proportional Symbols'
+    /// own rows carry the layer's marks at each size.
     pub fn with_size_legend(&self, mut entries: Vec<symbology::LegendEntry>) -> Vec<symbology::LegendEntry> {
         // Not under a Size expression either: where it gives a value it wins, so the rows would
         // show sizes the map doesn't draw.
@@ -1991,6 +2071,17 @@ impl Layer {
             let like = entries.first().map_or_else(|| self.renderer.base_symbol(), |e| e.symbol);
             let strokes = entries.first().map(|e| e.strokes.as_slice()).filter(|s| !s.is_empty()).unwrap_or(&self.line_strokes);
             entries.extend(s.legend(like, strokes));
+        }
+        // Proportional Symbols' rows draw the layer's marks at each size, as the map does.
+        if let Renderer::Proportional { base, .. } = &self.renderer
+            && !self.graphics
+            && !self.line_strokes.is_empty()
+            && base.size.is_finite()
+            && base.size > 0.0
+        {
+            for en in entries.iter_mut().filter(|e| e.sized && e.strokes.is_empty()) {
+                en.strokes = symbol_by::scaled_marks(&self.line_strokes, en.symbol.size / base.size);
+            }
         }
         entries
     }
@@ -2175,6 +2266,9 @@ pub struct ServiceChild {
     pub source_url: String,
 }
 
+/// The most characters a layer's credit holds, as a tile layer's (`TileLayer::repair`).
+pub const MAX_CREDIT: usize = 500;
+
 /// Most layer groups a map keeps (files are hostile).
 pub const MAX_GROUPS: usize = 2000;
 
@@ -2261,6 +2355,7 @@ pub struct Map {
     /// The home project's offline area this map edits, independent of the tab title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_area_id: Option<String>,
+    #[serde(with = "raster::shared_files")]
     pub layers: Vec<Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub service_groups: Vec<ServiceGroup>,
@@ -2309,8 +2404,8 @@ pub struct Map {
     /// drawn while the lock holds, there, wherever the map moves. Filled by the renderer.
     #[serde(skip)]
     pub label_lock: Option<Vec<(LabelKey, LockedPlace)>>,
-    /// Geographic anchors of locked non-repeated line labels, and of polygon labels trying places
-    /// inside. Render cache only, never saved.
+    /// Geographic anchors of locked non-repeated line labels, and of polygon labels trying other
+    /// places, inside or round their polygon. Render cache only, never saved.
     #[serde(skip)]
     pub label_lock_line_anchors: std::collections::HashMap<LabelKey, Coord>,
     /// Relationships, snapping, topology rules and edit settings.
@@ -2450,7 +2545,7 @@ impl Map {
     pub fn file_paths_mut(&mut self) -> Vec<(&mut String, bool)> {
         let mut paths = Vec::new();
         for tile in &mut self.tiles {
-            if tile.archive_file().is_some() {
+            if tile.local_file().is_some() {
                 paths.push((&mut tile.url, false));
             }
         }
@@ -3148,6 +3243,34 @@ impl Map {
         rest.extend(inner);
         rest.extend(tail);
         self.layers = rest;
+        self.settle_tiles();
+    }
+
+    /// Puts the layers `ids` back in this order, in the places they now take in the drawing
+    /// order, the other layers staying where they are (#3353). An id this map lacks is ignored, a
+    /// repeated one counts at its first place, and a layer not in `ids` is never moved.
+    pub fn restore_order(&mut self, ids: &[u32]) {
+        let mut rank: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            rank.entry(*id).or_insert(i);
+        }
+        let slots: Vec<usize> = self.layers.iter().enumerate().filter(|(_, l)| rank.contains_key(&l.id)).map(|(i, _)| i).collect();
+        let rank_at = |layers: &[Layer], i: usize| layers.get(i).and_then(|l| rank.get(&l.id)).copied().unwrap_or(usize::MAX);
+        if slots.windows(2).all(|w| match w {
+            [a, b] => rank_at(&self.layers, *a) <= rank_at(&self.layers, *b),
+            _ => true,
+        }) {
+            return;
+        }
+        // Moving: the tile layers drawn over them keep their place.
+        self.release_tiles(ids);
+        // `slots` are ascending indices of layers that exist: taken out from the highest down they
+        // are all in range, and put back from the lowest up each is at most the length so far.
+        let mut run: Vec<Layer> = slots.iter().rev().map(|i| self.layers.remove(*i)).collect();
+        run.sort_by_key(|l| rank.get(&l.id).copied().unwrap_or(usize::MAX));
+        for (slot, layer) in slots.into_iter().zip(run) {
+            self.layers.insert(slot, layer);
+        }
         self.settle_tiles();
     }
 
@@ -4142,6 +4265,7 @@ impl Layer {
             synced: _,
             connection: _,
             anonymous: _,
+            credit: _,
             instance_id: _,
             projected: _,
             projected_own: _,
@@ -4173,6 +4297,7 @@ impl Layer {
             fields: _,
             features: _,
             source: provenance,
+            dbf_encoding: _,
             crs: _,
             crs_incomplete: _,
             zm_dropped: _,
@@ -4338,6 +4463,44 @@ mod tests {
         let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path("sites.fgb", None, handle));
         layer.dataset.fields = saved.iter().map(|name| Field::new(*name, FieldType::Integer)).collect();
         layer
+    }
+
+    #[test]
+    fn restore_order_reorders_only_the_listed_layers_in_their_places() {
+        let mut m = Map::new("m");
+        let ids: Vec<u32> =
+            ["a", "b", "c", "d", "e"].iter().map(|n| m.add_layer(Layer::new(0, Dataset::new(*n, GeometryType::Point, vec![])))).collect();
+        let names = |m: &Map| m.layers.iter().map(|l| l.name.as_str()).collect::<String>();
+        let at = |n: &str| m.layers.iter().find(|l| l.name == n).map(|l| l.id).unwrap_or(0);
+        assert_eq!(names(&m), "edcba", "added on top");
+        let (a, b, c, d, e) = (at("a"), at("b"), at("c"), at("d"), at("e"));
+        // The layers listed, in the places they take now (the first, third and last); d and b stay.
+        m.restore_order(&[a, c, e]);
+        assert_eq!(names(&m), "adcbe");
+        // Already in order, nothing listed, ids the map lacks, a repeated id: nothing breaks.
+        for list in [vec![a, c, e], vec![], vec![999, 1000], vec![c, c, 999]] {
+            m.restore_order(&list);
+            assert_eq!(names(&m), "adcbe", "{list:?}");
+        }
+        assert_eq!(m.layers.len(), ids.len());
+        // A tile layer drawn over a layer that stays keeps it; one over a layer that moves is
+        // handed to the next one down that stays (as `release_tiles` does), so none is lost.
+        let url = "https://a.tile.example.com/{z}/{x}/{y}.png";
+        let mut over_b = tiles::TileLayer::new("OverB", tiles::TileKind::Raster, url);
+        over_b.over = Some(b);
+        let mut over_a = tiles::TileLayer::new("OverA", tiles::TileKind::Raster, url);
+        over_a.over = Some(a);
+        m.tiles.extend([over_b, over_a]);
+        m.restore_order(&[e, c, a]);
+        assert_eq!(names(&m), "edcba");
+        let over = |m: &Map, n: &str| m.tiles.iter().find(|t| t.name == n).map(|t| t.over);
+        assert_eq!(
+            (over(&m, "OverB"), over(&m, "OverA")),
+            (Some(Some(b)), Some(Some(d))),
+            "{:?}",
+            m.tiles.iter().map(|t| (&t.name, t.over)).collect::<Vec<_>>()
+        );
+        assert_eq!(m.tiles.len(), 2);
     }
 
     #[test]
@@ -5331,6 +5494,8 @@ mod tests {
         layer.selection.push(0);
         layer.definition_query = Some("@row_number = 1".into());
         assert_eq!(layer.visible_rows(), [false], "old window rows must not be renumbered before the read");
+        let table = |layer: &Layer| layout::table_listing(layer, Default::default(), &Default::default()).first(5);
+        assert!(table(&layer).is_empty(), "a layout table lists what the map draws (#3478)");
         layer.sync_source(&view, true);
         assert_eq!(layer.query_rows(&whole).unwrap(), [true, false]);
         assert_eq!(layer.dataset.features[0].id, other.id);

@@ -39,8 +39,8 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
 /// or when `p` has none. A bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
     match kind {
-        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name } => {
-            if ["style", "fill", "outline", "font", "fallback"].iter().all(|k| p.get(k).is_none()) {
+        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo } => {
+            if ["style", "fill", "outline", "font", "fallback"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "classic, compass, triangle or star")? {
@@ -49,6 +49,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 None => *style,
             };
             let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
+            let halo = text_halo(p, *halo)?;
             Ok(Some(ElementKind::NorthArrow {
                 frame: *frame,
                 style,
@@ -56,6 +57,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 outline: color(p, "outline", *outline)?,
                 font,
                 font_name,
+                halo,
             }))
         }
         ElementKind::ScaleBar {
@@ -73,8 +75,12 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             unit_label_position,
             decimals,
             fit,
+            font,
+            font_name,
+            halo,
         } => {
-            if SCALE_BAR_LOOK_KEYS.iter().chain(SCALE_BAR_KEYS.iter()).all(|k| p.get(k).is_none()) {
+            let keys = SCALE_BAR_LOOK_KEYS.iter().chain(SCALE_BAR_KEYS.iter()).chain(["font", "fallback"].iter()).chain(HALO_KEYS.iter());
+            if keys.into_iter().all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "alternating, stepped or line")? {
@@ -122,6 +128,8 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 }
                 Some(_) => return Err("unitLabel is text, or null for the unit's abbreviation".into()),
             };
+            let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
+            let halo = text_halo(p, *halo)?;
             Ok(Some(ElementKind::ScaleBar {
                 frame: *frame,
                 units,
@@ -137,6 +145,9 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 unit_label_position,
                 decimals,
                 fit,
+                font,
+                font_name,
+                halo,
             }))
         }
         ElementKind::Rectangle { fill, outline, width, dash, .. } | ElementKind::Ellipse { fill, outline, width, dash } => {
@@ -231,11 +242,14 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         _ => None,
     };
     // A table's fields, read against the layer it will show; its header.
-    if !matches!(current, Some(ElementKind::Table { .. })) && (gives(p, "fields") || gives(p, "header")) {
+    if !matches!(current, Some(ElementKind::Table { .. })) && TABLE_ONLY_KEYS.iter().any(|k| gives(p, k)) {
         return Err(ONLY_TABLE_LOOK.into());
     }
     let new_header = table_header(p)?;
     let new_fields = table_update(s, p, li, id, checked.as_ref())?;
+    let new_sort = table_sort_update(s, p, li, id, checked.as_ref())?;
+    let new_descending = table_switch(p, "descending")?;
+    let new_selected_only = table_switch(p, "selectedOnly")?;
     // A chart's options, read over its own on the layer it will chart.
     let (new_chart, chart_field, chart_said) = match chart_update(s, p, li, id, checked.as_ref())? {
         Some((o, f, said)) => (Some(o), f, said),
@@ -247,10 +261,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         match l.element(id).map(|e| &e.kind) {
             Some(ElementKind::Colorbar { frame, .. }) => {
-                let layer = match given_name(p, "layer", "a raster layer's name")? {
-                    Some(n) if n.trim().is_empty() => Some(None),
-                    Some(n) => Some(colorbar_layer(s, l, *frame, Some(n))?),
+                // The frame's map is read only for a layer given: a colorbar whose map is gone still
+                // takes its other changes, and empty sets it back to the map's default.
+                let layer = match p.get("layer").filter(|v| !v.is_null()) {
                     None => None,
+                    Some(Value::String(n)) if n.trim().is_empty() => Some(None),
+                    Some(_) => {
+                        let named = given_layer_in(frame_map(s, l, *frame)?, p, "a raster layer's name")?;
+                        Some(colorbar_layer(s, l, *frame, named)?)
+                    }
                 };
                 Some((layer, orientation(p)?, tick_side(p)?, ticks(p)?))
             }
@@ -393,13 +412,18 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A colour that isn't text is refused, as `color` does when adding.
     let col = given_color(p, "color")?;
+    // A legend's font, checked before anything changes.
+    let new_legend_font = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
+        Some(ElementKind::Legend { font, font_name, .. }) if gives_font(p) => Some(text_font(p, (*font, font_name.clone()))?),
+        _ => None,
+    };
     // A text element's italic, alignment and spacing, checked before anything changes.
     let new_text_style = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Text { italic, align, letter_spacing, font, font_name, .. }) => {
             Some((text_style(p, *italic, *align, *letter_spacing)?, text_font(p, (*font, font_name.clone()))?))
         }
-        // A north arrow's are read with its look, by `restyle`.
-        Some(ElementKind::NorthArrow { .. }) => None,
+        // A north arrow's and a scale bar's are read with their look, by `restyle`, a legend's below.
+        Some(ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }) => None,
         _ if gives_font(p) => return Err(ONLY_TEXT_FONT.into()),
         _ => None,
     };
@@ -417,6 +441,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         _ if gives_text_block(p) => return Err(ONLY_TEXT_BLOCK.into()),
         _ => None,
     };
+    if !bar && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) && HALO_KEYS.iter().any(|k| gives(p, k)) {
+        return Err(ONLY_HALO.into());
+    }
     // "unitLabel": null too, since it means something on a scale bar.
     if !bar && (gives_scale_bar_details(p) || p.get("unitLabel").is_some()) {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
@@ -428,15 +455,18 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Text { bold, .. }) => b(p, "bold").unwrap_or(*bold),
         _ => false,
     };
-    // The family asked for: a text's, or a north arrow's, whose `N` is bold.
+    // The family asked for: a text's, a north arrow's, whose `N` is bold, or a scale bar's.
     let asked = match (&new_text_style, &restyled) {
         (Some(((italic, _, _), (f, n))), _) => Some((*f, n.as_deref(), (bold_now, *italic))),
         (None, Some(ElementKind::NorthArrow { font, font_name, .. })) => Some((*font, font_name.as_deref(), (true, false))),
+        (None, Some(ElementKind::ScaleBar { font, font_name, .. })) => Some((*font, font_name.as_deref(), (false, false))),
         _ => None,
     };
-    let font_told = asked
-        .filter(|_| gives_font(p))
-        .and_then(|(f, n, style)| font_warning(f, n, p.get("fallback").is_some_and(|v| !v.is_null()), style));
+    let fallback_given = p.get("fallback").is_some_and(|v| !v.is_null());
+    let font_told = match &new_legend_font {
+        Some((f, n)) => legend_font_warning(*f, n.as_deref(), fallback_given),
+        None => asked.filter(|_| gives_font(p)).and_then(|(f, n, style)| font_warning(f, n, fallback_given, style)),
+    };
     if p.get("radius").is_some_and(|v| !v.is_null())
         && !matches!(s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), Some(ElementKind::Rectangle { .. }))
     {
@@ -519,6 +549,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let new_columns = legend_columns_param(p)?;
     let new_names = legend_names_param(p)?;
     let new_counts = legend_counts_param(p)?;
+    let new_one_row = legend_one_row_param(p)?;
     let kind_of = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
     let is_legend = kind_of.is_some_and(|k| matches!(k, ElementKind::Legend { .. }));
     let is_table = kind_of.is_some_and(|k| matches!(k, ElementKind::Table { .. }));
@@ -544,6 +575,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_LEGEND_SIZES.into());
     }
     let new_sizes = legend_sizes_param(p)?;
+    if gives(p, "patchWidth") && !is_legend {
+        return Err(ONLY_LEGEND_PATCH_WIDTH.into());
+    }
+    if gives(p, "patchHeight") && !is_legend {
+        return Err(ONLY_LEGEND_PATCH_HEIGHT.into());
+    }
+    let new_patch = (legend_patch_width_param(p)?, legend_patch_height_param(p)?);
     if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table && !is_colorbar {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
@@ -567,8 +605,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if new_columns.is_some() && !is_legend {
         return Err(ONLY_LEGEND_COLUMNS.into());
     }
-    if let Some(ElementKind::Legend { column_breaks, columns, fit, .. }) = kind_of {
-        columns_set_by_breaks(
+    if new_one_row.is_some() && !is_legend {
+        return Err(ONLY_LEGEND_ONE_ROW.into());
+    }
+    if let Some(ElementKind::Legend { column_breaks, one_row, columns, fit, .. }) = kind_of {
+        columns_set_elsewhere(
+            new_one_row.unwrap_or(*one_row),
             (new_breaks.as_deref().unwrap_or(column_breaks), new_breaks.is_some()),
             (new_columns.unwrap_or(*columns), new_columns.is_some()),
             (new_fit.unwrap_or(*fit), new_fit.is_some()),
@@ -593,6 +635,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             if new_fields.is_none() && !fields.is_empty() && !to.eq_ignore_ascii_case(layer) =>
         {
             Some(format!("Update Element: {name} ({id}) shows every field of {to}: its {} chosen field(s) were {layer}'s", fields.len()))
+        }
+        _ => None,
+    };
+    // And one that was sorted is no longer, unless a field of the new layer comes.
+    let sort_dropped = match (s.project.layouts.get(li).and_then(|l| l.element(id)), moved) {
+        (Some(rustgis_map::layout::Element { name, kind: ElementKind::Table { layer, sort: Some(sort), .. }, .. }), Some(to))
+            if new_sort.is_none() && !to.eq_ignore_ascii_case(layer) =>
+        {
+            Some(format!("Update Element: {name} ({id}) is no longer sorted: {sort} was a field of {layer}"))
         }
         _ => None,
     };
@@ -709,6 +760,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             exclude,
             layer_order,
             column_breaks,
+            one_row,
             columns,
             labels,
             text_size,
@@ -718,10 +770,23 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             show_counts,
             subtitle,
             sizes,
+            patch_width,
+            patch_height,
+            font,
+            font_name,
             ..
         } => {
+            if let Some((family, name)) = &new_legend_font {
+                (*font, *font_name) = (*family, name.clone());
+            }
             if let Some(new) = new_sizes {
                 *sizes = new;
+            }
+            if let Some(width) = new_patch.0 {
+                *patch_width = width;
+            }
+            if let Some(height) = new_patch.1 {
+                *patch_height = height;
             }
             if let Some(text) = new_subtitle {
                 *subtitle = text;
@@ -743,6 +808,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(v) = new_fit {
                 *fit = v;
+            }
+            if let Some(one) = new_one_row {
+                *one_row = one;
             }
             if let Some(shown) = new_names {
                 *show_layer_names = LayerNames::from_shown(shown);
@@ -823,7 +891,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 *center = c;
             }
         }
-        ElementKind::Table { rows, layer, fields, text_size, header, .. } => {
+        ElementKind::Table { rows, layer, fields, text_size, header, sort, descending, selected_only, .. } => {
             if let Some(v) = new_rows {
                 *rows = v;
             }
@@ -831,6 +899,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 // Another layer's fields aren't this one's: they go unless new ones come.
                 if !l.eq_ignore_ascii_case(layer) {
                     fields.clear();
+                    *sort = None;
                 }
                 *layer = l.clone();
             }
@@ -842,6 +911,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(v) = new_header {
                 *header = v;
+            }
+            if let Some(v) = new_sort {
+                *sort = v;
+            }
+            if let Some(v) = new_descending {
+                *descending = v;
+            }
+            if let Some(v) = new_selected_only {
+                *selected_only = v;
             }
         }
         ElementKind::Chart {
@@ -904,7 +982,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if forgotten {
         s.notify(PICTURE_FORGOTTEN, false);
     }
-    if let Some(said) = fields_dropped {
+    for said in [fields_dropped, sort_dropped].into_iter().flatten() {
         s.notify(said, false);
     }
     if fit {
@@ -964,7 +1042,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // After the scale box is refitted: a text is measured in the box it is saved with, and a text
     // or scale bar moved, whose ink can then run off the page, too.
-    if shown || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some()) {
+    // A legend's title or subtitle too: its lines may not fit the box they are wrapped to (#3129).
+    if shown
+        || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+        || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some())
+        || given(&["title", "subtitle"])
+    {
         say_text_fit(s, li, id, true);
     } else if given(&["x", "y", "rotation", "valign"]) {
         // A move, a turn or a block alignment changes no line a text breaks into, but can take its
@@ -1030,6 +1113,26 @@ fn table_update(
     Ok(Some(table_columns(frame_dataset(s, l, *frame, layer).ok_or("no such layer")?, &names, held)?))
 }
 
+/// The sort a table is given, read against the layer it will show: `Some(None)` takes it away.
+fn table_sort_update(
+    s: &Session,
+    p: &Value,
+    li: usize,
+    id: u32,
+    checked: Option<&(String, Option<String>)>,
+) -> Result<Option<Option<String>>, String> {
+    let Some(l) = s.project.layouts.get(li) else { return Ok(None) };
+    let Some(ElementKind::Table { frame, layer: shown, sort, .. }) = l.element(id).map(|e| &e.kind) else { return Ok(None) };
+    if p.get("sort").is_some_and(Value::is_null) {
+        return Ok(Some(None));
+    }
+    let Some(name) = given_name(p, "sort", "a field's name")? else { return Ok(None) };
+    let Some((layer, _)) = checked else { return Err("sort needs the table's layer".into()) };
+    // Another layer's sort field isn't held for this one.
+    let held = sort.as_deref().filter(|_| layer.eq_ignore_ascii_case(shown));
+    Ok(Some(Some(table_sort(frame_dataset(s, l, *frame, layer).ok_or("no such layer")?, name, held)?)))
+}
+
 /// Validates a table/chart's effective layer and field before mutation; input binding uses this same choice.
 pub(in crate::cmd::layout) fn checked_update(
     input: &impl crate::cmd::InputSource,
@@ -1043,24 +1146,25 @@ pub(in crate::cmd::layout) fn checked_update(
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         let e = l.element(id).ok_or_else(|| format!("no element {id}"))?;
         let new_layer = match &e.kind {
-            ElementKind::Table { .. } | ElementKind::Chart { .. } => given_name(p, "layer", "a feature layer's name")?,
-            _ => None,
+            ElementKind::Table { .. } | ElementKind::Chart { .. } => p.get("layer").is_some_and(|v| !v.is_null()),
+            _ => false,
         };
         let new_field = match &e.kind {
             ElementKind::Chart { .. } => given_name(p, "field", "a field's name")?,
             _ => ps(p, "field"),
         };
-        // A table's fields are read against its layer, so they bind it too.
-        let columns = matches!(e.kind, ElementKind::Table { .. }) && gives(p, "fields");
+        // A table's fields and sort are read against its layer, so they bind it too.
+        let columns = matches!(e.kind, ElementKind::Table { .. }) && (gives(p, "fields") || gives(p, "sort"));
         match (&e.kind, new_layer, new_field) {
             (ElementKind::Table { frame, layer, .. } | ElementKind::Chart { frame, layer, .. }, nl, nf)
-                if nl.is_some() || nf.is_some() || columns =>
+                if nl || nf.is_some() || columns =>
             {
                 let map = match l.element(*frame).map(|f| &f.kind) {
                     Some(ElementKind::MapFrame { map, .. }) => map.clone(),
                     _ => return Err("the element's map frame is gone".into()),
                 };
                 let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&map)).ok_or_else(|| format!("no map '{map}'"))?;
+                let nl = if nl { given_layer_in(m, p, "a feature layer's name")? } else { None };
                 let target = m
                     .layer_by_name(nl.unwrap_or(layer))
                     .filter(|l| !l.is_raster())

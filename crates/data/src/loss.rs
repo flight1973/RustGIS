@@ -83,6 +83,18 @@ loss_codes! {
         "A date-time was written to a date field, which keeps only the day, so the time of day was lost.",
         "Write to a date-time field to keep the time of day.",
     ),
+    DroppedColumn => (
+        "dropped.column",
+        Dropped,
+        "A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.",
+        "Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them."
+    ),
+    DroppedCopyright => (
+        "dropped.copyright",
+        Dropped,
+        "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.",
+        "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all."
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,
@@ -100,6 +112,12 @@ loss_codes! {
         Dropped,
         "Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.",
         "Keep the source file where heights or measures matter: RustGIS keeps x and y only."
+    ),
+    DroppedUnreadableZ => (
+        "dropped.unreadable-z",
+        Dropped,
+        "A supplied height could not be read and was replaced with zero. This differs from a readable height dropped when keeping only XY coordinates.",
+        "Correct the unreadable height in the source drawing, or remove it if zero is intended."
     ),
     DroppedCrsName => (
         "dropped.crs-name",
@@ -125,11 +143,29 @@ loss_codes! {
         "A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.",
         "Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in."
     ),
+    DroppedMask => (
+        "dropped.mask",
+        Dropped,
+        "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
+        "Copy or add the mask layer with the layer it masks."
+    ),
     DroppedOverLimit => (
         "dropped.over-limit",
         Dropped,
-        "RustGIS read only part of the data because it is past a size limit.",
-        "Read less at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+        "RustGIS included only part of the data because it is past a size limit.",
+        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+    ),
+    DroppedGlyph => (
+        "dropped.glyph",
+        Dropped,
+        "Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.",
+        "Make a font that covers those characters available to RustGIS and draw or export again. For Japanese, Chinese or Korean, try Noto Sans CJK.",
+    ),
+    ChangedCsvGuard => (
+        "changed.csv-guard",
+        Changed,
+        "CSV text was prefixed with an apostrophe to protect against spreadsheet formula execution.",
+        "Keep the protective prefix when opening CSV in a spreadsheet; use GeoPackage when exact text must be stored without a prefix."
     ),
     ChangedTruncated => (
         "changed.truncated",
@@ -140,8 +176,8 @@ loss_codes! {
     ChangedFieldName => (
         "changed.field-name",
         Changed,
-        "A field name was changed to fit the format it was written to.",
-        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage."
+        "A field name was changed to fit the format it was written to, or prefixed with an apostrophe for CSV spreadsheet protection.",
+        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage. For CSV, use names that do not need spreadsheet protection."
     ),
     ChangedCut => (
         "changed.cut",
@@ -158,8 +194,8 @@ loss_codes! {
     ChangedEncoding => (
         "changed.encoding",
         Changed,
-        "Text that is not valid in the encoding it was read with was read with a replacement character in its place.",
-        "Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8."
+        "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
     ChangedRounded => (
         "changed.rounded",
@@ -185,6 +221,18 @@ loss_codes! {
         "Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.",
         "Keep the source file where exact curves matter: RustGIS draws curves as straight segments."
     ),
+    ApproximatedOverview => (
+        "approximated.overview",
+        Approximated,
+        "An in-place raster's overview values were used instead of full-resolution samples.",
+        "Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter."
+    ),
+    ApproximatedResolution => (
+        "approximated.resolution",
+        Approximated,
+        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
+        "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
+    ),
     AssumedNullMarker => (
         "assumed.null-marker",
         Assumed,
@@ -201,7 +249,7 @@ loss_codes! {
         "assumed.encoding",
         Assumed,
         "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
-        "Give the file's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8."
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8."
     ),
 }
 

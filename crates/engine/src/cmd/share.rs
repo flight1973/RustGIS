@@ -9,6 +9,7 @@ use std::path::Path;
 
 use rustgis_data::capped::Limit;
 use rustgis_data::io::{DeclarationChanges, GpkgMode, GpkgTable, GpkgWritten, PathWritten};
+use rustgis_data::loss::Note;
 use rustgis_data::raster::Crs;
 use rustgis_render::View;
 use serde_json::{Value, json};
@@ -18,8 +19,36 @@ use super::{f, need_layer, ps};
 use crate::{CommandSpec as C, Session, notice_text::NoticeText};
 
 /// The map export binds exactly the map and tile routes the worker will copy.
-fn map_inputs(s: &super::InputContext<'_>, _: &Value) -> Result<super::Inputs, String> {
-    Ok(super::tiles::render_inputs(s.map()))
+fn map_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let map = s.map();
+    let mut inputs = super::tiles::render_inputs(map);
+    if map.tiles.is_empty() && map.view.terrain.is_none() && !map.layers.iter().any(|l| l.is_streamed() || l.is_raster()) {
+        inputs.file_places = ps(p, "path").map(|path| vec![path.into()]);
+    }
+    Ok(inputs)
+}
+
+/// Binds the streamed input and the output files used by the feature export.
+fn layer_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let mut inputs = super::whole::read_inputs(s, p)?;
+    ps(p, "path").ok_or("path is required")?;
+    inputs.file_places = inputs.file_places.zip(export_file_places(p)).map(|(mut source, dest)| {
+        source.extend(dest);
+        source
+    });
+    Ok(inputs)
+}
+
+/// The writer's local destinations, including possible GeoPackage companions.
+pub(crate) fn export_file_places(p: &Value) -> Option<Vec<std::path::PathBuf>> {
+    let path = Path::new(ps(p, "path")?);
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "gpkg" => Some(super::gpkg::file_places(path)),
+        // The declaration comparison also reads existing sidecars with case variants.
+        "shp" => None,
+        _ => Some(vec![path.to_path_buf()]),
+    }
 }
 
 pub fn commands() -> Vec<C> {
@@ -32,7 +61,7 @@ pub fn commands() -> Vec<C> {
         }).inputs(map_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
             .params(r#"{"path": "*.png|*.tif|*.tiff", "width"?: "points (pixels at 96 dpi), the view fitted in it", "height"?: points, "dpi"?: "48..600 (default 96)", "fit"?: "true to lower the dpi until a side fits 8192 pixels, saying so", "cog"?: "true for a cloud-optimised GeoTIFF"}"#),
-        C::new("share.exportLayer", "Export Features", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportLayer")).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("share.exportLayer", "Export Features", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportLayer")).inputs(layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .when(need_layer)
             .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the system the layer was read in, else EPSG:4326), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)"} Applies the layer's definition query and reports how many features it leaves out."#),
@@ -63,6 +92,48 @@ pub fn gpkg_table(p: &Value, ext: &str) -> Result<GpkgTable, String> {
         return Err("mode and tableName are for a GeoPackage (.gpkg) export".into());
     }
     Ok(GpkgTable { mode, name })
+}
+
+/// What an export reads its rows from: a layer's or table's name, the files it was read from, and
+/// the GeoPackage table, when it says.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct Own<'a> {
+    pub(super) kind: &'static str,
+    pub(super) name: &'a str,
+    pub(super) files: Vec<&'a str>,
+    pub(super) table: Option<&'a str>,
+}
+
+/// Refuses an export written at `path` (not downloaded) over a file the session reads, before
+/// anything is read or written: a row limit or a definition query would cut the source itself. A
+/// Shapefile's companion files count too. A table added to a GeoPackage leaves the others alone,
+/// and a table replaced by name is refused only when it is the one `own` reads (a layer read from
+/// another replaced table is refreshed).
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_own_source(s: &Session, path: &str, gpkg: &GpkgTable, downloaded: bool, own: &Own) -> Result<(), String> {
+    if !downloaded {
+        let path = Path::new(path);
+        match gpkg.mode {
+            GpkgMode::NewFile => {
+                super::gp::refuse_own_source(s, path)?;
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp")) {
+                    for ext in ["dbf", "shx", "prj", "cpg"] {
+                        super::gp::refuse_own_source(s, &path.with_extension(ext))?;
+                    }
+                }
+            }
+            GpkgMode::AddTable => {}
+            GpkgMode::ReplaceTable => {
+                let target = gpkg.name.as_deref().unwrap_or(own.name);
+                // A table it doesn't name is taken for the one replaced.
+                let same = own.table.is_none_or(|table| table.eq_ignore_ascii_case(target.trim()));
+                if same && own.files.iter().any(|file| super::gp::reads(file, path)) {
+                    return Err(format!("destination is the source of {} '{}'; choose a different output file", own.kind, own.name));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A committed overwrite's declaration changes. File and column names stay literal when
@@ -248,8 +319,7 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
-/// what they all said of their cast shadows once. Only the desktop's animation exports draw so.
-#[cfg(not(target_arch = "wasm32"))]
+/// what they all said of their cast shadows once. The animation and time exports draw so.
 pub(super) fn map_png_unsaid(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
     png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none())
@@ -262,8 +332,8 @@ pub(super) fn map_png_unsaid(s: &mut Session, width: Option<f64>, height: Option
 pub(crate) fn saying_shadows<T>(s: &mut Session, what: &str, draw: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let (drawn, said) = rustgis_render::shadows_said(|| draw(s));
     if drawn.is_ok() {
-        for w in shadow_warnings(what, &said) {
-            s.warn(w);
+        for w in shadow_warnings(what, said) {
+            s.say_warning(w);
         }
     }
     drawn
@@ -273,12 +343,12 @@ pub(crate) fn saying_shadows<T>(s: &mut Session, what: &str, draw: impl FnOnce(&
 /// and, drawn on the interface's thread (which doesn't wait for them: an image, a print, or a
 /// file exported there, by a script or while a style's view loads), that some were still being
 /// worked out. What was drawn is written all the same.
-pub(crate) fn shadow_warnings(what: &str, said: &rustgis_render::ShadowsSaid) -> Vec<String> {
-    let mut out: Vec<String> = said.notices.iter().map(|e| format!("{what}: {e}")).collect();
+pub(crate) fn shadow_warnings(what: &str, said: rustgis_render::ShadowsSaid) -> Vec<Note> {
+    let mut out: Vec<_> = said.notices.into_iter().map(|note| note.prefixed(what)).collect();
     if said.to_come {
         out.push(format!(
             "{what}: made without the cast shadows or sky visibility still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
-        ));
+        ).into());
     }
     out
 }
@@ -501,7 +571,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
                 })
             });
             let png = png?;
-            shadows = shadow_warnings(&path, &said);
+            shadows = shadow_warnings(&path, said);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let bytes = png.len();
             held = super::exports::place(download.is_some(), &path, png)?;
@@ -509,13 +579,9 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         })();
         // What the size limit did, and layers drawn without their cast shadows, are said of a
         // file written.
-        let sized = if written.is_ok() {
-            let warn = rustgis_data::diagnostics::Severity::Warning;
-            sized.into_iter().chain(shadows.into_iter().map(|e| (warn, e))).collect()
-        } else {
-            Vec::new()
-        };
-        super::exports::drawn(std::slice::from_ref(&map), sized, written, path).map(|wrote| Wrote { download: held, ..wrote })
+        let sized = if written.is_ok() { sized } else { Vec::new() };
+        super::exports::drawn_with_notes(std::slice::from_ref(&map), sized, shadows, written, path)
+            .map(|wrote| Wrote { download: held, ..wrote })
     }))
 }
 
@@ -566,13 +632,13 @@ fn geotiff_work(
     let download = s.download_room()?;
     Ok(Box::new(move || {
         let mut notices = notices;
+        let mut gaps = Vec::new();
         let mut held = None;
+        let mut copyright_loss = None;
         let written = (|| {
             let placed = rustgis_render::render_placed(&mut map, &view)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            for gap in &placed.gaps {
-                notices.push((rustgis_data::diagnostics::Severity::Warning, format!("{path}: {gap}")));
-            }
+            gaps = placed.gaps.into_iter().map(|note| note.prefixed(&path)).collect();
             let credits = placed.credits;
             // The drawn picture is dropped once its bands are made, before the raster's
             // statistics and the file's encoding.
@@ -605,12 +671,12 @@ fn geotiff_work(
             }
             if let Some(c) = &r.copyright {
                 out["copyright"] = json!(c);
-                if let Some(note) = rustgis_data::raster::tag_text_note(c) {
+                if let Some(note) = rustgis_data::raster::tag_text_loss(c) {
                     // Quoted (control characters escaped, so a service's credits can't reach a
                     // terminal raw) and cut short: the answer holds them whole.
                     let shown: String = c.chars().take(CREDITS_SHOWN).collect();
                     let more = if c.chars().count() > CREDITS_SHOWN { "…" } else { "" };
-                    notices.push((rustgis_data::diagnostics::Severity::Info, format!("{path}: {note} (the credits: {shown:?}{more})")));
+                    copyright_loss = Some(note.map_text(|text| format!("{path}: {text} (the credits: {shown:?}{more})")));
                 }
             }
             Ok(out)
@@ -619,7 +685,12 @@ fn geotiff_work(
         if written.is_ok() {
             notices.splice(0..0, sized);
         }
-        super::exports::drawn(std::slice::from_ref(&map), notices, written, path).map(|wrote| Wrote { download: held, ..wrote })
+        super::exports::drawn_with_notes(std::slice::from_ref(&map), notices, gaps, written, path).map(|mut wrote| {
+            if let Some(note) = copyright_loss {
+                wrote.notes.insert(0, note);
+            }
+            Wrote { download: held, ..wrote }
+        })
     }))
 }
 
@@ -715,6 +786,17 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let (boxes, map) = (s.constructions.clone(), s.map().instance_id());
     let project = s.project.coordinate_system;
     let download = s.download_room()?;
+    // The browser downloads the file: nothing is written over a source.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let own = Own {
+            kind: "layer",
+            name: &l.name,
+            files: [l.gpkg.as_ref().map(|g| g.path.as_str()), l.linked_file(), l.dataset.source.as_deref()].into_iter().flatten().collect(),
+            table: l.gpkg.as_ref().map(|g| g.table.as_str()).or_else(|| l.linked_table()),
+        };
+        refuse_own_source(s, &path, &gpkg, download.is_some(), &own)?;
+    }
     Ok(Box::new(move || {
         let note = boxes.export_notes(map, &l)?;
         let mut wrote = write_layer(&l, &path, asked, project, gpkg, download)?;
@@ -895,7 +977,7 @@ fn write_layer(
             lonlat_extent = Some(lonlat);
             let PathWritten { left_out, table, notes, declaration_changes: changes } = written;
             declaration_changes = changes;
-            // Old parts of a Shapefile written over that couldn't be removed.
+            // What the writer says of the file: features left out, values changed, old parts kept.
             format_notes.extend(notes);
             let unfit = if parquet { rustgis_data::source::parquet::values_note(ds, path) } else { None };
             let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
@@ -920,7 +1002,6 @@ fn write_layer(
     let mut dbf_notes = rustgis_data::loss::Notes::new();
     if shapefile {
         dbf_notes.extend(rustgis_data::io::shapefile_names_note(&ds.fields, path));
-        dbf_notes.extend(rustgis_data::io::shapefile_values_notes(ds, path));
         dbf_notes.extend(rustgis_data::io::shapefile_geometry_notes(ds, path, crs));
     }
     if ext == "gpkg" {

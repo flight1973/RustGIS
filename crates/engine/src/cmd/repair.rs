@@ -120,7 +120,10 @@ struct Input {
 
 #[cfg(not(target_arch = "wasm32"))]
 enum Snapshot {
-    Vector(Box<rustgis_map::source::SourceLayer>),
+    Vector {
+        source: Box<rustgis_map::source::SourceLayer>,
+        fields: Vec<rustgis_data::Field>,
+    },
     Raster(Box<rustgis_map::RasterLayer>),
     Editable {
         name: String,
@@ -170,7 +173,7 @@ fn reload_input(s: &Session, p: &Value) -> Result<Input, String> {
     capture(s, id, path, table, discard)
 }
 
-/// Capture only what reading and stale validation consume, never vector presentation.
+/// Capture the source and schema needed to prepare and validate a replacement.
 #[cfg(not(target_arch = "wasm32"))]
 fn capture(s: &Session, id: u32, path: String, table: Option<String>, discard: bool) -> Result<Input, String> {
     let l = s.map().layer(id).ok_or("the layer no longer exists")?;
@@ -185,7 +188,10 @@ fn capture(s: &Session, id: u32, path: String, table: Option<String>, discard: b
     } else if let Some(raster) = &l.raster {
         Snapshot::Raster(Box::new(raster.clone()))
     } else {
-        Snapshot::Vector(Box::new(l.source.as_ref().ok_or("the layer has no linked source")?.clone()))
+        Snapshot::Vector {
+            source: Box::new(l.source.as_ref().ok_or("the layer has no linked source")?.clone()),
+            fields: l.dataset.fields.clone(),
+        }
     };
     Ok(Input {
         id,
@@ -242,7 +248,9 @@ fn prepare(input: Input) -> Result<Prepared, String> {
             };
             Candidate::Raster(Box::new(new))
         }
-        Snapshot::Vector(source) => Candidate::Vector(Box::new(source.relinked(&input.path, input.table.as_deref())?)),
+        Snapshot::Vector { source, fields } => {
+            Candidate::Vector(Box::new(source.relinked_for_fields(&input.path, input.table.as_deref(), fields)?))
+        }
     };
     Ok(Prepared { input, candidate })
 }
@@ -342,12 +350,13 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
             l.touch_geometry();
         }
         Candidate::Vector(new) => {
-            let (Some(current), Snapshot::Vector(prior)) = (&l.source, &input.source) else { return Err(stale()) };
+            let (Some(current), Snapshot::Vector { source: prior, fields }) = (&l.source, &input.source) else { return Err(stale()) };
             if l.gpkg.is_some()
                 || !current.same_opening(prior)
                 || current.path != prior.path
                 || current.table != prior.table
                 || current.shapefile_crs != prior.shapefile_crs
+                || current.dbf_encoding != prior.dbf_encoding
                 || current.embedded != prior.embedded
                 || current.file_name != prior.file_name
                 || current.gdal != prior.gdal
@@ -359,8 +368,12 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 return Err(stale());
             }
             let info = new.info().ok_or_else(|| format!("{}: the source did not open", input.path))?;
+            if info.format == "GeoJSON" && l.dataset.fields != *fields {
+                return Err(stale());
+            }
             compatible(l, info.geometry_type, &info.fields, &input.path)?;
-            let notes = info.notes.clone();
+            let mut notes = info.notes.clone();
+            notes.extend(l.removed_source_fields_note(&info.fields).map(rustgis_data::loss::Note::plain));
             let moved = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?.replace_source(*new);
             reset_labels(s, id, moved);
             let name = s.map().layer(id).map_or_else(|| "Layer".to_string(), |l| l.name.clone());
@@ -369,7 +382,7 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
             }
         }
         Candidate::Editable(new) => {
-            let super::gpkg::Candidate { mut dataset, edit, notes, .. } = *new;
+            let super::gpkg::Candidate { mut dataset, edit, mut notes, .. } = *new;
             let (Some(current), Snapshot::Editable { edit: prior, features, fields, geometry, .. }) = (&l.gpkg, &input.source) else {
                 return Err(stale());
             };
@@ -383,6 +396,8 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
             }
             compatible(l, dataset.geometry_type, &dataset.fields, &input.path)?;
             let l = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?;
+            notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
+            l.keep_aliases(&mut dataset.fields);
             let moved = l.labels.in_order().map(|class| class.moved.len()).sum();
             l.labels.default.moved.clear();
             l.labels.classes.iter_mut().for_each(|class| class.moved.clear());
@@ -430,6 +445,18 @@ fn reset_labels(s: &mut Session, id: u32, moved: usize) {
     }
 }
 
+/// What reading `name` as a field comes to when `after` replaces `before`: `None` when it reads the
+/// same field (the one of that name, or the only one of that name ignoring case in both), else the
+/// field it read and the field it would read, such as `keep` for `KEEP` once `KEEP` is gone.
+/// A field `after` lacks is not said here: the callers report it.
+#[cfg(not(target_arch = "wasm32"))]
+fn moved_to(before: &rustgis_data::Dataset, after: &rustgis_data::Dataset, name: &str) -> Option<String> {
+    let was = before.fields.get(before.field_index(name)?)?;
+    let now = after.fields.get(after.field_index(&was.name)?)?;
+    let alike = |d: &rustgis_data::Dataset| d.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(&was.name)).count();
+    (now.name != was.name && (alike(before) > 1 || alike(after) > 1)).then(|| format!("`{}` becomes `{}`", was.name, now.name))
+}
+
 /// Check configured fields and expressions against declarations, not rows: valid empty data works.
 #[cfg(not(target_arch = "wasm32"))]
 fn compatible(
@@ -458,15 +485,26 @@ fn compatible(
     }
     required.extend(l.labels.in_order().filter(|c| c.by.text.is_none()).map(|c| c.field.as_str()));
     required.extend(l.time.as_ref().map(|t| t.field.as_str()));
-    required.retain(|f| l.dataset.fields.iter().any(|old| old.name.eq_ignore_ascii_case(f)));
+    let candidate = Dataset::new("", geometry, fields.to_vec());
+    // A name reads the first field it matches ignoring case, as the engine reads it everywhere.
+    let read_before = |name: &str| l.dataset.field_index(name).and_then(|i| l.dataset.fields.get(i));
+    required.retain(|f| read_before(f).is_some());
     required.sort_unstable();
     required.dedup();
-    let missing: Vec<_> = required.into_iter().filter(|f| !fields.iter().any(|new| new.name.eq_ignore_ascii_case(f))).collect();
+    let missing: Vec<_> = required.iter().copied().filter(|f| candidate.field_index(f).is_none()).collect();
     if !missing.is_empty() {
         return Err(format!(
             "{path} has no field {}, which {}'s symbology, labels or time slider use: choose a file that has them",
             missing.join(", "),
             l.name
+        ));
+    }
+    let moved: Vec<String> = required.iter().filter_map(|f| moved_to(&l.dataset, &candidate, f)).collect();
+    if !moved.is_empty() {
+        return Err(format!(
+            "{path}: {}'s symbology, labels or time slider would read another field than they do now ({}): choose a file that keeps those fields",
+            l.name,
+            moved.join(", ")
         ));
     }
     let mut numeric: Vec<&str> = Vec::new();
@@ -480,11 +518,13 @@ fn compatible(
     if let Some(d) = &l.diagram {
         numeric.extend(d.categories.iter().map(|c| c.field.as_str()));
     }
-    numeric.retain(|name| l.dataset.fields.iter().any(|f| f.name.eq_ignore_ascii_case(name) && f.ty.is_numeric()));
+    numeric.retain(|name| read_before(name).is_some_and(|f| f.ty.is_numeric()));
     numeric.sort_unstable();
     numeric.dedup();
-    let changed: Vec<_> =
-        numeric.into_iter().filter(|name| fields.iter().any(|f| f.name.eq_ignore_ascii_case(name) && !f.ty.is_numeric())).collect();
+    let changed: Vec<_> = numeric
+        .into_iter()
+        .filter(|name| candidate.field_index(name).and_then(|i| candidate.fields.get(i)).is_some_and(|f| !f.ty.is_numeric()))
+        .collect();
     if !changed.is_empty() {
         return Err(format!(
             "{path}: field {} must remain numeric for {}'s symbology, rotation, extrusion or diagrams; choose a source with numeric declarations",
@@ -492,16 +532,29 @@ fn compatible(
             l.name
         ));
     }
-    let candidate = Dataset::new("", geometry, fields.to_vec());
     let check = |expression: &str| -> Result<(), String> {
         // Existing broken expressions are not newly invalidated by replacing the source.
-        if query::parse_fields(expression, &l.dataset).is_ok()
-            && let Err(why) = query::parse_fields(expression, &candidate)
-        {
-            return Err(format!(
-                "{path} doesn't fit {}'s configured expression `{expression}` ({why}): choose a file that has its fields",
-                l.name
-            ));
+        if let Ok(before) = query::parse_fields(expression, &l.dataset) {
+            match query::parse_fields(expression, &candidate) {
+                Err(why) => {
+                    return Err(format!(
+                        "{path} doesn't fit {}'s configured expression `{expression}` ({why}): choose a file that has its fields",
+                        l.name
+                    ));
+                }
+                Ok(_) => {
+                    let names =
+                        l.dataset.fields.iter().enumerate().filter(|(i, _)| query::reads_field(&before, *i)).map(|(_, f)| f.name.as_str());
+                    let moved: Vec<String> = names.filter_map(|n| moved_to(&l.dataset, &candidate, n)).collect();
+                    if !moved.is_empty() {
+                        return Err(format!(
+                            "{path}: {}'s configured expression `{expression}` would read another field than it does now ({}): choose a file that keeps those fields",
+                            l.name,
+                            moved.join(", ")
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     };

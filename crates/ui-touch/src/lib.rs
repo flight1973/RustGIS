@@ -32,6 +32,8 @@ mod assistant;
 mod copies;
 mod edit;
 mod form;
+#[cfg(all(test, target_os = "linux"))]
+mod layout_reach;
 mod photos;
 mod track;
 
@@ -181,7 +183,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
             egui::ScrollArea::horizontal().show(ui, |ui| ui.horizontal_centered(|ui| app.background_status(ui)));
         });
     }
-    // The Assistant working with its sheet lowered: what it is doing, and Stop.
+    // The Assistant’s activity or Full access warning with its sheet closed.
     if assistant::strip_shown(app, &ctx) {
         let margin = egui::Margin::symmetric(12, 0);
         egui::Panel::bottom("touch_assistant_strip")
@@ -219,9 +221,12 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
         let groups = if shown == Sheet::More { MORE_GROUPS } else { 0 };
         let wanted = (rows + 1) as f32 * (TARGET + spacing) + groups as f32 * (GROUP + spacing) + 2.0 * SHEET_MARGIN;
         let share = if ctx.egui_wants_keyboard_input() { TYPING_SHARE } else { SHEET_SHARE };
+        let available = ui.available_height();
         let height = match shown {
-            Sheet::Assistant => ui.available_height() * assistant::height(&ctx).share().max(share),
-            _ => wanted.min(ui.available_height() * share),
+            Sheet::Assistant => {
+                (available * assistant::height(&ctx).share().max(share)).max(assistant::minimum_sheet_height(spacing)).min(available)
+            }
+            _ => wanted.min(available * share),
         };
         let margin = egui::Margin::symmetric(8, SHEET_MARGIN as i8);
         egui::Panel::bottom("touch_sheet").resizable(false).exact_size(height).frame(frame.inner_margin(margin)).show(
@@ -237,7 +242,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
         let above = ui.available_rect_before_wrap();
-        // ModelBuilder, when it is up in the map's place, takes its own taps.
+        // Model Designer, when it is up in the map's place, takes its own taps.
         let map = !app.mb.shown();
         app.map_view(ui);
         // With a sheet up, a tap on the map above it lowers the sheet and does nothing to the
@@ -249,7 +254,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
             }
         }
         // Layers, at the map's top-right corner (where a desktop's zoom buttons are); on the bar
-        // while ModelBuilder, with its own buttons there, is in the map's place.
+        // while Model Designer, with its own buttons there, is in the map's place.
         // Not on a strip of map too short for it (a full sheet): it comes back as the sheet lowers.
         let room = above.height() >= TARGET + 16.0;
         if map && room && layers_button(ui, &t, above, shown == Sheet::Layers) {
@@ -418,7 +423,7 @@ fn cross(painter: &egui::Painter, at: egui::Pos2, t: &Tokens) {
 }
 
 /// The bar's buttons, in order: Add Data, Capture, the Assistant once it is set up, and More,
-/// with Layers first while ModelBuilder is in the place of the map, which has its button.
+/// with Layers first while Model Designer is in the place of the map, which has its button.
 fn bar_buttons(app: &RustGisApp) -> Vec<Sheet> {
     let mut buttons = Vec::with_capacity(5);
     if app.mb.shown() {
@@ -468,7 +473,10 @@ fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, shown: Sheet) {
 /// up. Says whether it was tapped.
 fn layers_button(ui: &mut Ui, t: &Tokens, map: Rect, on: bool) -> bool {
     let rect = Rect::from_min_size(egui::pos2(map.max.x - TARGET - 8.0, map.min.y + 8.0), Vec2::splat(TARGET));
-    let response = ui.interact(rect, egui::Id::unique("touch_layers_button"), Sense::click()).on_hover_text(tl!("Layers"));
+    let response = ui.interact(rect, egui::Id::unique("touch_layers_button"), Sense::click());
+    // Painted, so named for screen readers (and tests).
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tl!("Layers")));
+    let response = response.on_hover_text(tl!("Layers"));
     let fill = if on {
         t.checked
     } else if response.is_pointer_button_down_on() {
@@ -486,6 +494,7 @@ fn layers_button(ui: &mut Ui, t: &Tokens, map: Rect, on: bool) -> bool {
 /// was tapped.
 fn bar_button(ui: &mut Ui, t: &Tokens, icon: &str, label: &str, on: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), BAR), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
     let response = response.on_hover_text(label);
     if on || response.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(8), if on { t.checked } else { t.pressed });
@@ -570,6 +579,7 @@ fn swiped(ui: &Ui, row: &egui::Response) -> Option<Swipe> {
 /// tapped.
 fn icon_button(ui: &mut Ui, t: &Tokens, icon: &str, hint: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(TARGET), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
     let response = response.on_hover_text(hint);
     if response.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(8), t.pressed);
@@ -585,7 +595,7 @@ enum Row {
     Tile(usize),
 }
 
-/// Whether the project has more than one view (maps, layouts and an open ModelBuilder) to switch
+/// Whether the project has more than one view (maps, layouts and an open Model Designer) to switch
 /// between.
 fn has_views(app: &RustGisApp) -> bool {
     app.session.project.maps.len() + app.session.project.layouts.len() + usize::from(app.mb.open) > 1
@@ -595,19 +605,19 @@ fn has_views(app: &RustGisApp) -> bool {
 enum View {
     Map,
     Layout,
-    /// ModelBuilder, left open with its model (by Back to the map, say).
+    /// Model Designer, left open with its model (by Back to the map, say).
     Model,
 }
 
 /// The project's views, to switch between them where the desktop's tab strip isn't drawn: a chip
-/// for each map, then each layout, then ModelBuilder while it is open, the one in view marked.
-/// Nothing with one map, no layout and no ModelBuilder.
+/// for each map, then each layout, then Model Designer while it is open, the one in view marked.
+/// Nothing with one map, no layout and no Model Designer.
 fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if !has_views(app) {
         return;
     }
     let (project, layout) = (&app.session.project, app.session.active_layout);
-    // ModelBuilder, when it is up, covers every view: none is in view, so any chip leaves it.
+    // Model Designer, when it is up, covers every view: none is in view, so any chip leaves it.
     let covered = app.mb.shown();
     // Each view's name, what it is, and whether it is in view. Read first: a tap runs a command,
     // which changes them.
@@ -621,7 +631,7 @@ fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if app.mb.open {
         // As the desktop's tab names it.
         let model = if app.mb.name.trim().is_empty() { tl!("Untitled model").to_string() } else { app.mb.name.trim().to_string() };
-        let name = rustgis_ui_egui::i18n::fmt("ModelBuilder: {name}", &[("name", &model)]);
+        let name = rustgis_ui_egui::i18n::fmt("Model Designer: {name}", &[("name", &model)]);
         views.push((name, View::Model, covered));
     }
     egui::ScrollArea::horizontal().id_salt("touch_views").show(ui, |ui| {
@@ -633,12 +643,12 @@ fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if !ui.add(chip).clicked() || on {
                     continue;
                 }
-                // As the desktop's tab row does: the view chosen comes out from under ModelBuilder,
-                // and ModelBuilder's chip brings its model back as it was left, over the view now
-                // in sight (`ui.modelBuilder` with no name).
+                // As the desktop's tab row does: the view chosen comes out from under Model Designer,
+                // and Model Designer's chip brings its model back as it was left, over the view now
+                // in sight (`ui.modelDesigner` with no name).
                 app.mb.active = false;
                 match view {
-                    View::Model => run(app, "ui.modelBuilder", Value::Null),
+                    View::Model => run(app, "ui.modelDesigner", Value::Null),
                     View::Layout => run(app, "layout.activate", json!({"name": name})),
                     View::Map => {
                         if app.session.active_layout.is_some() {
@@ -657,7 +667,6 @@ fn views(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// acted on, and its last button zooms to it.
 fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     heading(ui, t, tl!("Layers"));
-    views(app, ui, t);
     // Read first: a row's button runs a command, which changes the lists it is drawn from.
     let map = app.session.map();
     let active = app.session.active_layer;
@@ -666,11 +675,15 @@ fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         map.layers.iter().map(|l| (Row::Layer(l.id), l.name.clone(), l.visible, active == Some(l.id))).collect();
     rows.extend(map.tiles.iter().enumerate().map(|(i, tile)| (Row::Tile(i), tile.name.clone(), tile.visible, picked == Some(i))));
     if rows.is_empty() {
+        views(app, ui, t);
         ui.label(RichText::new(tl!("This map has no layers yet. Add Data puts one on it.")).color(t.text_dim));
         ui.add_space(8.0);
         return;
     }
+    // The views scroll with the rows: on a phone on its side the sheet is short, and together they
+    // leave the list a finger's height at least.
     egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+        views(app, ui, t);
         for (row, name, visible, chosen) in rows {
             ui.horizontal(|ui| {
                 ui.set_min_height(TARGET);
@@ -690,6 +703,7 @@ fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     }
                     // The name takes the room between the two buttons, cut short when it is long.
                     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TARGET), Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, chosen, &name));
                     if chosen {
                         ui.painter().rect_filled(rect, CornerRadius::same(6), t.checked);
                     }
@@ -712,6 +726,8 @@ fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// An icon button that shows a state: drawn dim when `on` is false. Says whether it was tapped.
 fn toggle_button(ui: &mut Ui, t: &Tokens, icon: &str, hint: &str, on: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(TARGET), Sense::click());
+    // Named for what a tap does, which says the state too.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
     let response = response.on_hover_text(hint);
     if response.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(8), t.pressed);
@@ -1994,6 +2010,7 @@ fn copies_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
 /// A row of a sheet's list: an icon and a label, as wide as the sheet. Says whether it was tapped.
 fn row(ui: &mut Ui, t: &Tokens, icon: &str, label: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TARGET), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     if response.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect, CornerRadius::same(6), t.pressed);
     }
@@ -2457,8 +2474,8 @@ mod tests {
             assert_eq!((held.app.session.project.active_map, held.app.session.active_layout), (map, layout), "{name}");
             assert_eq!(sheet(&held.ctx), Sheet::Layers);
         }
-        // Over ModelBuilder, the map in view's own chip brings it back out.
-        run(&mut held.app, "ui.modelBuilder", json!({}));
+        // Over Model Designer, the map in view's own chip brings it back out.
+        run(&mut held.app, "ui.modelDesigner", json!({}));
         held.raise(Sheet::Layers, "Layers");
         let chip = held.find("Second").unwrap().center();
         held.touch(&[chip]);
@@ -2509,11 +2526,11 @@ mod tests {
         }
     }
 
-    /// ModelBuilder, left open in the desktop interface, has no tab here: its own button leaves it.
+    /// Model Designer, left open in the desktop interface, has no tab here: its own button leaves it.
     #[test]
-    fn model_builder_is_left_for_the_map_by_a_button_in_sight() {
+    fn model_designer_is_left_for_the_map_by_a_button_in_sight() {
         let mut held = Held::new();
-        run(&mut held.app, "ui.modelBuilder", json!({}));
+        run(&mut held.app, "ui.modelDesigner", json!({}));
         // A model on the canvas, never saved: every way back keeps it.
         held.app.mb.graph = serde_json::from_value(json!({"nodes": [{"id": "in", "kind": "input", "layer": "Cities"}]})).unwrap();
         held.frame(Vec::new());
@@ -2524,7 +2541,7 @@ mod tests {
         assert!(held.find("France").is_some());
         // Left open, its model is a view in the Layers sheet, which brings it back as it was.
         held.raise(Sheet::Layers, "Layers");
-        let chip = held.find("ModelBuilder: Model").unwrap().center();
+        let chip = held.find("Model Designer: Model").unwrap().center();
         held.touch(&[chip]);
         assert!(held.app.mb.shown());
         // With the sheet still up, Back to the map takes the first tap.
@@ -2534,7 +2551,7 @@ mod tests {
         assert!(!held.app.mb.shown(), "one tap goes back to the map");
         // Opened over a layout, it still goes back to the map.
         run(&mut held.app, "layout.new", json!({"name": "Sheet A"}));
-        run(&mut held.app, "ui.modelBuilder", json!({}));
+        run(&mut held.app, "ui.modelDesigner", json!({}));
         held.frame(Vec::new());
         let back = held.find("Back to the map").unwrap();
         held.touch(&[back.center()]);
@@ -2542,7 +2559,7 @@ mod tests {
         assert!(held.find("France").is_some());
         // The layout it was opened over is gone, and the chip still brings it back to stay.
         held.raise(Sheet::Layers, "Layers");
-        let chip = held.find("ModelBuilder: Model").unwrap().center();
+        let chip = held.find("Model Designer: Model").unwrap().center();
         held.touch(&[chip]);
         held.frame(Vec::new());
         held.frame(Vec::new());

@@ -29,15 +29,18 @@ pub fn commands() -> Vec<C> {
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table: adds a row, without geometry or template), "geometry": GeoJSON geometry (lon/lat; left out for a table), "attributes"?: {field: value}, "template"?: feature template}"#),
         C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection),
-        C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .when(super::design::need_editable_or_table)
-            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "value": any}"#),
-        C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).roles(&[]).effects(crate::policy::Effects::NONE)
+            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "value": any, "classStyle"?: bool (a layer text field: ensure the applied class has a Unique Values colour rule, in the same undoable transaction)}"#),
+        C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "name": string, "type": "long"|"double"|"text"|"boolean"|"date"|"datetime"}"#),
         C::new("edit.deleteField", "Delete Field", "Data › Data Design › Fields", delete_field).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused)}"#),
+        C::new("edit.fieldAlias", "Rename Column", "Attribute Table", field_alias).roles(&[]).effects(crate::policy::Effects::NONE)
+            .when(need_layer_or_table)
+            .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "alias"?: string|null (the column's display name, at most 255 characters; the field keeps its name; empty, null or left out shows the name again)}"#),
         C::new("edit.convertField", "Convert Field to Dates", "Attribute Table", convert_field).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "type": "date"|"datetime", "format"?: "iso" (default)|strftime numeric pattern|"excel1900"|"excel1904", "pivotYear"?: first year of the 100-year window for %y}"#),
@@ -989,6 +992,14 @@ fn numeric_loss(input: &Value, v: &Value, ty: FieldType) -> Option<CellLoss> {
 /// standalone table, as its field holds it ([`typed`]), saying what that lost. A table's first
 /// copy of shared rows runs on the desktop table worker ([`table_ahead`]).
 fn set_value(s: &mut Session, p: &Json) -> CmdResult {
+    let class_style = match p.get("classStyle") {
+        None => false,
+        Some(Json::Bool(on)) => *on,
+        Some(_) => return Err("classStyle must be true or false".into()),
+    };
+    if class_style && matches!(target(s, p)?, Target::Table(_)) {
+        return Err("automatic class styling requires a layer, not a standalone table".into());
+    }
     if let Some(result) = land_table_edit(s, p, "edit.setValue") {
         return result;
     }
@@ -1022,6 +1033,12 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
     let ty = l.dataset.fields.get(fi).map(|f| f.ty).ok_or("no field")?;
     let field = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no field")?;
     let layer = l.dataset.name.clone();
+    if class_style && ty != FieldType::Text {
+        return Err("automatic class styling requires a text field".into());
+    }
+    if class_style && let Some(name) = raw.as_str() {
+        rustgis_map::symbology::validate_class_name(name)?;
+    }
     let v = typed(raw, ty)?;
     // Keep the existing finite coercion, but say when it discards information.
     let loss = numeric_loss(&input, &v, ty);
@@ -1032,6 +1049,13 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
     let cell = f.attrs.get_mut(fi).ok_or("no such row")?;
     *cell = v;
     super::design::apply(s, id, vec![super::design::Change { before: Some(before), row: Some(row) }])?;
+    if class_style {
+        let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
+        let Value::Text(value) = l.dataset.value(row, fi) else { return Err("a class needs a non-empty text value".into()) };
+        let value = value.clone();
+        // The command transaction rolls back both the cell and styling if either refuses.
+        super::layer::ensure_unique_class(l, &field, &value)?;
+    }
     if let Some(key) = loss {
         notify_loss(s, key, &layer, field, row);
     }
@@ -1066,10 +1090,15 @@ fn typed(raw: Json, ty: FieldType) -> Result<Value, String> {
     })
 }
 
-/// Adds an empty field of a type: long, double, text, boolean, date or datetime. Table rows
-/// are filled on the desktop worker ([`table_ahead`]), with progress and Cancel.
+/// Adds an empty field of a type: long, double, text, boolean, date or datetime. Layer and
+/// table rows are filled on the desktop field-edit worker ([`table_ahead`]), with progress
+/// and Cancel between rows. The shared row storage's first copy cannot be interrupted.
 fn add_field(s: &mut Session, p: &Json) -> CmdResult {
-    if let Some(result) = land_table_edit(s, p, "edit.addField") {
+    let landed = match target(s, p)? {
+        Target::Layer(_) => land_layer_schema(s, p, "edit.addField"),
+        Target::Table(_) => land_table_edit(s, p, "edit.addField"),
+    };
+    if let Some(result) = landed {
         return result;
     }
     let t = write_target(s, p)?;
@@ -1090,17 +1119,10 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
     if ds.field_index(name).is_some() {
         return Err(format!("a field named '{name}' already exists"));
     }
-    let table = matches!(t, Target::Table(_));
     ds.fields.push(Field::new(name, ty));
-    if table {
-        rustgis_data::progress::begin(ds.features.len());
-    }
-    // A table's edit runs ahead on a worker, with progress and Cancel ([`table_ahead`]).
-    ds.features.try_add_columns(
-        1,
-        Value::Null,
-        || if table { rustgis_data::progress::step(1).map_err(|e| e.to_string()) } else { Ok(()) },
-    )?;
+    rustgis_data::progress::begin(ds.features.len());
+    // Shared rows are copied once, each at its new length, and Cancel is checked before each row.
+    ds.features.try_add_columns(1, Value::Null, || rustgis_data::progress::step(1).map_err(|e| e.to_string()))?;
     Ok(Json::Null)
 }
 
@@ -1118,7 +1140,7 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
 fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     // A prepared result has one concrete type: do not consume it while probing another type.
     let landed = match target(s, p)? {
-        Target::Layer(_) => land_layer_dates(s, p),
+        Target::Layer(_) => land_layer_schema(s, p, "edit.convertField"),
         Target::Table(_) => land_table_edit(s, p, "edit.convertField"),
     };
     if let Some(result) = landed {
@@ -1310,6 +1332,33 @@ fn to_dates(ds: &mut Dataset, fi: usize, ty: FieldType, reader: &rustgis_data::d
         f.ty = ty;
     }
     Ok(out)
+}
+
+/// The longest field alias `edit.fieldAlias` takes, in characters (GeoPackage's and the File
+/// Geodatabase's alias columns hold 255).
+const ALIAS_MAX: usize = 255;
+
+/// `edit.fieldAlias`: names the field's column for display (the attribute table's header, layout
+/// tables, search results) without renaming the field, so expressions, symbology, labels and the
+/// file keep reading it by its name. An empty alias, null, or the field's own name shows the name
+/// again. Only the field list changes, so a table's rows are never scanned and the edit runs on
+/// the frame for every caller.
+fn field_alias(s: &mut Session, p: &Json) -> CmdResult {
+    let t = target(s, p)?;
+    let fi = field_of(s, t, ps(p, "field").ok_or("field is required")?)?;
+    let alias = match p.get("alias") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(a)) => Some(a.trim()),
+        Some(_) => return Err("alias is text, or null to show the field's name".into()),
+    };
+    if let Some(a) = alias
+        && a.chars().count() > ALIAS_MAX
+    {
+        return Err(format!("an alias is at most {ALIAS_MAX} characters"));
+    }
+    let field = data_mut(s, t)?.fields.get_mut(fi).ok_or("no such field")?;
+    field.alias = alias.filter(|a| !a.is_empty() && *a != field.name).map(str::to_string);
+    Ok(json!({"field": field.name, "alias": field.alias}))
 }
 
 /// `edit.deleteField`: removes a field and the references to it (symbology and its expressions
@@ -1815,7 +1864,7 @@ pub(crate) const TABLE_EDITS: &[(&str, &str, fn(&mut Session, &Json) -> CmdResul
 ];
 
 /// The registered command and progress label for a table write. Layer invocations keep their
-/// existing path; the desktop uses this worker only when parameters name a standalone table.
+/// existing path except Add Field and date conversion, which also prepare loaded layer rows.
 pub fn table_edit_in_background(command: &str) -> Option<(&'static str, &'static str)> {
     TABLE_EDITS.iter().find(|(id, ..)| *id == command).map(|(id, name, _)| (*id, *name))
 }
@@ -1894,7 +1943,11 @@ pub(crate) fn script_table(
 /// shared row storage's first copy and one expression evaluation cannot be interrupted.
 pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option<super::reads::ReadWork>, String> {
     let Target::Table(i) = target(s, p)? else {
-        return if command == "edit.convertField" { layer_dates_ahead(s, p).map(Some) } else { Ok(None) };
+        return if matches!(command, "edit.convertField" | "edit.addField") {
+            layer_schema_ahead(s, command, p).map(Some)
+        } else {
+            Ok(None)
+        };
     };
     let &(_, name, handler) = TABLE_EDITS.iter().find(|(id, ..)| *id == command).ok_or("not a table edit")?;
     let table = s.project.tables.get(i).ok_or("no such table")?.clone();
@@ -1916,8 +1969,8 @@ pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option
     })))
 }
 
-/// A layer conversion installs only its rows and fields, after checking its identity and schema.
-struct LayerDates {
+/// A layer field edit installs only its rows and fields, after checking its identity and schema.
+struct LayerSchema {
     opened: u64,
     id: u32,
     instance: u64,
@@ -1927,19 +1980,22 @@ struct LayerDates {
 
 /// Captures shared rows only; the worker uses an isolated table session. Layer schema
 /// consumers are checked before capture and again at landing, without cloning edit archives.
-fn layer_dates_ahead(s: &Session, p: &Json) -> Result<super::reads::ReadWork, String> {
+fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::reads::ReadWork, String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no layer")?;
-    let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
-    let ty = match ps(p, "type").unwrap_or("").to_ascii_lowercase().as_str() {
-        "date" => FieldType::Date,
-        "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
-        _ => return Err("type must be date or datetime".into()),
-    };
-    check_layer_dates(s, id, fi, ty)?;
+    if command == "edit.convertField" {
+        let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
+        let ty = match ps(p, "type").unwrap_or("").to_ascii_lowercase().as_str() {
+            "date" => FieldType::Date,
+            "datetime" | "date-time" | "timestamp" => FieldType::DateTime,
+            _ => return Err("type must be date or datetime".into()),
+        };
+        check_layer_dates(s, id, fi, ty)?;
+    }
+    let &(command, name, handler) = TABLE_EDITS.iter().find(|(id, ..)| *id == command).ok_or("not a field edit")?;
     let (opened, instance, input) = (s.opened, layer.instance_id(), layer.dataset.clone());
     let (dataset, mut p) = (input.clone(), p.clone());
-    Ok(super::reads::ahead("Convert Field", "edit.convertField".into(), move || {
+    Ok(super::reads::ahead(name, command.into(), move || {
         let result = (|| {
             rustgis_data::progress::begin(0);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -1947,19 +2003,19 @@ fn layer_dates_ahead(s: &Session, p: &Json) -> Result<super::reads::ReadWork, St
             let table = copy.project.put_table(dataset);
             p.as_object_mut().ok_or("parameters must be an object")?.remove("layer");
             p["table"] = json!(table);
-            let answer = convert_field(&mut copy, &p)?;
+            let answer = handler(&mut copy, &p)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let output = copy.project.table(table).ok_or("no table")?.dataset.clone();
             Ok((output, answer, copy.notices))
         })();
-        LayerDates { opened, id, instance, input, result }
+        LayerSchema { opened, id, instance, input, result }
     }))
 }
 
 /// Rejects stale worker output and rechecks current design constraints before installing one
-/// conversion as one undo step. Changes to unrelated map properties remain in place.
-fn land_layer_dates(s: &mut Session, p: &Json) -> Option<CmdResult> {
-    let ahead = super::reads::take::<LayerDates>(s, "edit.convertField")?;
+/// field edit as one undo step. Changes to unrelated map properties remain in place.
+fn land_layer_schema(s: &mut Session, p: &Json, command: &str) -> Option<CmdResult> {
+    let ahead = super::reads::take::<LayerSchema>(s, command)?;
     Some((|| {
         let id = s.layer_id(p)?;
         let layer = s.map().layer(id).ok_or("no layer")?;
@@ -1969,12 +2025,19 @@ fn land_layer_dates(s: &mut Session, p: &Json) -> Option<CmdResult> {
             || layer.dataset.fields != ahead.input.fields
             || !layer.dataset.features.shares(&ahead.input.features)
         {
-            return Err("the layer changed while it was converted: run the conversion again".into());
+            return Err(if command == "edit.convertField" {
+                "the layer changed while it was converted: run the conversion again"
+            } else {
+                "the layer changed while its field was added: run Add Field again"
+            }
+            .into());
         }
         let (output, answer, notices) = ahead.result?;
-        let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
-        let ty = output.fields.get(fi).ok_or("no field")?.ty;
-        check_layer_dates(s, id, fi, ty)?;
+        if command == "edit.convertField" {
+            let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
+            let ty = output.fields.get(fi).ok_or("no field")?.ty;
+            check_layer_dates(s, id, fi, ty)?;
+        }
         let layer = s.map_mut().layer_mut(id).ok_or("no layer")?;
         (layer.dataset.fields, layer.dataset.features) = (output.fields, output.features);
         // Each with its code, as a table's edit lands.
@@ -2647,6 +2710,76 @@ mod tests {
                     assert!(said.iter().all(|n| !n.contains("deleted field")), "{case}");
                 }
             }
+        }
+    }
+
+    /// A column renamed by `edit.fieldAlias` shows its alias while the field keeps its name, on a
+    /// layer and a standalone table; an empty alias, null or the field's own name shows the name
+    /// again; Undo and Redo take it back and forth; it is saved with the project; and a bad call
+    /// changes nothing.
+    #[test]
+    fn a_renamed_column_keeps_its_field_name() {
+        for table in [false, true] {
+            let mut s = Session::new(crate::Project::default());
+            let fields =
+                vec![Field::new("pop", FieldType::Integer), Field::new("Name", FieldType::Text), Field::new("name", FieldType::Text)];
+            let mut ds = Dataset::new("towns", GeometryType::None, fields);
+            ds.push(None, vec![Value::Int(5), Value::Text("a".into()), Value::Text("b".into())]);
+            let target = if table { json!({"table": s.project.add_table(ds)}) } else { json!({"layer": s.map_mut().add_dataset(ds)}) };
+            let t = super::target(&s, &target).unwrap();
+            let with = |extra: Json| {
+                let mut p = target.clone();
+                for (k, v) in extra.as_object().unwrap() {
+                    p[k] = v.clone();
+                }
+                p
+            };
+            let shown = |s: &Session| -> Vec<String> { data(s, t).unwrap().fields.iter().map(|f| f.display().to_string()).collect() };
+            let names = |s: &Session| -> Vec<String> { data(s, t).unwrap().fields.iter().map(|f| f.name.clone()).collect() };
+
+            let answer = s.run("edit.fieldAlias", &with(json!({"field": "pop", "alias": "  Population  "}))).unwrap();
+            assert_eq!(answer, json!({"field": "pop", "alias": "Population"}), "table {table}");
+            assert_eq!(shown(&s), ["Population", "Name", "name"], "table {table}");
+            assert_eq!(names(&s), ["pop", "Name", "name"], "table {table}");
+
+            // Saved with the project, and read back.
+            let saved = crate::Project::from_json(&serde_json::to_string(&s.project).unwrap()).unwrap();
+            let reopened = match t {
+                Target::Layer(id) => saved.maps[0].layer(id).map(|l| l.dataset.fields[0].display().to_string()),
+                Target::Table(i) => saved.tables.get(i).map(|t| t.dataset.fields[0].display().to_string()),
+            };
+            assert_eq!(reopened.as_deref(), Some("Population"), "table {table}");
+
+            // Undo shows the name again; Redo the alias.
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(shown(&s), ["pop", "Name", "name"], "undo, table {table}");
+            s.run("edit.redo", &json!({})).unwrap();
+            assert_eq!(shown(&s), ["Population", "Name", "name"], "redo, table {table}");
+
+            // An empty alias, null, a missing alias or the field's own name clears it.
+            for clear in [json!({"alias": "   "}), json!({"alias": null}), json!({}), json!({"alias": "pop"})] {
+                s.run("edit.fieldAlias", &with(json!({"field": "pop", "alias": "Population"}))).unwrap();
+                let mut p = with(clear.clone());
+                p["field"] = json!("pop");
+                s.run("edit.fieldAlias", &p).unwrap();
+                assert_eq!(data(&s, t).unwrap().fields[0].alias, None, "{clear}, table {table}");
+            }
+
+            // The exact case twin is renamed; one matching neither exactly, an unknown field, an
+            // alias that isn't text or one too long are refused, changing nothing.
+            s.run("edit.fieldAlias", &with(json!({"field": "name", "alias": "Second"}))).unwrap();
+            assert_eq!(shown(&s), ["pop", "Name", "Second"], "twin, table {table}");
+            for bad in [
+                json!({"field": "NAME", "alias": "X"}),
+                json!({"field": "nothing", "alias": "X"}),
+                json!({"field": "pop", "alias": 5}),
+                json!({"field": "pop", "alias": "x".repeat(ALIAS_MAX + 1)}),
+                json!({"alias": "X"}),
+            ] {
+                assert!(s.run("edit.fieldAlias", &with(bad.clone())).is_err(), "{bad}, table {table}");
+                assert_eq!(shown(&s), ["pop", "Name", "Second"], "{bad}, table {table}");
+            }
+            s.run("edit.fieldAlias", &with(json!({"field": "pop", "alias": "é".repeat(ALIAS_MAX)}))).unwrap();
         }
     }
 

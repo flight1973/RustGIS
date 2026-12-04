@@ -55,6 +55,17 @@ pub const PUBLICATION_STYLES: &[(&str, &str)] = &[
     ("edge", "Edge"),
 ];
 
+/// The mosaic style, which `"style"` takes with a list of `"panels"`: not in [`PUBLICATION_STYLES`],
+/// which lists the styles that need no more than their name (the one-click menu makes those), and
+/// listed by the layout wizard, which asks for the panels.
+pub const PUBLICATION_MOSAIC: (&str, &str) = ("mosaic", "Mosaic");
+
+/// The most panels a mosaic takes: past six, A4's cells are too small to read.
+pub const PUBLICATION_MAX_PANELS: usize = 6;
+
+/// The most characters a mosaic panel's label takes.
+pub const PUBLICATION_MAX_PANEL_LABEL: usize = 80;
+
 /// The credit line `layout.publication` writes when `"author"` isn't given (`{date}` is filled
 /// with today's date when the layout is drawn).
 pub const PUBLICATION_DEFAULT_CREDIT: &str = "Made with RustGIS · {date}";
@@ -118,6 +129,10 @@ pub(in crate::cmd::layout) enum Style {
     /// the title over it, up to three headline figures under it, the footer unboxed under a thin
     /// rule.
     Edge,
+    /// A classic sheet whose map area holds a key map and detail frames numbered on it (#3513).
+    /// Not in [`PUBLICATION_STYLES`], which lists the styles that need no more than their name (see [`PUBLICATION_MOSAIC`]):
+    /// this one takes `"panels"`.
+    Mosaic,
 }
 
 impl Style {
@@ -130,6 +145,7 @@ impl Style {
             "modular" => Some(Style::Modular),
             "poster" => Some(Style::Poster),
             "edge" => Some(Style::Edge),
+            "mosaic" => Some(Style::Mosaic),
             _ => None,
         }
     }
@@ -143,6 +159,7 @@ impl Style {
             Style::Modular => "modular",
             Style::Poster => "poster",
             Style::Edge => "edge",
+            Style::Mosaic => "mosaic",
         }
     }
 
@@ -150,7 +167,7 @@ impl Style {
     /// edge sheet's brick red, the same on a light paper and on a dark one.
     pub(in crate::cmd::layout) fn accent(self) -> Rgba {
         match self {
-            Style::Classic => Rgba::rgb(0x2B, 0x26, 0x20),
+            Style::Classic | Style::Mosaic => Rgba::rgb(0x2B, 0x26, 0x20),
             Style::Banner => Rgba::rgb(0x4A, 0x34, 0x26),
             Style::Panel => Rgba::rgb(0x2E, 0x5E, 0x3A),
             Style::Editorial => Rgba::rgb(0x1F, 0x2D, 0x4D),
