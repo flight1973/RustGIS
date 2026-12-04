@@ -378,6 +378,7 @@ impl Sources {
     /// Returns the number of stored rows whose unsupported details were replaced by this session.
     pub fn merge(&mut self, mut stored: Sources) -> usize {
         let mut reported = BTreeMap::new();
+        let replaced_before = self.replaced_details;
         // Stored sources that no longer fit (a change before the first read filled the list) are
         // kept as rows, so they are said and written back.
         let mut over = Vec::new();
@@ -413,6 +414,8 @@ impl Sources {
             self.kept.rows.entry(list).or_default().push(row);
         }
         // A readable row kept past a limit for a source that is listed gives it its fields.
+        let replaced = reported.len();
+        self.reported_details.extend(reported);
         for list in LISTS {
             if self.kept.rows.contains_key(list) {
                 let ids: Vec<_> = self.list(list).iter().map(|s| identity(&s.kind, &s.address)).collect();
@@ -424,9 +427,7 @@ impl Sources {
         self.recheck_fields();
         self.generation += 1;
         self.rebases += 1;
-        let replaced = reported.len();
-        self.reported_details.extend(reported);
-        replaced
+        replaced + self.replaced_details.saturating_sub(replaced_before)
     }
 
     /// Lays this session's changes over the sources kept with the preferences as they are now,
@@ -467,8 +468,8 @@ impl Sources {
         // went with the old details), never the stored row's again; one the stored lists lack
         // is written with what this session keeps for it.
         next.replaced_details = self.replaced_details;
-        let mut reported = BTreeSet::new();
-        let mut carry = |next: &mut Sources, key: &(&'static str, String, String), stored_had: bool| {
+        next.reported_details.clone_from(&self.reported_details);
+        let carry = |next: &mut Sources, key: &(&'static str, String, String), stored_had: bool| {
             let own_details = self.details_changed.contains(key);
             if !stored_had {
                 match self.kept.fields.get(key) {
@@ -485,7 +486,6 @@ impl Sources {
                 if let Some(removed) = removed
                     && Some(&removed) != ours
                     && self.reported_details.get(key) != Some(&removed)
-                    && reported.insert(key.clone())
                 {
                     next.replaced_details += 1;
                 }
@@ -494,7 +494,6 @@ impl Sources {
         for list in LISTS {
             let cap = if list == "recent" { MAX_RECENT } else { MAX_KEPT };
             let mut ours: Vec<Source> = self.list(list).iter().filter(|s| self.touched.contains(&key_of(list, s))).cloned().collect();
-            let mut had = Vec::with_capacity(ours.len());
             for source in &mut ours {
                 let key = key_of(list, source);
                 let stored = next.list(list).iter().find(|r| same(r, source));
@@ -505,8 +504,8 @@ impl Sources {
                 {
                     source.extra = stored.extra.clone();
                 }
-                had.push(stored.is_some());
-                carry(&mut next, &key, had.last().copied().unwrap_or(false));
+                let stored_had = stored.is_some();
+                carry(&mut next, &key, stored_had);
             }
             if list == "recent" {
                 next.recent.retain(|r| !ours.iter().any(|o| same(o, r)));
@@ -558,12 +557,6 @@ impl Sources {
             for id in ids {
                 next.adopt(list, &id);
             }
-            // Adopting a stored row past the limit mustn't bring back details this session replaced.
-            for (source, stored_had) in ours.iter().zip(had) {
-                if next.list(list).iter().any(|s| same(s, source)) {
-                    carry(&mut next, &key_of(list, source), stored_had);
-                }
-            }
         }
         next.kept.fields.retain(|_, f| !f.is_empty());
         // A source this session lists keeps its address as this session has it: reading what is
@@ -583,6 +576,7 @@ impl Sources {
         next.touched.clear();
         next.removed.clear();
         next.details_changed.clear();
+        next.reported_details.clear();
         next.generation = self.generation + 1;
         next.rebases = self.rebases + 1;
         *self = next;
@@ -653,25 +647,30 @@ impl Sources {
             let ours = row_identity(r).as_ref() == Some(id);
             if ours && let Ok(row) = serde_json::from_value::<Row>(r.clone()) {
                 // Its details this version doesn't use go along too, unless the row holds a secret.
-                let newer = match clean(row.source.clone()) {
-                    Ok(cleaned) if !holds_secret(r) && listed_extra.as_ref() == Some(&cleaned.extra) => {
-                        left_out(&row.source.extra, &cleaned.extra)
+                let (newer, same_details) = match clean(row.source.clone()) {
+                    Ok(cleaned) if !holds_secret(r) => {
+                        (left_out(&row.source.extra, &cleaned.extra), listed_extra.as_ref() == Some(&cleaned.extra))
                     }
-                    _ => None,
+                    _ => (None, false),
                 };
-                taken.push((row.other, newer));
+                taken.push((row.other, newer, same_details));
             }
             !ours
         });
         self.kept.over = self.kept.over.saturating_sub(taken.len());
         let key = (list, id.0.clone(), id.1.clone());
-        for (other, newer) in taken {
+        for (other, newer, same_details) in taken {
             let fields = self.kept.fields.entry(key.clone()).or_default();
             for (k, v) in other {
                 fields.entry(k).or_insert(v);
             }
             if let Some(newer) = newer {
-                self.kept.extra.entry(key.clone()).or_insert(newer);
+                if same_details {
+                    self.kept.extra.entry(key.clone()).or_insert(newer);
+                } else if self.reported_details.get(&key) != Some(&newer) {
+                    self.replaced_details += 1;
+                    self.reported_details.insert(key.clone(), newer);
+                }
             }
         }
         self.kept.fields.retain(|_, f| !f.is_empty());

@@ -2884,11 +2884,45 @@ fn replaced_source_details_report_one_coded_loss() {
             app.session.notices_since(0).iter().filter(|notice| notice.loss() == Some(LossCode::DroppedSourceDetails)).collect();
         assert_eq!(losses.len(), expected, "load_first={load_first} kind={kind} fresh={}: {losses:?}", update.is_some());
         for loss in losses {
-            assert!(loss.text.contains("1 saved data sources"), "{loss:?}");
+            assert!(loss.text.contains("1 saved data source because"), "{loss:?}");
         }
         let saved: serde_json::Value = serde_json::from_str(&store.lock().unwrap()["data_sources"]).unwrap();
         assert_eq!(saved["saved"][0]["extra"]["type"], kind);
         assert_eq!(saved["saved"][0]["extra"]["layers"].is_array(), kind == "wms");
+    }
+}
+
+#[test]
+fn adopting_recent_source_details_reports_only_discarded_details() {
+    use rustgis_engine::data::loss::LossCode;
+    use rustgis_engine::sources::{MAX_RECENT, Source};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let mut rows: Vec<_> = (0..MAX_RECENT).map(|i| json!({"kind": "file", "name": "", "address": format!("/{i}.csv")})).collect();
+    let address = "https://h/wms";
+    rows.push(json!({"kind": "service", "name": "Service", "address": address, "extra": {"type": "wms", "layers": ["roads"]}}));
+    let stored = json!({"recent": rows}).to_string();
+    for (concurrent, kind, expected) in [(false, "wmts", 1), (false, "wms", 0), (true, "wmts", 1), (true, "wms", 0)] {
+        let initial = if concurrent { "{}".to_string() } else { stored.clone() };
+        let store: PrefStore = Arc::new(Mutex::new(HashMap::from([("data_sources".to_string(), initial)])));
+        let mut app = window_over(&store, &PrefOutcomes::default());
+        app.run("sources.list", json!({})).unwrap();
+        if concurrent {
+            store.lock().unwrap().insert("data_sources".into(), stored.clone());
+        }
+        app.session.note_source(Source {
+            kind: "service".into(),
+            name: "Service".into(),
+            address: address.into(),
+            extra: json!({"type": kind}),
+        });
+        app.run("sources.list", json!({})).unwrap();
+        let count = app.session.notices_since(0).iter().filter(|notice| notice.loss() == Some(LossCode::DroppedSourceDetails)).count();
+        assert_eq!(count, expected, "{kind} concurrent={concurrent}");
+        let saved: serde_json::Value = serde_json::from_str(&store.lock().unwrap()["data_sources"]).unwrap();
+        assert_eq!(saved["recent"][0]["extra"]["type"], kind);
+        assert_eq!(saved["recent"][0]["extra"]["layers"].is_array(), kind == "wms");
     }
 }
 

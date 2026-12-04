@@ -3719,7 +3719,11 @@ impl Session {
             self.notify_loss(
                 rustgis_data::loss::LossCode::DroppedSourceDetails,
                 notice_text::NoticeText::format(
-                    "Unsupported details were removed from {count} saved data sources because this session replaced their configuration.",
+                    if count == 1 {
+                        "Unsupported details were removed from 1 saved data source because this session replaced its configuration."
+                    } else {
+                        "Unsupported details were removed from {count} saved data sources because this session replaced their configuration."
+                    },
                     [("count", count.to_string().into())],
                 ),
             );
