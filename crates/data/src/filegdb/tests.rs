@@ -1153,7 +1153,7 @@ fn filegdb_temporal_fields_keep_days_offsets_and_null_notices() {
         if rounded {
             assert_eq!(
                 notices[0].as_str(),
-                "1 date-time was rounded to the microsecond, as more digits than that aren't kept, in 'moment'"
+                "dates: 1 date-time was rounded to the microsecond, as more digits than that aren't kept, in 'moment'"
             );
             assert_eq!(notices[0].loss, Some(crate::loss::LossCode::ChangedRounded));
         }

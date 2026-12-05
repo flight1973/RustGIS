@@ -1960,7 +1960,7 @@ mod tests {
         for extra in [format!("/LGIDict [{lgi}]"), format!("/LGIDict {lgi}")] {
             let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &extra), None, true).unwrap();
             assert!(!r.georeferenced, "{extra}");
-            assert_eq!(r.lost, ["its coordinates are in a form RustGIS doesn't read (OGC /LGIDict): it opens without coordinates"]);
+            assert_eq!(r.lost.texts().collect::<Vec<_>>(), ["its coordinates are in a form RustGIS doesn't read (OGC /LGIDict): it opens without coordinates"]);
             assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedPlacement));
             // Opened as a scan, nothing is said.
             let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &extra), None, false).unwrap();

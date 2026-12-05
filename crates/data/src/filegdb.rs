@@ -407,6 +407,10 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
     let geometry_at = table.fields.iter().position(|f| f.kind == Kind::Geometry);
     let mut left_out: Vec<(String, String)> = Vec::new();
     for (i, f) in table.fields.iter().enumerate() {
+        // What of the names and aliases couldn't be read is said, kept or not (not the geometry field's).
+        if Some(i) != geometry_at {
+            unreadable += f.name_unreadable + f.alias_unreadable;
+        }
         let ty = match f.kind {
             Kind::Geometry if Some(i) == geometry_at => continue,
             // A raster field is never read here (`Table::parse` refuses the table), but a kind that
@@ -430,8 +434,6 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
             Kind::Text | Kind::Xml | Kind::Guid | Kind::GlobalId | Kind::TimeOnly => FieldType::Text,
         };
         let alias = (!f.alias.is_empty() && f.alias != f.name).then(|| f.alias.clone());
-        // What of the names and aliases couldn't be read is said, kept or not (not the geometry field's).
-        unreadable += f.name_unreadable + f.alias_unreadable;
         fields.push(Field { name: f.name.clone(), ty, alias });
         columns.push(i);
     }
@@ -549,7 +551,7 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
         report.messages.push(encoding(name, "its text values", bad_text));
     }
     report.rounded_dates = crate::source::rounded_serials_note(&ds.fields, &rounded_dates);
-    report.messages.extend(report.rounded_dates.clone());
+    report.messages.extend(report.rounded_dates.clone().map(|n| n.prefixed(name)));
     report.unread_dates = crate::source::unread_dates_note(&ds.fields, &unread_dates);
     report.messages.extend(report.unread_dates.clone().map(|n| n.prefixed(name)));
     if curves > 0 {
@@ -572,8 +574,9 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
         report.messages.extend(dropped);
     }
     if patches {
-        let how = crate::loss::Note::from(
-            "3D multipatches are drawn as their footprints, with their lowest and highest Z in z_min and z_max, and the difference in height",
+        let how = crate::loss::Note::loss(
+            crate::loss::LossCode::ApproximatedMultipatch,
+            "3D multipatches are drawn as their footprints, with their lowest and highest Z in z_min and z_max, and the difference in height".to_string(),
         );
         sharing.push(how.clone());
         report.messages.push(how);
