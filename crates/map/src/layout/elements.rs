@@ -65,7 +65,7 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
         /// An installed family for the `N`, as a text's `font_name`.
-        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "de_element_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
         /// The halo behind the `N` (#3645); left out until one is set, so layouts saved before
         /// keep their bytes.
@@ -120,7 +120,7 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
         /// An installed family for them, as a text's `font_name`.
-        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "de_element_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
         /// The halo behind the numbers and unit (#3633); left out until one is set, so layouts
         /// saved before keep their bytes.
@@ -218,12 +218,16 @@ pub enum ElementKind {
         patch_width: f64,
         #[serde(default = "legend_patch_height", skip_serializing_if = "is_legend_patch_height")]
         patch_height: f64,
+        /// The shape of its area patches (#3835); left out as a rectangle, so layouts saved before
+        /// keep their bytes.
+        #[serde(default, skip_serializing_if = "LegendPatchShape::is_rectangle")]
+        patch_shape: LegendPatchShape,
         /// The family of all its texts (#3639), as a text's `font`; left out when sans, so layouts
         /// saved before keep their bytes.
         #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
         /// An installed family for them, as a text's `font_name`.
-        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "de_element_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
         /// The weight and colour of each level of its texts (#3676); left out until one is set, so
         /// layouts saved before keep their bytes.
@@ -295,7 +299,7 @@ pub enum ElementKind {
         /// An installed font family, by the name the font gives it ("Garamond", #762): drawn in
         /// it where it is installed, else in `font`. Left out when none; kept as a label's font is
         /// (trimmed, bounded, none when not a name).
-        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "de_element_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
         /// Turned about the centre of its box, in degrees clockwise as a frame's `bearing` is
         /// (90 reads top to bottom, -90 bottom to top), -180 to 180 ([`rotation()`]); the element's
@@ -799,6 +803,12 @@ impl ElementKind {
             if !is_legend_patch_width(patch_width) || !is_legend_patch_height(patch_height))
     }
 
+    /// Whether this is a legend whose area patches aren't rectangles: what a layout file needs a
+    /// newer reader for (#3835).
+    pub fn legend_patch_shape_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { patch_shape, .. } if !patch_shape.is_rectangle())
+    }
+
     /// Whether this is a legend with a subtitle: what a layout file needs a newer reader for.
     pub fn legend_subtitle_features(&self) -> bool {
         matches!(self, ElementKind::Legend { subtitle, .. } if !subtitle.is_empty())
@@ -886,6 +896,12 @@ impl ElementKind {
     /// draws its map and the paper behind it itself.
     pub fn takes_background(&self) -> bool {
         !matches!(self, ElementKind::MapFrame { .. })
+    }
+
+    /// Whether an element of this kind turns about its centre: all but a map frame, which has its
+    /// map's bearing, and a line, which has its angle.
+    pub fn takes_rotation(&self) -> bool {
+        !matches!(self, ElementKind::MapFrame { .. } | ElementKind::Line { .. })
     }
 
     /// Whether an element of this kind takes an ink (#2257): a legend, colorbar, table, chart or
@@ -1046,8 +1062,15 @@ impl ElementKind {
             | ElementKind::ScaleBar { halo, .. }
             | ElementKind::NorthArrow { halo, .. }
             | ElementKind::Legend { halo, .. } => Some(halo),
+            ElementKind::MapFrame { grid: Some(g), .. } => Some(&mut g.halo),
             _ => None,
         }
+    }
+
+    /// Whether this is a frame whose grid's halo isn't [`GRID_HALO`]: an older reader would
+    /// draw its usual white border and save it again without.
+    pub fn grid_uses_halo(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it

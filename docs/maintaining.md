@@ -137,7 +137,12 @@ saved step, where `false`, `null` and an amount of 0 are none),
 over `generalize` metres, left out at 0, or set by a saved step's `"generalize"` on a Shaded
 Relief, where 0 and `null` are none, or held by a style, layer, map or project a saved step gives
 inline),
-`blank-paper` (a blank basemap's paper colour) and
+`raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
+older reader doesn't have; presets themselves are preferences, and a project holds only the values
+applied),
+`shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
+set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
+`blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
 command notebook cells and replayable history using Export Table sort or limit options.
@@ -196,10 +201,16 @@ Projects, map files and layer files with a window of a Zarr variable that follow
 reader refuses them instead of reading the whole map at each step. A saved `layer.addZarr` command
 with both needs nothing: an older RustGIS refuses it when it runs.
 
-Projects, map files and layer files with a label class curved along a guide line layer
-(`labels.placement` with a `guide`) require `label-guide`, so an older reader refuses them instead
-of placing those labels as without it and saving them again without the guide. A saved
-`labels.placement` command with a guide needs nothing: an older RustGIS refuses the key when it runs.
+Projects, map files and layer files with the rows of a box of a GRIB record (`layer.addUrl` with
+`"bytes"` and `"bbox"`, #3055) require `grib-rows-source`: the layer keeps the record's address,
+range and box beside the box's cells, and an older reader refuses it instead of saving it again
+without them.
+
+Projects, map files, layer files and saved styles with a label class curved along a guide line
+layer (`labels.placement` with a `guide`) require `label-guide`, so an older reader refuses them
+instead of placing those labels as without it and saving them again without the guide. So does a
+saved `style.add` step whose inline text or data holds such a style. A saved `labels.placement`
+command with a guide needs nothing: an older RustGIS refuses the key when it runs.
 
 Projects, map files and layer files with a label class weighing other than 5 (`labels.placement`
 with a `weight`) require `label-weight`, so an older reader refuses them instead of placing their
@@ -221,6 +232,10 @@ or run the step without it.
 A label class removing duplicates (`labels.placement` with a `removeDuplicates` distance) requires
 `label-duplicates`, in a layer, a saved style or a saved `labels.placement` step: an older reader
 would place and save every label, or run the step without it.
+
+A label class stacking (`labels.placement` with `"stack": true`) requires `label-stack`, in a layer,
+a saved style or a saved `labels.placement` step: an older reader would keep its labels on one line
+and save the layer again without the setting, or run the step without it.
 
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
@@ -387,6 +402,17 @@ Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 saving it again without (#3722). Saved commands require it as for a scale bar's halo, and a saved
 `layout.update` doesn't, for the reason given for a north arrow's font.
 
+Projects with a layout element other than a text turned (`rotation` on the element) require
+`layout-element-rotation`, so an older reader refuses them instead of drawing it upright and
+saving it again without. Saved commands require it as for a scale bar's halo, and a saved
+`layout.update` doesn't, for the reason given for a north arrow's font.
+
+Projects with a map frame whose grid's halo isn't the usual one (`halo` on a grid, written only
+then) require `layout-grid-halo`, so an older reader refuses them instead of drawing the usual
+white border and saving the grid again without. A saved `layout.addElement` for a grid, and a
+saved `layout.update` or `layout.publication` with a `"grid"` object, require it when they give
+`halo`, `haloColor` or `haloWidth`.
+
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
 sans-serif and saving the bar again without (#3468). Saved `layout.addElement` commands for a scale
@@ -456,6 +482,13 @@ default and saving the legend again without the size (#3559). Saved `layout.addE
 require it too; `null` and the defaults need nothing. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose area patches aren't rectangles (`patch_shape` on a legend element)
+require `layout-legend-patch-shape`, so an older reader refuses them instead of drawing rectangles
+and saving the legend again without the shape (#3835). Saved `layout.addElement` and
+`layout.update` commands whose `patchShape` is `rounded` or `circle` require it too; `rectangle`
+and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
+legend requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend whose title, layer names or class labels have a weight or a colour of their
 own (`styles` on a legend element) require `layout-legend-level-style`, so an older reader refuses
