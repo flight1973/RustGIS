@@ -1,11 +1,15 @@
 use super::*;
 
 mod colorbar_labels;
+mod element_rotation;
+mod grid_halo;
 mod legend_breaks;
+mod legend_flush;
 mod legend_font;
 mod legend_halo;
 mod legend_levels;
 mod legend_patch;
+mod legend_patch_shape;
 mod legend_row;
 mod scale_bar_labels;
 mod statistic_passes;
@@ -1116,6 +1120,7 @@ fn layout_text_clipping_uses_ink_and_visibility() {
             sizes: Default::default(),
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
@@ -1180,6 +1185,7 @@ fn legend_page(url: &str) -> (Layout, Vec<Map>) {
             sizes: Default::default(),
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
@@ -1302,6 +1308,7 @@ fn an_svg_export_gives_up_on_held_legends_at_one_deadline() {
             sizes: Default::default(),
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
@@ -2185,7 +2192,7 @@ fn a_legends_rows_go_into_columns() {
 
 /// The widest class label of `rows`, in points.
 fn widest_label(rows: &[LegendRow]) -> f32 {
-    rows.iter().map(|row| row.width(0.0, 1.0, row.text_width(1.0, Look::default())) - 12.0).fold(0.0, f32::max)
+    rows.iter().map(|row| row.width(0.0, 1.0, row.text_width(1.0, Look::default()), false) - 12.0).fold(0.0, f32::max)
 }
 
 /// A point layer in Unique Values, for a legend's rows.
@@ -2654,6 +2661,7 @@ fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (t
             sizes: Default::default(),
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
@@ -3424,6 +3432,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         z_factor: 1.0,
         shadow,
         sky: 0.0,
+        texture: 0.0,
         fill: 0.0,
         rock: None,
         ambient: None,
@@ -3555,6 +3564,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             z_factor: 1.0,
             shadow: 1.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3633,6 +3643,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             z_factor: 12.0,
             shadow: 1.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3693,6 +3704,7 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3732,6 +3744,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -5625,6 +5638,7 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
             columns: 1,
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
             one_row: false,
             column_breaks: Default::default(),
             layer_order: Default::default(),
@@ -5697,6 +5711,7 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
             columns: 1,
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
             one_row: false,
             column_breaks: Default::default(),
             layer_order: Default::default(),
@@ -5768,6 +5783,7 @@ fn a_transparent_legends_title_is_not_lost_text() {
             columns: 1,
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
             one_row: false,
             column_breaks: Default::default(),
             layer_order: Default::default(),
@@ -6790,6 +6806,149 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
             assert_eq!(a.pixel(x, y), b.pixel(x, y), "({x}, {y})");
         }
     }
+}
+
+/// A frame's map label that would fall under one of its grid's labels is left out, and the grid's
+/// label is drawn whole (#3359); a label clear of them, or on a frame with no grid, is drawn.
+#[test]
+fn a_map_label_under_a_grid_label_is_left_out() {
+    use rustgis_map::layout::Grid;
+    let (fw, fh, ppp) = (80.0 * PT_PER_MM, 80.0 * PT_PER_MM, 2.0);
+    let map = Map::new("m");
+    let view =
+        View { width: fw, height: fh, pixels_per_point: ppp, camera: frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 0.0), sky: false };
+    let white = || {
+        let mut pm = Pixmap::new((fw * ppp) as u32, (fh * ppp) as u32).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        pm
+    };
+    let grid = Grid { step: 30.0, color: Rgba::new(0, 0, 0, 0), ..Grid::default() };
+    let mut scratch = Canvas::from_pixmap(white());
+    let boxes = draw_grid(&mut scratch, &map, &view, &grid, false);
+    let (_, [x0, y0, x1, y1]) = *boxes.iter().find(|(e, _)| *e == Edge::Bottom).unwrap();
+    let label = |text: &str, x: f32, y: f32| crate::PlacedLabel {
+        text: text.into(),
+        x,
+        y,
+        size: 10.0,
+        color: Rgba::rgb(0, 0, 0),
+        halo: None,
+        halo_width: None,
+        bold: false,
+        icon: None,
+        align: 0.0,
+        framed: false,
+        italic: false,
+        spacing: 0.0,
+        font: None,
+        line_align: rustgis_map::layout::TextAlign::Left,
+        angle: None,
+        collide: Default::default(),
+        glyphs: Vec::new(),
+        background: None,
+    };
+    let finished_with =
+        |labels: Vec<crate::PlacedLabel>, unplaced: Vec<crate::PlacedLabel>, layers: crate::LabelLayers, grid: Option<&Grid>| {
+            let img = crate::Rendered {
+                pixmap: white(),
+                labels,
+                unplaced,
+                attribution: Vec::new(),
+                tiles_pending: false,
+                data_pending: false,
+                tile_errors: Vec::new(),
+                absent: Vec::new(),
+                partial: Vec::new(),
+                pending_in_place: Vec::new(),
+                recorded: None,
+                label_layers: layers,
+            };
+            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None).0.into_pixmap()
+        };
+    let finished = |labels, unplaced, grid: Option<&Grid>| finished_with(labels, unplaced, Default::default(), grid);
+    let over = label("Trinidad and Tobago", (x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let clear = label("Trinidad and Tobago", fw as f32 / 2.0, fh as f32 / 2.0);
+    let bare = finished(Vec::new(), Vec::new(), Some(&grid));
+    // (Compared as a bool: a failed `assert_eq!` would print both pictures.)
+    assert!(finished(vec![over.clone()], Vec::new(), Some(&grid)).data() == bare.data(), "the label under a grid label is left out");
+    assert_ne!(finished(vec![clear], Vec::new(), Some(&grid)).data(), bare.data(), "a label clear of the grid's labels is drawn");
+    assert_ne!(
+        finished(vec![over.clone()], Vec::new(), None).data(),
+        finished(Vec::new(), Vec::new(), None).data(),
+        "with no grid, it is drawn"
+    );
+    // Graphics text (the labels placed first, before the map's own) is always drawn, over a grid label too.
+    let fixed = crate::LabelLayers { fixed: 1, ..Default::default() };
+    assert!(
+        finished_with(vec![over.clone()], Vec::new(), fixed, Some(&grid)).data() != bare.data(),
+        "a text graphic under a grid label is drawn"
+    );
+    // A label with an icon whose text isn't optional stays whole (its icon is in the map already);
+    // when its text is optional, the text is left out and the icon stays.
+    let icon = crate::PlacedIcon {
+        image: std::sync::Arc::new(Pixmap::new(1, 1).unwrap()),
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+        angle: None,
+        alpha: 1.0,
+    };
+    let mut pair = over.clone();
+    pair.icon = Some(icon);
+    assert!(finished(vec![pair.clone()], Vec::new(), Some(&grid)).data() != bare.data(), "a text its icon needs is drawn");
+    pair.collide.text_optional = true;
+    assert!(finished(vec![pair], Vec::new(), Some(&grid)).data() == bare.data(), "an optional text is left out");
+    // The red preview of a label that found no room is left out too.
+    assert!(finished(Vec::new(), vec![over], Some(&grid)).data() == bare.data(), "a preview under a grid label is left out");
+    // A label with no clearance whose box starts a third of the grid label's halo past its letters
+    // (the halo is drawn 0.09 of the text's pixels, one at least, round them) is under the halo.
+    let label_px = GRID_LABEL_PT as f32 * 1.33 * ppp as f32;
+    let halo = (label_px * 0.09).max(1.0) / ppp as f32;
+    let letters = text::measure(&grid_label(&grid, 0.0, true, 30.0), label_px / 1.33, false) / ppp as f32;
+    // The 0° label, the shortest on the bottom edge: its middle is the same with or without its halo.
+    let zero = boxes.iter().filter(|(e, _)| *e == Edge::Bottom).map(|(_, b)| *b).min_by(|a, b| (a[2] - a[0]).total_cmp(&(b[2] - b[0])));
+    let zero = zero.unwrap();
+    let mut beside = label("i", 0.0, (y0 + y1) / 2.0);
+    // (A label class's clearance, 2 points by default, can be none.)
+    beside.collide.text_padding = 0.0;
+    beside.x = (zero[0] + zero[2]) / 2.0 + letters / 2.0 + halo / 3.0 + crate::text::label_width(&beside) / 2.0;
+    assert!(finished(vec![beside], Vec::new(), Some(&grid)).data() == bare.data(), "a label under the grid label's halo is left out");
+}
+
+/// A tilted frame keeps its text graphics too: they go through the tilted placement, and are drawn
+/// over a grid label all the same (#3359).
+#[test]
+fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
+    use rustgis_data::Value;
+    use rustgis_map::layout::Grid;
+    let (fw, fh, ppp) = (80.0 * PT_PER_MM, 80.0 * PT_PER_MM, 2.0);
+    let map = Map::new("m");
+    let view =
+        View { width: fw, height: fh, pixels_per_point: ppp, camera: frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 30.0), sky: false };
+    let grid = Grid { step: 30.0, color: Rgba::new(0, 0, 0, 0), ..Grid::default() };
+    let mut scratch = Canvas::from_pixmap(Pixmap::new((fw * ppp) as u32, (fh * ppp) as u32).unwrap());
+    let boxes = draw_grid(&mut scratch, &map, &view, &grid, false);
+    let (_, [x0, y0, x1, y1]) = *boxes.iter().find(|(e, _)| *e == Edge::Bottom).unwrap();
+    // The map point under the middle of that grid label, in the tilted view.
+    let at =
+        rustgis_geom::merc_to_lonlat(view.camera.to_map(f64::from((x0 + x1) / 2.0), f64::from((y0 + y1) / 2.0), view.width, view.height));
+    let drawn = |text: bool| {
+        let mut m = Map::new("m");
+        if text {
+            let id = m.add_graphics("Graphics");
+            if let Some(l) = m.layer_mut(id) {
+                l.dataset.push(
+                    Some(rustgis_data::Geometry::Point(at)),
+                    vec![Value::Text("text".into()), Value::Text("Trinidad and Tobago".into())],
+                );
+            }
+        }
+        let over = FrameOver { grid: Some((&grid, false)), sections: &[], shape: None };
+        let canvas = frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &Env::default()).unwrap().unwrap();
+        canvas.pixmap().clone()
+    };
+    assert!(drawn(true).data() != drawn(false).data(), "a text graphic under a grid label of a tilted frame is drawn");
 }
 
 /// The pixels of a `w` × `h` point frame its credit darkens once finished in `shape`, and
@@ -9103,7 +9262,7 @@ fn a_legends_text_size_scales_its_rows_but_not_its_point_symbols() {
     // A thin one stays within its row and keeps the plain swatch it always had.
     let thin = rustgis_map::Symbol { stroke_width: 1.0, ..wide };
     let row = (0.0, 0.0, LEGEND_SWATCH, LEGEND_ROW);
-    let b = swatch_ink(row, GeometryType::Polyline, (&thin, &[], &[]), ((LEGEND_SWATCH, LEGEND_PATCH_HEIGHT), 1.0)).unwrap();
+    let b = swatch_ink(row, GeometryType::Polyline, (&thin, &[], &[]), (Patch::default().across(1.0, 1.0), 1.0)).unwrap();
     assert!(b.top() >= 0.0 && b.bottom() <= LEGEND_ROW, "{b:?}");
     // A polygon's wide outline is cut at its row's top and bottom, plain or stacked, and on the
     // left at the legend's edge, where nothing lies before its column.
@@ -9136,7 +9295,7 @@ fn a_legends_text_size_scales_its_rows_but_not_its_point_symbols() {
                 (&outlined, &[], &[]),
                 1.0,
                 1e6,
-                (1.0, (LEGEND_SWATCH, LEGEND_PATCH_HEIGHT), (lead, 6.0)),
+                (1.0, Patch::default().across(1.0, 1.0), (lead, 6.0)),
             )
         });
         let (_, left) = ink(&pm, (0, 0, 255));
@@ -9262,7 +9421,7 @@ fn a_plain_line_or_polygon_keeps_its_swatch() {
 #[test]
 fn a_line_swatch_is_as_thin_as_the_map_draws_it() {
     let cell = (0.0, 0.0, LEGEND_SWATCH, LEGEND_ROW);
-    let across = (LEGEND_SWATCH, LEGEND_PATCH_HEIGHT);
+    let across = Patch::default().across(1.0, 1.0);
     for (width, ppp, drawn) in [(0.0, 1.0, 0.5), (0.3, 1.0, 0.5), (0.75, 1.0, 0.75), (2.0, 1.0, 2.0), (0.3, 2.0, 0.6), (f32::NAN, 1.0, 0.5)]
     {
         let s = rustgis_map::Symbol { stroke_width: width, ..rustgis_map::Symbol::default_for(GeometryType::Polyline, 0) };
@@ -10693,7 +10852,9 @@ fn a_treemaps_key_settles_in_a_few_passes() {
     super::chart::KEY_PASSES_HELD.set(None);
     assert_eq!((held, super::chart::KEY_PASSES_TAKEN.get()), (None, 1));
     let mut c = Canvas::new(454, 756).unwrap();
-    super::chart::KEY_PASSES_HELD.set(Some(1));
+    // At this larger size some fonts fit every box on the first pass. Skip the passes to
+    // exercise the fallback regardless of the font's metrics.
+    super::chart::KEY_PASSES_HELD.set(Some(0));
     chart(&mut c, Rect::from_xywh(0.0, 0.0, 454.0, 756.0).unwrap(), &data, &look, INK, 1.0, false);
     super::chart::KEY_PASSES_HELD.set(None);
     // The largest box, at the top left, has no text of its own: its name is in the key.

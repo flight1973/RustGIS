@@ -443,8 +443,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         _ if gives_font(p) => return Err(ONLY_TEXT_FONT.into()),
         _ => None,
     };
-    let new_rotation = match text_rotation(p)? {
-        Some(_) if !matches!(kind_now, Some(ElementKind::Text { .. })) => return Err(ONLY_TEXT_ROTATION.into()),
+    let new_rotation = match given_rotation(p)? {
+        Some(_) if kind_now.is_some_and(|k| !k.takes_rotation()) => return Err(NO_ROTATION.into()),
         r => r,
     };
     let new_wrap = match text_wrap(p)? {
@@ -604,6 +604,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if gives(p, "patchHeight") && !is_legend {
         return Err(ONLY_LEGEND_PATCH_HEIGHT.into());
     }
+    if gives(p, "patchShape") && !is_legend {
+        return Err(ONLY_LEGEND_PATCH_SHAPE.into());
+    }
+    let new_patch_shape = legend_patch_shape_param(p)?;
     let new_patch = (legend_patch_width_param(p)?, legend_patch_height_param(p)?);
     if !is_legend {
         only_legend_levels(p)?;
@@ -697,6 +701,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(n) = new_name {
         e.name = n;
     }
+    if let Some(r) = new_rotation {
+        e.set_rotation(r);
+    }
     if let Some(v) = b(p, "visible") {
         e.visible = v;
     }
@@ -749,21 +756,18 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             letter_spacing,
             font,
             font_name,
-            rotation,
             wrap,
             valign,
             line_spacing,
             case,
             halo,
+            ..
         } => {
             if let Some(h) = new_halo {
                 *halo = h;
             }
             if let Some(((i, a, l), (f, n))) = new_text_style {
                 (*italic, *align, *letter_spacing, *font, *font_name) = (i, a, l, f, n);
-            }
-            if let Some(r) = new_rotation {
-                *rotation = r;
             }
             if let Some(w) = new_wrap {
                 *wrap = w;
@@ -804,6 +808,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             sizes,
             patch_width,
             patch_height,
+            patch_shape,
             font,
             font_name,
             styles,
@@ -825,6 +830,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(height) = new_patch.1 {
                 *patch_height = height;
+            }
+            if let Some(shape) = new_patch_shape {
+                *patch_shape = shape;
             }
             if let Some(text) = new_subtitle {
                 *subtitle = text;

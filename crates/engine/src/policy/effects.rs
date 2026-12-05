@@ -68,6 +68,10 @@ pub(super) fn declared(spec: &CommandSpec, params: &Value) -> Effects {
     if spec.id == "layout.arrangement" && ["save", "remove", "favourite"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
         effects = effects.with(Effect::Reserved);
     }
+    // Saving or removing a relief preset changes app-wide preferences, as layout.arrangement does.
+    if spec.id == "raster.saveReliefPreset" && ["save", "remove"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null())) {
+        effects = effects.with(Effect::Reserved);
+    }
     if spec.id == "map.addTiles" {
         effects = effects.union(crate::cmd::tiles::add_reach(params));
     }
@@ -160,7 +164,6 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
         }
     }
     if spec.id == "raster.spectral"
-        && params.get("zone").and_then(Value::as_str).is_none()
         && let Ok(name) = crate::cmd::imagery::raster_name(s.map(), params)
         && let Some(raster) = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref())
         && raster.reads_in_place()
@@ -269,7 +272,7 @@ mod identify_tests {
     }
 
     #[test]
-    fn spectral_point_effects_follow_the_source_but_zones_do_not_read_it() {
+    fn spectral_effects_follow_the_source_for_points_and_zones() {
         use crate::cmd::InputSource;
         use crate::policy::Effect;
         let mut s = point_session();
@@ -285,7 +288,7 @@ mod identify_tests {
         s.run("layer.template", &json!({"template":"polygons","name":"zone"})).unwrap();
         let mut zone = params;
         zone["zone"] = json!("zone");
-        assert!(!reach(&s, &zone).contains(Effect::Network));
+        assert!(reach(&s, &zone).contains(Effect::Network));
         s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().in_place = false;
         assert!(!reach(&s, &json!({"layer":"pixel","lon":10.5,"lat":45.5})).contains(Effect::Network));
     }
