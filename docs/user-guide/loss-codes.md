@@ -197,6 +197,12 @@ A PDF page's coordinates were left out, because they are in a form RustGIS does 
 
 **What to do:** Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport.
 
+### `dropped.source-details` { #dropped.source-details }
+
+Unsupported details of a saved data source were left out when this session replaced its configuration.
+
+**What to do:** Review the saved data source and re-enter its details in a version of RustGIS that supports them.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
