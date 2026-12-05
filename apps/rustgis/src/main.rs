@@ -1052,7 +1052,8 @@ mod tests {
             if case == "read-first" {
                 assert_eq!(access(), AssistantAccess::Ask, "a malformed file cannot widen access");
             }
-            prefs::saved(rustgis_engine::prefs::write("theme", "light"));
+            // Saved as the window saves it, which says what a save came to through `saved`.
+            services.save_pref.as_ref().unwrap()("theme", "light");
             assert!(file.with_extension("json.bad").is_file());
             assert_eq!(access(), AssistantAccess::Ask, "recovery cannot widen access");
             std::fs::write(&file, r#"{"assistant_access":"project"}"#).unwrap();
