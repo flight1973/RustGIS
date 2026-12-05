@@ -733,7 +733,7 @@ fn say_unread(page: &Page<'_>, counts: [usize; 4], asked: bool, lost: &mut crate
     use crate::loss::{LossCode, Note};
     let warnings = [
         (LossCode::DroppedPdfAppearance, "an image or its mask can't be decoded: the image is left blank, or drawn without its mask"),
-        (LossCode::ApproximatedPdfFont, "a font that can't be read is chosen: its text is drawn in a stand-in font"),
+        (LossCode::ApproximatedPdfFont, "a font that can't be read is chosen: its text may be drawn in a stand-in font, or not drawn"),
         (LossCode::DroppedPdfAppearance, "an annotation whose appearance can't be found is left out"),
         (LossCode::DroppedPdfAppearance, "something on the page can't be drawn and is left out"),
     ];
@@ -858,18 +858,20 @@ fn drawn_soft_mask(mask: &Dict<'_>, group: &Stream<'_>) -> bool {
 }
 
 /// Whether transparency group `group`'s `/CS` names a color space `hayro` knows: one of the
-/// names it reads alone, or an array that starts with a family it reads. An array of a known
-/// family with junk after the name still passes, so the search may name a font from it.
+/// names it reads alone, or an array that starts with a family it reads. `/CalGray` is read only
+/// with its dictionary after it, as `hayro` requires. Other junk after a known family still
+/// passes, so the search may name a font from it.
 fn known_color_space(group: &Dict<'_>) -> bool {
     const ALONE: [&[u8]; 8] = [b"DeviceRGB", b"RGB", b"DeviceGray", b"G", b"DeviceCMYK", b"CMYK", b"CalCMYK", b"Pattern"];
     const FAMILIES: [&[u8]; 8] = [b"ICCBased", b"CalGray", b"CalRGB", b"Lab", b"Indexed", b"I", b"Separation", b"DeviceN"];
     if let Some(n) = group.get::<Name<'_>>(b"CS".as_slice()) {
         return ALONE.contains(&n.as_ref());
     }
-    group
-        .get::<Array<'_>>(b"CS".as_slice())
-        .and_then(|a| a.iter::<Name<'_>>().next())
-        .is_some_and(|n| ALONE.contains(&n.as_ref()) || FAMILIES.contains(&n.as_ref()))
+    let Some(array) = group.get::<Array<'_>>(b"CS".as_slice()) else { return false };
+    let Some(family) = array.iter::<Name<'_>>().next() else { return false };
+    let family: &[u8] = family.as_ref();
+    let calgray_read = family != b"CalGray" || array.iter::<Dict<'_>>().next().is_some();
+    (ALONE.contains(&family) || FAMILIES.contains(&family)) && calgray_read
 }
 
 /// Whether `hayro` draws tiling pattern `s`: a box with an area, steps across and up that
@@ -1220,7 +1222,7 @@ fn font_key(name: &str) -> String {
 /// as a font that can't be read.
 fn missing_font<'a>(font: &Dict<'a>) -> Option<(String, Option<Vec<Stream<'a>>>)> {
     let subtype = font.get::<Name<'_>>(b"Subtype".as_slice())?;
-    if !matches!(subtype.as_str(), "Type1" | "MMType1" | "TrueType" | "Type0") {
+    if !matches!(subtype.as_str(), "Type1" | "MMType1" | "TrueType" | "OpenType" | "Type0") {
         return None;
     }
     let described = if subtype.as_str() == "Type0" {
@@ -1670,10 +1672,12 @@ fn place_by_viewport(mut r: Raster, page: &Page<'_>, scale: f64, max: usize) -> 
     // page is left without coordinates. Its map frames are an entry of the page object only
     // (OGC 08-139r3, PDF Geo-registration Encoding Best Practice 2.2, § 6, Table 1), not of the
     // document catalog.
-    let lgidict = page
-        .raw()
-        .contains_key(b"LGIDict".as_slice())
-        .then(|| format!("its coordinates are in a form RustGIS doesn't read (OGC /LGIDict): {unplaced}"));
+    let lgidict = page.raw().contains_key(b"LGIDict".as_slice()).then(|| {
+        crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedPlacement,
+            format!("its coordinates are in a form RustGIS doesn't read (OGC /LGIDict): {unplaced}"),
+        )
+    });
     if found.is_empty() {
         if let Some(why) = &unread.first {
             r.lost.push(format!("{} ({why}, the first): {unplaced}", unusable_frames(unread.count)));
@@ -1923,7 +1927,7 @@ mod tests {
         // A font of a kind that doesn't exist, chosen once and then twice: its text drawn in a
         // stand-in, and said with the times it is chosen, shown or not.
         let nonsense = "<< /Type /Font /Subtype /Nonsense /BaseFont /Bogus >>";
-        let font = "a font that can't be read is chosen: its text is drawn in a stand-in font";
+        let font = "a font that can't be read is chosen: its text may be drawn in a stand-in font, or not drawn";
         let r = read_bytes("x", text_page(nonsense, b"BT /F1 12 Tf 5 10 Td (Hi) Tj ET"), None, true).unwrap();
         assert_eq!(r.lost.texts().collect::<Vec<_>>(), [format!("{font} (once)")]);
         assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::ApproximatedPdfFont));
@@ -1957,6 +1961,7 @@ mod tests {
             let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &extra), None, true).unwrap();
             assert!(!r.georeferenced, "{extra}");
             assert_eq!(r.lost, ["its coordinates are in a form RustGIS doesn't read (OGC /LGIDict): it opens without coordinates"]);
+            assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedPlacement));
             // Opened as a scan, nothing is said.
             let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &extra), None, false).unwrap();
             assert!(r.lost.is_empty(), "{:?}", r.lost);
@@ -2308,6 +2313,11 @@ mod tests {
             read_bytes("x", missing, None, true).unwrap().lost.texts().collect::<Vec<_>>(),
             [stand_in("/#82#A0 (not in its resources)")]
         );
+        // An OpenType font not in the file is drawn in a stand-in, as a TrueType one is (`hayro`
+        // loads both with its TrueType loader).
+        let open_type = "<< /Type /Font /Subtype /OpenType /BaseFont /Arial /Encoding /WinAnsiEncoding >>";
+        let r = read_bytes("x", page_with(open_type, &[]), None, true).unwrap();
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [stand_in("Arial")]);
         // Helvetica named: nothing.
         let r = read_bytes("x", page_with("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", &[]), None, true).unwrap();
         assert!(r.lost.is_empty(), "{:?}", r.lost);
@@ -2421,6 +2431,7 @@ mod tests {
             ("/Luminosity", "/Group << /S /Transparency /CS /NotAColorSpace >>", 0),
             ("/Luminosity", "/Group << /S /Transparency /CS [/CalGray << /WhitePoint [0.9505 1 1.089] >>] >>", 1),
             ("/Luminosity", "/Group << /S /Transparency /CS [/NotAFamily] >>", 0),
+            ("/Luminosity", "/Group << /S /Transparency /CS [/CalGray] >>", 0),
             ("/Alpha", "", 1),
             ("/Other", "", 0),
         ] {
@@ -3050,7 +3061,7 @@ mod tests {
             .into();
         objects.push("<< /Type /Font /Subtype /Nonsense /BaseFont /Bogus >>".into());
         let all = read_layers("m", build(&objects).into(), None, true).unwrap();
-        let font = "a font that can't be read is chosen: its text is drawn in a stand-in font (2 times)";
+        let font = "a font that can't be read is chosen: its text may be drawn in a stand-in font, or not drawn (2 times)";
         assert!(all.lost.says(font), "{:?}", all.lost);
         // One layer opened again by name: what's outside and in it, the same.
         let one = read_bytes("m", build(&objects), Some(&all.layers[0].subdataset), true).unwrap();
@@ -3095,7 +3106,7 @@ mod tests {
         }
         // A font of a kind that doesn't exist, chosen in each: `hayro` warns each time the page
         // chooses it, shown or hidden, so every drawing has both, and both are said, not three.
-        let font = |n: &str| format!("a font that can't be read is chosen: its text is drawn in a stand-in font ({n})");
+        let font = |n: &str| format!("a font that can't be read is chosen: its text may be drawn in a stand-in font, or not drawn ({n})");
         let nested = "/OC /a BDC 0 1 0 rg 20 0 10 10 re f BT /F1 9 Tf 20 10 Td (Ho) Tj ET \
                       /OC /b BDC 0 0 1 rg 40 0 10 10 re f BT /F1 9 Tf 40 10 Td (Hu) Tj ET EMC EMC";
         let nonsense = || "<< /Type /Font /Subtype /Nonsense /BaseFont /Bogus >>".to_string();

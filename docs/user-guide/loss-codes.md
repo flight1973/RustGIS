@@ -191,6 +191,12 @@ The PDF renderer could not draw some content or a mask.
 
 **What to do:** Check the affected page against the original PDF.
 
+### `dropped.placement` { #dropped.placement }
+
+A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict), so the page opens without them.
+
+**What to do:** Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
@@ -342,7 +348,7 @@ A web style draws part of a layer's symbology differently from the map, such as 
 
 PDF text is drawn with a substitute font.
 
-**What to do:** Embed the original fonts in the PDF before importing it.
+**What to do:** Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it.
 
 ## Assumed
 

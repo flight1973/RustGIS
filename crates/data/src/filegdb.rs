@@ -389,7 +389,8 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
     // the code places the layer, the WKT is still read for the shifts and grids it gives that the
     // code doesn't apply, which what it lost could hide.
     let wkt_unreadable = table.geometry.as_ref().map_or(0, |g| g.wkt_unreadable);
-    if wkt_unreadable > 0 {
+    // A GUID-style reference (`{...}`) is no WKT: nothing it lost could place the layer.
+    if wkt_unreadable > 0 && !table.geometry.as_ref().is_some_and(|g| g.wkt.starts_with('{')) {
         let mut note = encoding(name, "its coordinate system (WKT)", wkt_unreadable);
         note.text.push_str(placed_beside(code, wkt));
         report.messages.push(note);
@@ -429,8 +430,8 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
             Kind::Text | Kind::Xml | Kind::Guid | Kind::GlobalId | Kind::TimeOnly => FieldType::Text,
         };
         let alias = (!f.alias.is_empty() && f.alias != f.name).then(|| f.alias.clone());
-        // What of the names and aliases kept couldn't be read (not the geometry field's).
-        unreadable += f.name_unreadable + if alias.is_some() { f.alias_unreadable } else { 0 };
+        // What of the names and aliases couldn't be read is said, kept or not (not the geometry field's).
+        unreadable += f.name_unreadable + f.alias_unreadable;
         fields.push(Field { name: f.name.clone(), ty, alias });
         columns.push(i);
     }

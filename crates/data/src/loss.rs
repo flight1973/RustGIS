@@ -281,11 +281,17 @@ loss_codes! {
         "The PDF renderer could not draw some content or a mask.",
         "Check the affected page against the original PDF."
     ),
+    DroppedPlacement => (
+        "dropped.placement",
+        Dropped,
+        "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict), so the page opens without them.",
+        "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
+    ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
         Approximated,
         "PDF text is drawn with a substitute font.",
-        "Embed the original fonts in the PDF before importing it."
+        "Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it."
     ),
     ApproximatedStyle => (
         "approximated.style",
