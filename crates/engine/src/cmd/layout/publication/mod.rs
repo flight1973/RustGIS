@@ -1285,15 +1285,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // drawn, which the map says of the layer it draws ([`Layer::unplaced`]).
                     let (lonlat, _) = l.dataset.in_lonlat_leaving_out()?;
                     layer.dataset.held_in = rustgis_data::raster::Crs::LonLat;
-                    layer.dataset.features = lonlat
-                        .features
-                        .iter()
-                        .map(|f| {
-                            let mut f = f.clone();
-                            f.geometry = f.geometry.as_ref().map(sketch);
-                            f
-                        })
-                        .collect();
+                    // Sized once: the layer keeps these rows, so no spare capacity is left behind.
+                    let mut features = rustgis_data::Features::from(Vec::with_capacity(lonlat.features.len()));
+                    for f in lonlat.features.rows() {
+                        features.push_parts(f.id(), f.geometry().map(sketch), f.values().cloned().collect());
+                    }
+                    layer.dataset.features = features;
                     layer.touch_geometry();
                     layer.selection.clear();
                     layer.labels.enabled = false;
@@ -2171,6 +2168,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                     font: Default::default(),
                     font_name: None,
+                    styles: Default::default(),
+                    halo: Default::default(),
                 },
             ));
         }
@@ -2262,6 +2261,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     s.active_layout = Some(i);
     for cut in [name_cut, locator_cut].into_iter().flatten() {
         s.notify(cut, false);
+    }
+    if mosaic {
+        for said in panel_ignored_keys(p) {
+            s.warn(said);
+        }
     }
     say_layout_text_statistics(s, i);
     // What a scale bar or a grid asked for in other than its default look loses or has to say.

@@ -117,6 +117,12 @@ fn elements(
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
         background(&mut s, e);
         let (x, y, w, h) = (e.x, e.y, e.w, e.h);
+        // Turned about its box's centre: what is written below, or its picture, is upright. A
+        // text writes its own turn.
+        let turned = crate::layout::turn_of(e);
+        if let Some(degrees) = turned {
+            let _ = writeln!(s, r#"<g transform="rotate({} {} {})">"#, num(degrees), num(x + w / 2.0), num(y + h / 2.0));
+        }
         match &e.kind {
             ElementKind::Text {
                 text: t,
@@ -133,6 +139,7 @@ fn elements(
                 valign,
                 line_spacing,
                 case,
+                halo,
             } => {
                 let first = layout.first_frame().and_then(|id| layout.element(id)).and_then(|f| match &f.kind {
                     ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } => {
@@ -172,33 +179,51 @@ fn elements(
                     Some(n) => format!("'{}', {generic}", n.replace('\\', "\\\\").replace('\'', "\\'")),
                     None => generic.to_string(),
                 };
-                let _ = write!(
-                    s,
-                    r#"<text x="{}" y="{}" font-family="{}" font-size="{}" font-weight="{}" font-style="{}" text-anchor="{anchor}" letter-spacing="{}"{} xml:space="preserve""#,
-                    num(tx),
-                    num(lines.first().map_or(top + em * 0.6, |l| l.0)),
-                    esc(&family),
-                    num(em),
-                    if *bold { "bold" } else { "normal" },
-                    if *italic { "italic" } else { "normal" },
-                    num(*letter_spacing * 1.33 / PT_PER_MM),
-                    paint("fill", *color),
-                );
-                // Turned about the box's centre: clockwise, as SVG's `rotate` turns on a page whose
-                // y runs down.
-                if *rotation != 0.0 {
-                    let _ = write!(s, r#" transform="rotate({} {} {})""#, num(*rotation), num(x + w / 2.0), num(y + h / 2.0));
-                }
-                s.push('>');
-                match lines.as_slice() {
-                    [(_, only)] => s.push_str(&esc(only)),
-                    many => {
-                        for (ly, l) in many {
-                            let _ = write!(s, r#"<tspan x="{}" y="{}">{}</tspan>"#, num(tx), num(*ly), esc(l));
+                // The `<text>` painted by `paint_attrs`: itself, and under it the copy its halo is.
+                let element = |s: &mut String, paint_attrs: &str| {
+                    let _ = write!(
+                        s,
+                        r#"<text x="{}" y="{}" font-family="{}" font-size="{}" font-weight="{}" font-style="{}" text-anchor="{anchor}" letter-spacing="{}"{paint_attrs} xml:space="preserve""#,
+                        num(tx),
+                        num(lines.first().map_or(top + em * 0.6, |l| l.0)),
+                        esc(&family),
+                        num(em),
+                        if *bold { "bold" } else { "normal" },
+                        if *italic { "italic" } else { "normal" },
+                        num(*letter_spacing * 1.33 / PT_PER_MM),
+                    );
+                    // Turned about the box's centre: clockwise, as SVG's `rotate` turns on a page
+                    // whose y runs down.
+                    if *rotation != 0.0 {
+                        let _ = write!(s, r#" transform="rotate({} {} {})""#, num(*rotation), num(x + w / 2.0), num(y + h / 2.0));
+                    }
+                    s.push('>');
+                    match lines.as_slice() {
+                        [(_, only)] => s.push_str(&esc(only)),
+                        many => {
+                            for (ly, l) in many {
+                                let _ = write!(s, r#"<tspan x="{}" y="{}">{}</tspan>"#, num(tx), num(*ly), esc(l));
+                            }
                         }
                     }
+                    s.push_str("</text>\n");
+                };
+                // Its halo, as a PDF page keeps it (#1815): the text again under itself, filled and
+                // stroked in the halo's colour, in one coat at its alpha, and not read twice.
+                if let Some((behind, width)) = halo.drawn(*color) {
+                    let opaque = behind.with_alpha(255);
+                    let reach = f64::from(crate::text::halo_reach(width as f32)) * 1.33 / PT_PER_MM;
+                    let _ = writeln!(s, r#"<g aria-hidden="true" opacity="{}">"#, num(f64::from(behind.a()) / 255.0));
+                    let stroked = format!(
+                        r#"{}{} stroke-width="{}" stroke-linejoin="round""#,
+                        paint("fill", opaque),
+                        paint("stroke", opaque),
+                        num(2.0 * reach)
+                    );
+                    element(&mut s, &stroked);
+                    s.push_str("</g>\n");
                 }
-                s.push_str("</text>\n");
+                element(&mut s, &paint("fill", *color));
             }
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 let rx = radius.clamp(0.0, w.min(h) / 2.0);
@@ -245,6 +270,9 @@ fn elements(
                         let (_, _, items) = drawing.finish();
                         vectors::items(&mut s, defs, &items)?;
                         s.push_str("</g>\n");
+                        if turned.is_some() {
+                            s.push_str("</g>\n");
+                        }
                         s.push_str("</g>\n");
                         continue;
                     }
@@ -255,6 +283,9 @@ fn elements(
                 s.push_str(&place);
                 as_pictures.push(e.id);
             }
+        }
+        if turned.is_some() {
+            s.push_str("</g>\n");
         }
         s.push_str("</g>\n");
     }
@@ -301,13 +332,18 @@ fn written_as_svg(e: &rustgis_map::layout::Element) -> bool {
 /// together they would take more than twice the pixels of the page (surrounds usually sit on a map
 /// frame), in which case all of them are drawn at the resolution that fits, so many large frames
 /// don't grow the SVG without bound.
-fn picture_dpi(layout: &Layout, dpi: f64, drawn: impl Fn(&rustgis_map::layout::Element) -> bool) -> f64 {
+pub(crate) fn picture_dpi(layout: &Layout, dpi: f64, drawn: impl Fn(&rustgis_map::layout::Element) -> bool) -> f64 {
     let on_page = |start: f64, len: f64, page: f64| ((start + len).min(page) - start.max(0.0)).max(0.0);
     let area: f64 = layout
         .elements
         .iter()
         .filter(|e| e.visible && drawn(e))
-        .map(|e| on_page(e.x, e.w, layout.width) * on_page(e.y, e.h, layout.height))
+        .map(|e| match crate::layout::turn_of(e) {
+            // A turned element on the page is drawn whole (`render_element`); one off it, not at all.
+            Some(_) if crate::layout::inks_page(layout, e) => e.w * e.h,
+            Some(_) => 0.0,
+            None => on_page(e.x, e.w, layout.width) * on_page(e.y, e.h, layout.height),
+        })
         .sum();
     let k = page_geometry(layout, dpi).2;
     let fit = (2.0 * MAX_PIXELS / (area * k * k)).sqrt();
@@ -533,6 +569,8 @@ mod tests {
                 patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                 font: Default::default(),
                 font_name: None,
+                styles: Default::default(),
+                halo: Default::default(),
             },
         );
         assert_eq!(picture_dpi(&layout, 600.0, |e| !written_as_svg(e)), 600.0);
@@ -588,6 +626,8 @@ mod tests {
                 patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                 font: Default::default(),
                 font_name: None,
+                styles: Default::default(),
+                halo: Default::default(),
             },
         );
         let info = PageInfo::default();

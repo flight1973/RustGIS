@@ -532,7 +532,7 @@ type FullIds = std::collections::HashMap<String, Vec<u64>>;
 
 fn full_ids(full: &std::collections::HashMap<String, Dataset>) -> FullIds {
     // (Not the standalone tables converted for a run, [`table_key`]: no layer is updated from them.)
-    full.iter().filter(|(k, _)| !k.starts_with('\0')).map(|(k, d)| (k.clone(), d.features.iter().map(|f| f.id).collect())).collect()
+    full.iter().filter(|(k, _)| !k.starts_with('\0')).map(|(k, d)| (k.clone(), d.features.rows().map(|f| f.id()).collect())).collect()
 }
 
 /// Checks and carries the admitted owner through every synchronous input/preparation request.
@@ -950,6 +950,7 @@ pub(crate) struct RanAheads {
     created_layers: std::collections::HashSet<(u64, u32, u64)>,
     files: Vec<FileAhead>,
     zones: Vec<super::imagery::ZoneMeans>,
+    points: Vec<super::imagery::PointRead>,
     // The copy's initial project can outlive history while queued or waiting to replay.
     pub(crate) retained: Option<crate::undo_memory::ReadRows>,
     /// Selection effects and inner reads keep the parent admission through live replay.
@@ -972,10 +973,12 @@ pub(crate) fn taking<T>(s: &mut Session, ran: RanAheads, run: impl FnOnce(&mut S
     s.files_ahead = Some(FilesAhead::Taking(ran.files.into()));
     s.grids_ahead = Some(crate::image_grid::Ahead::taking(ran.grids));
     s.zones_ahead = Some(super::imagery::ZonesAhead::Taking(ran.zones.into()));
+    s.points_ahead = Some(super::imagery::PointsAhead::Taking(ran.points.into()));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s)));
     s.tools_ahead = None;
     s.files_ahead = None;
     s.zones_ahead = None;
+    s.points_ahead = None;
     s.selection_admission = previous_admission;
     s.grids_ahead = None;
     r.unwrap_or_else(|p| std::panic::resume_unwind(p))
@@ -1003,11 +1006,15 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         Some(super::imagery::ZonesAhead::Recording(read)) => read,
         _ => Vec::new(),
     };
+    let points = match s.points_ahead.take() {
+        Some(super::imagery::PointsAhead::Recording(read)) => read,
+        _ => Vec::new(),
+    };
     let grids = match s.grids_ahead.take() {
         Some(crate::image_grid::Ahead::Recording(read)) => read,
         _ => Vec::new(),
     };
-    RanAheads { tools, created_layers, files, zones, grids, retained: None, selection_admission: s.selection_admission.clone() }
+    RanAheads { tools, created_layers, files, zones, points, grids, retained: None, selection_admission: s.selection_admission.clone() }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1145,8 +1152,8 @@ fn fit_to_changes(
     match &mut r.output {
         Output::Selection { .. } if was.streamed && full_ids.contains_key(&key) => {}
         Output::Selection { rows, .. } => {
-            let ids: std::collections::HashSet<u64> = rows.iter().filter_map(|r| was.dataset.features.get(*r)).map(|f| f.id).collect();
-            *rows = now.dataset.features.iter().enumerate().filter(|(_, f)| ids.contains(&f.id)).map(|(i, _)| i).collect();
+            let ids: std::collections::HashSet<u64> = rows.iter().filter_map(|r| was.dataset.features.row(*r)).map(|f| f.id()).collect();
+            *rows = now.dataset.features.rows().enumerate().filter(|(_, f)| ids.contains(&f.id())).map(|(i, _)| i).collect();
             let gone = ids.len().saturating_sub(rows.len());
             if gone > 0 {
                 let place = if now.is_streamed() { "outside the part of it read for the view" } else { "deleted" };
@@ -1245,7 +1252,7 @@ fn fit_to_windows(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, St
         && let Some(l) = s.map().layer_by_name(layer)
     {
         let ids: std::collections::HashSet<u64> = rows.iter().filter_map(|r| full.get(*r)).copied().collect();
-        *rows = l.dataset.features.iter().enumerate().filter(|(_, f)| ids.contains(&f.id)).map(|(i, _)| i).collect();
+        *rows = l.dataset.features.rows().enumerate().filter(|(_, f)| ids.contains(&f.id())).map(|(i, _)| i).collect();
         let gone = ids.len().saturating_sub(rows.len());
         if gone > 0 {
             // Still streamed: outside the window. Loaded whole since: deleted meanwhile.

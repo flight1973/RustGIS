@@ -3825,6 +3825,17 @@ fn read_csv_with_budget(text: &str, name: &str, opts: &CsvOptions, budget: &mut 
     read_csv_records(&mut rdr, name, opts, budget, None)
 }
 
+/// What a workbook knows of a sheet's columns beyond their text, by column ([`read_rows`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Workbook<'a> {
+    /// The type its cells give a column, which overrides text inference.
+    pub types: &'a [Option<FieldType>],
+    /// Date cells of a day that never was (serial 60), read as empty.
+    pub phantom_dates: &'a [usize],
+    /// Serial date-times that held more than the microsecond, rounded to it.
+    pub rounded_dates: &'a [usize],
+}
+
 /// Rows of text cells under a header row (delimited text, a spreadsheet's sheet) as a dataset, as
 /// [`read_csv_with`] describes; `malformed` rows were already passed over. A workbook gives its
 /// cell types, which may override text inference by source column, and the dates it already read
@@ -3835,9 +3846,9 @@ pub(crate) fn read_rows(
     malformed: usize,
     name: &str,
     opts: &CsvOptions,
-    workbook: Option<(&[Option<FieldType>], &[usize])>,
+    workbook: Option<Workbook<'_>>,
 ) -> Result<(Dataset, ReadReport)> {
-    let types = workbook.map(|(types, _)| types);
+    let types = workbook.map(|wb| wb.types);
     let position = |n: &str| headers.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
     let named = |n: &Option<String>, what: &str| -> Result<Option<usize>> {
         match n.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
@@ -3911,9 +3922,15 @@ pub(crate) fn read_rows(
     let gt = if xy.is_some() { GeometryType::Point } else { GeometryType::None };
     let mut ds = Dataset::new(name, gt, fields);
     let mut srid: Option<u32> = None;
-    let (mut unread_dates, mut null_text, mut whitespace) = (Vec::new(), Vec::new(), Vec::new());
-    for (k, &i) in columns.iter().enumerate() {
-        crate::source::unread_dates_by(&mut unread_dates, k, workbook.and_then(|(_, empty)| empty.get(i)).copied().unwrap_or(0));
+    let (mut unread_dates, mut null_text, mut whitespace, mut rounded_dates) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (k, (&i, field)) in columns.iter().zip(&ds.fields).enumerate() {
+        crate::source::unread_dates_by(&mut unread_dates, k, workbook.and_then(|wb| wb.phantom_dates.get(i)).copied().unwrap_or(0));
+        // A workbook's serial date-times that held more than the microsecond, counted with the
+        // date-time text rounded below: one notice says both. A date field keeps only the day,
+        // so nothing of the microsecond is lost there.
+        if field.ty != FieldType::Date {
+            crate::source::unread_dates_by(&mut rounded_dates, k, workbook.and_then(|wb| wb.rounded_dates.get(i)).copied().unwrap_or(0));
+        }
     }
     // The WKT column is the geometry, not a field: a workbook date there that never was is empty,
     // so its row has no geometry, said here.
@@ -3921,7 +3938,7 @@ pub(crate) fn read_rows(
         let column = headers.get(w).map_or("", |h| h.trim());
         // The values read as empty, below the heading: each a value lost, and with it its row's
         // geometry.
-        match workbook.and_then(|(_, empty)| empty.get(w)).copied().unwrap_or(0) {
+        match workbook.and_then(|wb| wb.phantom_dates.get(w)).copied().unwrap_or(0) {
             0 => {}
             1 => report.messages.push(crate::loss::Note::loss(
                 crate::loss::LossCode::DroppedValue,
@@ -3979,7 +3996,15 @@ pub(crate) fn read_rows(
                 if marker {
                     crate::source::null_text_at(&mut null_text, k);
                 }
-                let value = Value::parse_file(&text, f.ty);
+                // A date-time with digits past the microsecond (a workbook's ISO cell, as .NET
+                // writes them) is rounded to it and counted, not dropped.
+                let (value, rounded) = match f.ty {
+                    FieldType::DateTime => Value::parse_stored_counted(&text, f.ty),
+                    _ => (Value::parse_file(&text, f.ty), false),
+                };
+                if rounded {
+                    crate::source::unread_date(&mut rounded_dates, k);
+                }
                 if value.is_null() && f.ty != FieldType::Text && !text.is_empty() && text.trim().is_empty() {
                     crate::source::null_text_at(&mut whitespace, k);
                 }
@@ -4088,6 +4113,8 @@ pub(crate) fn read_rows(
     }
     report.unread_dates = crate::source::unread_dates_note(&ds.fields, &unread_dates);
     report.messages.extend(report.unread_dates.clone());
+    report.rounded_dates = crate::source::rounded_serials_note(&ds.fields, &rounded_dates);
+    report.messages.extend(report.rounded_dates.clone());
     report.messages.extend(crate::source::null_text_note(&ds.fields, &null_text));
     let total: usize = whitespace.iter().sum();
     if total > 0 {
@@ -5859,11 +5886,11 @@ pub fn dates_as_text_note(fields: &[Field], target: &str) -> Option<String> {
 
 /// Counts, for each field, the date-times at an offset other than UTC's (`+02:00`), which a
 /// GeoPackage holds in UTC: the moment is kept, the offset it was shown at isn't.
-pub fn offset_dates<'a>(features: impl IntoIterator<Item = &'a crate::Feature>, fields: &[Field]) -> Vec<usize> {
+pub fn offset_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field]) -> Vec<usize> {
     let offset = |v: &Value| matches!(v, Value::DateTime(t) if t.offset().is_some_and(|o| o != 0));
     let mut counts = vec![0usize; fields.len()];
     for f in features {
-        for ((n, field), v) in counts.iter_mut().zip(fields).zip(&f.attrs) {
+        for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
             // Text in a date field that reads as a date is written as that date (as a read takes it).
             let text = matches!(v, Value::Text(t) if field.ty.is_temporal() && offset(&Value::parse_stored_counted(t, field.ty).0));
             if offset(v) || text {
@@ -5893,10 +5920,10 @@ pub(crate) fn past_millisecond(v: &Value, ty: FieldType) -> bool {
 
 /// Counts, for each field, the date-times with digits past the millisecond, which a GeoPackage
 /// holds rounded to the millisecond.
-pub fn fine_dates<'a>(features: impl IntoIterator<Item = &'a crate::Feature>, fields: &[Field]) -> Vec<usize> {
+pub fn fine_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field]) -> Vec<usize> {
     let mut counts = vec![0usize; fields.len()];
     for f in features {
-        for ((n, field), v) in counts.iter_mut().zip(fields).zip(&f.attrs) {
+        for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
             *n += usize::from(past_millisecond(v, field.ty));
         }
     }
@@ -5938,10 +5965,10 @@ pub fn utc_dates_note(fields: &[Field], counts: &[usize], target: &str) -> Optio
 
 /// Counts, for each field, the values a FlatGeobuf export writes: non-null ones of features that
 /// have geometry (the others aren't in the file).
-pub fn written_values<'a>(features: impl IntoIterator<Item = &'a crate::Feature>, fields: &[Field]) -> Vec<usize> {
+pub fn written_values<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field]) -> Vec<usize> {
     let mut counts = vec![0usize; fields.len()];
-    for f in features.into_iter().filter(|f| f.geometry.is_some()) {
-        for (n, v) in counts.iter_mut().zip(&f.attrs) {
+    for f in features.into_iter().filter(|f| f.geometry().is_some()) {
+        for (n, v) in counts.iter_mut().zip(f.values()) {
             *n += usize::from(!v.is_null());
         }
     }
@@ -5969,10 +5996,10 @@ pub fn fgb_empty_dates_note(fields: &[Field], written: &[usize], target: &str) -
 /// Counts, for each date field, the values in it that a GeoPackage export writes in a form a read
 /// gives back as null: text that isn't a date, a number or yes/no, and a date-time with a time or
 /// zone in a date field.
-pub fn text_in_dates<'a>(features: impl IntoIterator<Item = &'a crate::Feature>, fields: &[Field]) -> Vec<usize> {
+pub fn text_in_dates<'a>(features: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field]) -> Vec<usize> {
     let mut counts = vec![0usize; fields.len()];
     for f in features {
-        for ((n, field), v) in counts.iter_mut().zip(fields).zip(&f.attrs) {
+        for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
             let text = matches!(v, Value::Text(t) if !v.asks_null() && Value::parse_stored_counted(t, field.ty).0.is_null());
             let moment = field.ty == FieldType::Date && matches!(v, Value::DateTime(t) if !t.is_date());
             let other = matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_));
@@ -10298,6 +10325,18 @@ mod tests {
         assert_eq!(back.value(0, 2), &Value::Text("-abc".into()));
         assert_eq!(back.value(1, 2), &Value::Text("=x".into()));
         assert_eq!(to_csv(&back).unwrap(), once, "export/import is stable");
+    }
+
+    /// Delimited text never types a column as dates, so date-time text with digits past the
+    /// microsecond is kept as it is written, and nothing is said; six digits likewise.
+    #[test]
+    fn csv_date_time_text_is_kept_as_written() {
+        for time in ["2019-07-04T12:30:15.1234567Z", "2019-07-04T12:30:15.123456Z"] {
+            let (ds, report) = read_csv(&format!("when\n{time}\n"), "t").unwrap();
+            assert_eq!(ds.fields[0].ty, FieldType::Text);
+            assert_eq!(ds.value(0, 0), &Value::Text(time.into()));
+            assert!(report.messages.is_empty() && report.rounded_dates.is_none(), "{report:?}");
+        }
     }
 
     /// `<Null>` in a `.dbf` date column is counted once, as the marker, not also as a date that

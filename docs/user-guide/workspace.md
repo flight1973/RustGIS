@@ -348,7 +348,14 @@ Each layer keeps its look:
   rule whose filter can't be read on the layer is left out, noted by its label; when none can be,
   or there are more than 200 rules, or they are too long for one expression, every feature is
   drawn with the first rule's symbol, noted. Point cluster, displacement and
-  other renderers that wrap one are drawn by the one inside.
+  other renderers that wrap one are drawn by the one inside. The 2.5D renderer becomes an
+  [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height
+  (a number above 0, a field, or a field times a number above 0, in the layer's units and
+  converted to metres; features whose field holds no number above 0 lie flat, counted, or for a
+  layer read in place said without a count; another expression, a layer in degrees or a missing
+  field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
+  shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
+  oblique view, not at QGIS's angle, and the walls take the roofs' colour shaded: both noted.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed
@@ -545,6 +552,25 @@ raster as it was. On a raster still loading (a remote file), the bands can't be 
 style is applied, noted as unchecked, and a band the file hasn't is drawn from its last band.
 In the desktop app the style file and its raster image and SVG markers' files are read in the
 background, with Cancel: the layer is styled once they are read, and a cancelled import leaves it as it was.
+
+A file added with a QGIS style of its base name beside it (`landuse.qml` beside `landuse.tif`,
+`roads.qml` beside `roads.shp`) takes that style, as QGIS applies it when it opens the file: Add
+Data reads it as Import QGIS Style does, with the same notes, names each layer the file gave, and
+says that the style was applied (or why it wasn't, leaving the layer as it was added). One Undo
+removes the layer and its style. `"qgisStyle": false` in `layer.addData` leaves it unapplied.
+Since the style and the pictures it names can be anywhere, the Assistant asks before adding a
+local file that can take one at every access level, unless it passes `"qgisStyle": false`. A
+ZIP or KMZ, a folder (a File Geodatabase) and the layers of a QGIS or GeoLibre project take no
+style beside them: a project's layers keep the project's own style. Saved in a RustGIS project,
+a layer keeps the style it has there when the project is opened again.
+
+In the browser a picked file has no folder to look in, so pick or drop the `.qml` together with
+the file (`roads.qml` with `roads.shp`, `roads.shx` and `roads.dbf`): it is applied to that file's
+layers in the same way, a ZIP's included, and isn't opened as a file of its own. Only pictures
+embedded in such a style are read; one it names by its file is noted. A file that opens a dialog
+first (a DXF drawing, a text opened with Add Delimited Text) or doesn't open doesn't take it,
+and that is said: once its layer is added, apply the style with Import QGIS Style. The same style can be given
+to `layer.addDataBytes` and `layer.addDataText` as `"qgisStyleText"`.
 
 RustGIS works out a map's scale with the OGC's 0.28 mm screen pixel, QGIS at 96 pixels to the
 inch, so the same view is a larger scale in QGIS; scales from QGIS (reference scales, visibility
