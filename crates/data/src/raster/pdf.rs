@@ -870,7 +870,9 @@ fn known_color_space(group: &Dict<'_>) -> bool {
     let Some(array) = group.get::<Array<'_>>(b"CS".as_slice()) else { return false };
     let Some(family) = array.iter::<Name<'_>>().next() else { return false };
     let family: &[u8] = family.as_ref();
-    let calgray_read = family != b"CalGray" || array.iter::<Dict<'_>>().next().is_some();
+    // The dictionary is the item after the name: `iter` would read the name itself as one.
+    let mut items = array.flex_iter();
+    let calgray_read = family != b"CalGray" || (items.next::<Name<'_>>().is_some() && items.next::<Dict<'_>>().is_some());
     (ALONE.contains(&family) || FAMILIES.contains(&family)) && calgray_read
 }
 
@@ -1960,7 +1962,10 @@ mod tests {
         for extra in [format!("/LGIDict [{lgi}]"), format!("/LGIDict {lgi}")] {
             let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &extra), None, true).unwrap();
             assert!(!r.georeferenced, "{extra}");
-            assert_eq!(r.lost.texts().collect::<Vec<_>>(), ["its coordinates are in a form RustGIS doesn't read (OGC /LGIDict): it opens without coordinates"]);
+            assert_eq!(
+                r.lost.texts().collect::<Vec<_>>(),
+                ["its coordinates are in a form RustGIS doesn't read (OGC /LGIDict): it opens without coordinates"]
+            );
             assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedPlacement));
             // Opened as a scan, nothing is said.
             let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &extra), None, false).unwrap();
