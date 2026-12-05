@@ -320,6 +320,14 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
 
+### `approximated.multipatch` { #approximated.multipatch }
+
+A multipatch was drawn as the outline of its points instead of its faces, because its faces could not be merged or none of them was seen from above.
+
+**Where you see it:** reading File Geodatabase data with 3D multipatch features.
+
+**What to do:** Keep the source file where the 3D faces matter: RustGIS draws such a multipatch as the outline of its points.
+
 ### `approximated.overview` { #approximated.overview }
 
 A raster's overview values were used instead of full-resolution samples.

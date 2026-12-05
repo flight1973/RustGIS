@@ -579,21 +579,24 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
         report.messages.push(how);
     }
     if no_footprint > 0 {
-        report.messages.push(format!(
-            "{name}: {no_footprint} multipatches have no footprint (their points don't outline an area: fewer than three, all on one line, or not finite numbers): they are kept without geometry"
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedGeometry,
+            format!("{name}: {no_footprint} multipatches have no footprint (their points don't outline an area: fewer than three, all on one line, or not finite numbers): they are kept without geometry"),
         ));
     }
     if wall_hulls > 0 {
-        report
-            .messages
-            .push(format!("{name}: {wall_hulls} multipatches with no faces seen from above are drawn as the outline of their points"));
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::ApproximatedMultipatch,
+            format!("{name}: {wall_hulls} multipatches with no faces seen from above are drawn as the outline of their points"),
+        ));
     }
     if unmerged > 0 {
-        report.messages.push(if cfg!(target_arch = "wasm32") {
+        let text = if cfg!(target_arch = "wasm32") {
             format!("{name}: {unmerged} multipatches are drawn as the outline of their points (the desktop app draws their footprints)")
         } else {
             format!("{name}: {unmerged} multipatches whose faces couldn't be merged are drawn as the outline of their points")
-        });
+        };
+        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::ApproximatedMultipatch, text));
     }
     if bad_geometries > 0 {
         let what = if bad_geometries == 1 {
