@@ -368,7 +368,8 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
     Ok(read_table_sharing(name, t, x, wkid)?.map(|(ds, report, _)| (ds, report)))
 }
 
-/// [`read_table`], and the notes of its report it may share with other tables: what reading its
+/// One table as a dataset, as [`read`] reads each (`None` for a table with no rows and no fields
+/// worth showing), and the notes of its report it may share with other tables: what reading its
 /// coordinate system says, and how multipatches are drawn. Every other note is the table's own,
 /// said by its name.
 fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Option<(Dataset, ReadReport, Vec<crate::loss::Note>)>> {

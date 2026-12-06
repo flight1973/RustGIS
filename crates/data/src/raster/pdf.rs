@@ -1263,6 +1263,12 @@ fn missing_font<'a>(font: &Dict<'a>) -> Option<(String, Option<Vec<Stream<'a>>>)
 /// `/Subtype`, `/W` and `/CIDToGIDMap`; which program each descriptor key holds; and `programs`,
 /// the ones loaded. A dictionary or stream among them is told by where it lies ([`span`]), so only
 /// fonts that share all of it share a load.
+/// `/BaseFont` and the descriptor's `/Flags` (and its `/FontName`, `/FontFamily`, `/FontWeight`,
+/// `/FontStretch`) are left out: `hayro-font` 0.5 reads them only to pick which font it carries
+/// draws in place of a program it can't load (its standard-font match and fallback query), and
+/// the font resolver it is given answers every such query, so they never decide whether a load
+/// fails or asks for a carried font, which is all [`program_rejected`] tells. Each font's own
+/// name is read for itself ([`missing_font`]), not from the shared load.
 fn font_inputs(font: &Dict<'_>, programs: &[Stream<'_>]) -> String {
     // Each value marked with its type, so a missing key and one of another type stay apart.
     let value = |d: &Dict<'_>, key: &[u8]| -> String {
