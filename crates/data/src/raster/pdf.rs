@@ -1303,15 +1303,24 @@ fn font_inputs(font: &Dict<'_>, programs: &[Stream<'_>]) -> String {
     key.join("|")
 }
 
-/// A name's text: UTF-8 where its bytes are that; else its ASCII as it is and each other byte as
-/// `#` and two hex digits, as a PDF name writes it, so names that differ stay apart.
+/// A name's text, safe to show: its characters as they read in UTF-8 ("Café" stays "Café"), but
+/// each byte of a `#`, of a control character (C0, DEL and C1, which a terminal may take as a
+/// command: a name can hold an escape as `#1B`) and of what isn't UTF-8 written as `#` and two hex
+/// digits, as a PDF name writes it. As a `#` is always written so, names that differ stay apart.
 fn name_text(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_string(),
-        Err(_) => {
-            bytes.iter().map(|&b| if b.is_ascii_graphic() && b != b'#' { char::from(b).to_string() } else { format!("#{b:02X}") }).collect()
+    let hex = |b: &[u8]| b.iter().map(|b| format!("#{b:02X}")).collect::<String>();
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c == '#' || c.is_control() {
+                text.push_str(&hex(c.encode_utf8(&mut [0; 4]).as_bytes()));
+            } else {
+                text.push(c);
+            }
         }
+        text.push_str(&hex(chunk.invalid()));
     }
+    text
 }
 
 /// Whether `hayro` loads `font`, whose program is in the file, in a stand-in: it can't read the
@@ -2465,6 +2474,35 @@ mod tests {
             );
             assert_eq!(names(pdf), named, "pattern {steps}");
         }
+    }
+
+    /// A font name holding a control character, as a hostile file can (`#1B` in a PDF name), is
+    /// said with that character written as `#` and hex, so the notice can't carry a terminal
+    /// escape; a plain name and one in another script read as they are (#2352).
+    #[test]
+    fn font_names_with_control_characters_are_written_with_hex() {
+        let stand_in = |names: &str| format!("fonts not in the file are drawn in a stand-in font: {names}");
+        let named = |base: &str| {
+            let font = format!("<< /Type /Font /Subtype /TrueType /BaseFont /{base} /Encoding /WinAnsiEncoding >>").into_bytes();
+            let pdf = pdf_of("0 0 72 36", "/Resources << /Font << /F1 5 0 R >> >>", b"BT /F1 12 Tf 5 10 Td (Hi) Tj ET", &[font]);
+            read_bytes("x", pdf, None, true).unwrap().lost.texts().map(str::to_string).collect::<Vec<_>>()
+        };
+        // ESC [ 3 1 m (red text), and a C1 control (U+009B, CSI) in UTF-8.
+        let escaped = named("Evil#1B#5B31mFont");
+        assert_eq!(escaped, [stand_in("Evil#1B[31mFont")]);
+        assert!(!escaped.concat().contains('\u{1B}'), "{escaped:?}");
+        assert_eq!(named("Evil#C2#9BFont"), [stand_in("Evil#C2#9BFont")]);
+        // A name `Tf` gives that the resources don't have, too.
+        let missing = pdf_of("0 0 72 36", "/Resources << /Font << >> >>", b"BT /F#1B#5B2J 12 Tf 5 10 Td (Hi) Tj ET", &[]);
+        let r = read_bytes("x", missing, None, true).unwrap();
+        assert_eq!(r.lost.texts().collect::<Vec<_>>(), [stand_in("/F#1B[2J (not in its resources)")]);
+        // Plain, and in another script: as they read.
+        assert_eq!(named("Arial"), [stand_in("Arial")]);
+        assert_eq!(named("Caf#C3#A9Sans"), [stand_in("CaféSans")]);
+        // A `#` of the name itself is written so too, so no two names read alike.
+        assert_eq!(name_text(b"A#1B"), "A#231B");
+        assert_ne!(name_text(b"A#1B"), name_text(b"A\x1B"));
+        assert_eq!(name_text(b"\x82\xA0Gothic"), "#82#A0Gothic");
     }
 
     /// Names that aren't UTF-8 (Shift-JIS) stay apart, written with `#` and hex as a PDF name
