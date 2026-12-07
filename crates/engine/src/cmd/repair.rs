@@ -5,15 +5,41 @@ use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 
+#[cfg(target_arch = "wasm32")]
+use super::reads::{no_read as prepare_reload, no_read as prepare_repair, no_read as prepare_archive};
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_reload(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    Ok(reload_ahead(s, p).into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_repair(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    Ok(repair_ahead(s, p).into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_archive(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    Ok(Some(archive_ahead(s, ctx.command, p)).into())
+}
+
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("layer.repairSource", "Repair Data Source", "Data › Data Source", repair_source).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("layer.repairSource", "Repair Data Source", "Data › Data Source", repair_source).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .read_ahead("Repair Data Source", false, prepare_repair)
+            .params(
             r#"{"layer"?: name|id (default: the active layer), "path": "the file or folder (a Zarr store, a File Geodatabase) the layer's data moved to", "table"?: "the dataset in a GeoPackage, GDAL or DuckDB file, or a raster's subdataset (default: the one the layer reads now)"}"#),
-        C::new("layer.reloadData", "Reload Data", "Data › Data Source", reload_data).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("layer.reloadData", "Reload Data", "Data › Data Source", reload_data).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .read_ahead("Reload Data", false, prepare_reload)
+            .params(
             r#"{"layer"?: "name|id (default: the active layer). Manually rereads linked local data, retaining presentation. Folder sources are not monitored; snapshots must be added again.", "discardEdits"?: "bool (default: false): explicitly discard pending GeoPackage edits. Undo restores in-memory edits and configuration, not overwritten files or historical streamed contents."}"#),
-        C::new("map.repairTiles", "Repair Tile Archive", "Layers", repair_tiles).inputs(archive_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("map.repairTiles", "Repair Tile Archive", "Layers", repair_tiles).inputs(archive_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .read_ahead("Repair Data Source", true, prepare_archive)
+            .params(
             r#"{"name"?: text | "index"?: number (0 = top) | "id"?: catalog id, "path": "the .pmtiles or .mbtiles file the archive moved to"}"#),
-        C::new("map.reloadTiles", "Reload Tile Archive", "Layers", reload_tiles).inputs(archive_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("map.reloadTiles", "Reload Tile Archive", "Layers", reload_tiles).inputs(archive_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .read_ahead("Reload Data", true, prepare_archive)
+            .params(
             r#"{"name": text | "index": number (0 = top) | "id": catalog id} (give one selector) — rereads a local PMTiles or MBTiles archive at its linked path, keeping its presentation; undo cannot restore overwritten file contents"#),
     ]
 }
@@ -339,7 +365,7 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 return Err(stale());
             }
             let name = l.name.clone();
-            super::raster::read_notices(s, &name, &mut new);
+            super::raster::read_notices(s, &name, &mut new, None);
             // A reloaded Zarr store: reads begun before it are not joined by its new requests.
             if let Some(zt) = &new.time_zarr {
                 s.zarr_reads.forget_shared(Some(&zt.store));
@@ -356,6 +382,7 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 || current.path != prior.path
                 || current.table != prior.table
                 || current.shapefile_crs != prior.shapefile_crs
+                || current.lidar_crs != prior.lidar_crs
                 || current.dbf_encoding != prior.dbf_encoding
                 || current.embedded != prior.embedded
                 || current.file_name != prior.file_name
@@ -559,7 +586,40 @@ fn compatible(
         Ok(())
     };
     let by = &l.symbol_by;
+    // A heat map's weight (a field or an expression) must still read; a numeric field it reads
+    // must stay numeric (#882 piece 8b).
+    let weight = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref());
+    if let Some(w) = weight
+        && let Ok(e) = query::parse_fields(w, &l.dataset)
+    {
+        // Every field it reads stays (a field named like a literal, `null`, would otherwise read
+        // as the literal), and one that holds numbers keeps holding them.
+        let reads: Vec<&rustgis_data::Field> =
+            l.dataset.fields.iter().enumerate().filter(|(i, _)| query::reads_field(&e, *i)).map(|(_, f)| f).collect();
+        let now = |name: &str| candidate.field_index(name).and_then(|j| candidate.fields.get(j));
+        let gone: Vec<&str> = reads.iter().filter(|f| now(&f.name).is_none()).map(|f| f.name.as_str()).collect();
+        if !gone.is_empty() {
+            return Err(format!(
+                "{path} has no field {}, which {}'s heat map weight reads: choose a file that has them",
+                gone.join(", "),
+                l.name
+            ));
+        }
+        let text: Vec<&str> = reads
+            .iter()
+            .filter(|f| f.ty.is_numeric() && now(&f.name).is_some_and(|g| !g.ty.is_numeric()))
+            .map(|f| f.name.as_str())
+            .collect();
+        if !text.is_empty() {
+            return Err(format!(
+                "{path}: field {} must remain numeric for {}'s heat map weight; choose a source with numeric declarations",
+                text.join(", "),
+                l.name
+            ));
+        }
+    }
     for e in [
+        weight,
         l.renderer.expression(),
         l.definition_query.as_deref(),
         by.size.as_deref(),

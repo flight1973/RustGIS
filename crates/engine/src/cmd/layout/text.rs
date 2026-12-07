@@ -146,6 +146,50 @@ pub(crate) fn align_footer(
 
 pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends, scale bars, tables and colorbars take textSize";
 
+/// What a scale bar's `fit` given alongside a division asked for by length says (#3741): the
+/// divisions take the length asked, so the fit isn't read.
+pub(in crate::cmd::layout) const FIT_UNREAD: &str = "fit isn't read while divisionValue is given: the divisions take the length asked";
+
+/// Says, once, that the `fit` `p` gives isn't read when scale bar `id` has a division asked for by
+/// length (#3741), rather than storing it without a word.
+pub(in crate::cmd::layout) fn say_fit_unread(s: &mut Session, li: usize, id: u32, p: &Value) {
+    let fixed = s.project.layouts.get(li).and_then(|l| l.element(id)).is_some_and(|e| e.kind.scale_bar_uses_division_value());
+    if fixed && p.get("fit").is_some_and(|v| !v.is_null()) {
+        s.notify(FIT_UNREAD.to_string(), false);
+    }
+}
+
+/// What the scale bar `id` of the layout `li`, of asked divisions (#3741), needs past its box:
+/// its name, the width its divisions need and its box's width, in millimetres. It is drawn whole,
+/// past the box's right edge. Asked wherever the bar or its frame's view changes, since either
+/// changes the length the divisions need.
+fn bar_needed_width(s: &Session, li: usize, id: u32) -> Option<(String, f64, f64)> {
+    let l = s.project.layouts.get(li)?;
+    let e = l.element(id)?;
+    rustgis_render::layout::scale_bar_needed_width_mm(l, &s.project.maps, e).map(|w| (e.name.clone(), w, e.w))
+}
+
+/// Says, in one notice, which of the scale bars `ids` of the layout `li` are drawn past their
+/// boxes and the width each needs: one bar by itself, several with their count.
+pub(in crate::cmd::layout) fn say_bars_needed_width(s: &mut Session, li: usize, ids: &[u32]) {
+    let past: Vec<_> = ids.iter().filter_map(|&id| bar_needed_width(s, li, id)).collect();
+    match past.as_slice() {
+        [] => {}
+        [(name, needed, w)] => {
+            s.warn(format!("{name}: its divisions need a box {needed:.1} mm wide; drawn past its {w:.1} mm box's right edge"));
+        }
+        many => {
+            let each: Vec<String> =
+                many.iter().map(|(name, needed, w)| format!("{name} needs {needed:.1} mm (its box {w:.1} mm)")).collect();
+            s.warn(format!(
+                "{} scale bars' divisions need wider boxes; drawn past their boxes' right edges: {}",
+                many.len(),
+                each.join(", ")
+            ));
+        }
+    }
+}
+
 /// Says how many lines of the text `id` of the layout `li` don't fit its box (#2346), as the
 /// layout view and an export count them: on the series' current page, measured at 300 dpi as a
 /// wrapped text is broken, and, a notice of its own, that its ink runs off the page (#2703). A
@@ -153,21 +197,37 @@ pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends, sc
 /// `id`, whether its box is too short for its labels or one runs off the page (#2581). A legend's
 /// title is said as a text's lines are, its wrapped lines that its box has no height for (#3129).
 pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, lines: bool) {
-    let bar = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
-        Some(ElementKind::Text { .. } | ElementKind::Legend { .. }) => false,
-        Some(ElementKind::ScaleBar { .. }) => true,
-        _ => return,
-    };
-    let Some(loss) = text_fit_loss(s, li, id) else { return };
-    // A scale bar's labels (#2581): its box too small for them, or one off the page.
-    let notices = if bar {
-        rustgis_render::layout::scale_bar_fit_notices(&[loss])
-    } else {
-        let left_out = rustgis_render::layout::lines_left_out_notice(&loss).filter(|_| lines);
-        left_out.into_iter().chain(rustgis_render::layout::off_page_notice(&loss)).collect()
-    };
-    for notice in notices {
-        s.warn(notice);
+    say_text_fits(s, li, &[id], lines);
+}
+
+/// [`say_text_fit`] for each of the elements `ids`, measured from one placement of the layout
+/// (#3925): the elements that follow a frame, when it changes.
+pub(in crate::cmd::layout) fn say_text_fits(s: &mut Session, li: usize, ids: &[u32], lines: bool) {
+    let kinds: Vec<(u32, bool)> = ids
+        .iter()
+        .filter_map(|&id| match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
+            Some(ElementKind::Text { .. } | ElementKind::Legend { .. }) => Some((id, false)),
+            Some(ElementKind::ScaleBar { .. }) => Some((id, true)),
+            _ => None,
+        })
+        .collect();
+    let bars: Vec<u32> = kinds.iter().filter(|(_, bar)| *bar).map(|(id, _)| *id).collect();
+    if !bars.is_empty() {
+        say_bars_needed_width(s, li, &bars);
+    }
+    let measured: Vec<u32> = kinds.iter().map(|(id, _)| *id).collect();
+    for loss in text_fit_losses(s, li, &measured) {
+        let bar = kinds.iter().any(|(id, is_bar)| *id == loss.id && *is_bar);
+        // A scale bar's labels (#2581): its box too small for them, or one off the page.
+        let notices = if bar {
+            rustgis_render::layout::scale_bar_fit_notices(std::slice::from_ref(&loss))
+        } else {
+            let left_out = rustgis_render::layout::lines_left_out_notice(&loss).filter(|_| lines);
+            left_out.into_iter().chain(rustgis_render::layout::off_page_notice(&loss)).collect()
+        };
+        for notice in notices {
+            s.warn(notice);
+        }
     }
 }
 
@@ -186,7 +246,7 @@ pub(in crate::cmd::layout) fn say_off_page(s: &mut Session, li: usize, id: u32) 
 /// [`rustgis_render::layout::element_off_page`] finds it: `None` when it doesn't, or isn't there.
 pub(in crate::cmd::layout) fn off_page(s: &Session, li: usize, id: u32) -> Option<rustgis_render::layout::OffPage> {
     let l = s.project.layouts.get(li)?;
-    l.element(id).and_then(|e| rustgis_render::layout::element_off_page(l, e))
+    rustgis_render::layout::element_off_page_placed(l, &s.project.maps, id)
 }
 
 /// [`say_off_page`] when the way the element `id` runs off the page differs from `before`, as a
@@ -255,30 +315,45 @@ pub(in crate::cmd::layout) fn say_text_statistics(s: &mut Session, li: usize, id
     }
 }
 
-/// What the element `id` of the layout `li` loses of its text on the page its series shows, as
-/// an export at 300 dpi measures it ([`rustgis_render::layout::text_loss`]).
-pub(in crate::cmd::layout) fn text_fit_loss(s: &mut Session, li: usize, id: u32) -> Option<rustgis_render::layout::TextLoss> {
-    let l = s.project.layouts.get(li)?;
+/// Whether `kind` is a text that shows the page's number or name, so it needs the series.
+fn reads_page_token(kind: &ElementKind) -> bool {
+    matches!(kind, ElementKind::Text { text, .. }
+        if rustgis_map::layout::PAGE_TOKENS.iter().any(|(token, _)| *token != "{layout}" && text.contains(token)))
+}
+
+/// What each of the elements `ids` that is there loses of its text on the page its series shows, as
+/// an export at 300 dpi measures it ([`rustgis_render::layout::text_losses_of`]), from one placement
+/// of the layout.
+pub(crate) fn text_fit_losses(s: &mut Session, li: usize, ids: &[u32]) -> Vec<rustgis_render::layout::TextLoss> {
+    let Some(l) = s.project.layouts.get(li) else { return Vec::new() };
+    let ids: Vec<u32> = ids.iter().copied().filter(|&id| l.element(id).is_some()).collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
     let page = l.series.as_ref().map_or(0, |sr| sr.page);
-    let reads_page = matches!(&l.element(id)?.kind, ElementKind::Text { text, .. }
-        if rustgis_map::layout::PAGE_TOKENS.iter().any(|(token, _)| *token != "{layout}" && text.contains(token)));
-    let series = if reads_page {
+    let reads_page = |l: &rustgis_map::layout::Layout, id: u32| l.element(id).is_some_and(|e| reads_page_token(&e.kind));
+    let (series, ids) = if ids.iter().any(|&id| reads_page(l, id)) {
         match series_info(s, li, page) {
-            Ok(series) => series,
+            Ok(series) => (series, ids),
+            // The page's number and name can't be filled in, so the texts that read them aren't
+            // measured; the others don't depend on the series.
             Err(error) => {
                 s.warn(error);
-                return None;
+                let l = s.project.layouts.get(li);
+                let others = ids.into_iter().filter(|&id| !l.is_some_and(|l| reads_page(l, id))).collect();
+                (None, others)
             }
         }
     } else {
-        None
+        (None, ids)
     };
+    let Some(l) = s.project.layouts.get(li) else { return Vec::new() };
     let info = rustgis_render::layout::PageInfo {
         page: page + 1,
         pages: series.as_ref().map_or(1, |i| i.0),
         page_name: series.map(|i| i.1).unwrap_or_default(),
     };
-    rustgis_render::layout::text_loss(l, &s.project.maps, 300.0, &info, id)
+    rustgis_render::layout::text_losses_of(l, &s.project.maps, 300.0, &info, &ids)
 }
 
 /// What a text is given that changes the lines it breaks into or the room they have, or shows it

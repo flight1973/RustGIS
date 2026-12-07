@@ -16,7 +16,7 @@ pub(super) fn long_commands(boundaries: bool) {
     std::fs::create_dir_all(&dir.0).unwrap();
     let out = |f: &str| dir.0.join(f).display().to_string();
     // The reads made ahead that run here, checked at the end against every one there is
-    // (`reads::IN_BACKGROUND` and the table edits).
+    // (declared reads and table edits).
     let covered = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let read = |fixture: &Session, command: &'static str, p: &Value| {
         covered.borrow_mut().insert(command);
@@ -27,18 +27,20 @@ pub(super) fn long_commands(boundaries: bool) {
         // A few sample rows and simple shapes exercise the same commands without a world-sized
         // overlay on every retry. Fields, names and renderers remain those of the sample.
         for layer in &mut s.map_mut().layers {
-            layer.dataset.features.truncate(4);
-            for (i, feature) in layer.dataset.features.iter_mut().enumerate() {
-                use rustgis_data::{Coord, Geometry};
-                let x = 10.0 + i as f64 * 0.01;
-                let a = Coord::new(x, 45.0);
-                let b = Coord::new(x + 0.02, 45.03);
-                feature.geometry = feature.geometry.as_ref().map(|g| match g {
-                    Geometry::Point(_) => Geometry::Point(Coord::new(x, 45.005 + i as f64 * 0.005)),
-                    Geometry::Line(_) => Geometry::Line(vec![vec![a, b]]),
-                    _ => Geometry::Polygon(vec![vec![vec![a, Coord::new(b.x, a.y), b, Coord::new(a.x, b.y), a]]]),
-                });
-            }
+            layer.dataset.features.truncate_rows(4);
+            layer.dataset.features.edit_rows(|rows| {
+                for (i, feature) in rows.iter_mut().enumerate() {
+                    use rustgis_data::{Coord, Geometry};
+                    let x = 10.0 + i as f64 * 0.01;
+                    let a = Coord::new(x, 45.0);
+                    let b = Coord::new(x + 0.02, 45.03);
+                    feature.geometry = feature.geometry.as_ref().map(|g| match g {
+                        Geometry::Point(_) => Geometry::Point(Coord::new(x, 45.005 + i as f64 * 0.005)),
+                        Geometry::Line(_) => Geometry::Line(vec![vec![a, b]]),
+                        _ => Geometry::Polygon(vec![vec![vec![a, Coord::new(b.x, a.y), b, Coord::new(a.x, b.y), a]]]),
+                    });
+                }
+            });
             layer.touch_geometry();
         }
     }
@@ -130,7 +132,10 @@ pub(super) fn long_commands(boundaries: bool) {
     fn listed<'a>(l: &[(&'a str, Value)]) -> std::collections::BTreeSet<&'a str> {
         l.iter().map(|(c, _)| *c).collect()
     }
-    let registered = crate::cmd::workflows::IN_BACKGROUND.iter().map(|(c, ..)| *c).collect::<std::collections::BTreeSet<_>>();
+    let registered = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::Raster { .. }).then_some(spec.id))
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(listed(&rasters), registered, "add a new background raster command here");
     for (command, p) in &rasters {
         // Embeddings and STAC bands read from the network beyond their first check. Keep the
@@ -159,7 +164,10 @@ pub(super) fn long_commands(boundaries: bool) {
     s.run("report.new", &json!({"layer": "Cities"})).unwrap();
     // A standalone table to export ranked and limited.
     s.run("layer.addDataText", &json!({"fileName": "ranks.csv", "text": "name,score\na,1\nb,3\n"})).unwrap();
-    let registered = crate::cmd::exports::IN_BACKGROUND.iter().map(|(c, ..)| *c).collect::<std::collections::BTreeSet<_>>();
+    let registered = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::Export { .. }).then_some(spec.id))
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(listed(&exports), registered, "add a new background export here");
     // Reuse the same origin and generation on every retry (each package's own identity is new, and
     // `comparable` blanks it). The open area includes a real streamed layer to exercise
@@ -179,6 +187,15 @@ pub(super) fn long_commands(boundaries: bool) {
         if block {
             s.run("map.terrain", &json!({"off": true})).unwrap();
         }
+    }
+
+    // Exercise the source scan and each streamed writer with a small linked layer.
+    let mut linked = session(&s);
+    let path = out("linked.shp");
+    linked.run("share.exportLayer", &json!({"layer": "Squares", "path": path})).unwrap();
+    linked.run("layer.addData", &json!({"path": path, "name": "Linked squares", "stream": true})).unwrap();
+    for file in ["streamed.shp", "streamed.kml", "streamed.kmz", "streamed.gpx"] {
+        exercise(&linked, "share.exportLayer", &json!({"layer": "Linked squares", "path": out(file)}), Kind::Export, &dir.0, boundaries);
     }
 
     // Opening a field package from home keeps the rows it gave on a read of its own
@@ -226,6 +243,25 @@ pub(super) fn long_commands(boundaries: bool) {
         s.run("share.exportLayer", &json!({"layer": "Cities", "path": out(file)})).unwrap();
         read(&s, "layer.addData", &json!({"path": out(file), "stream": true}));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = out("tiled.tif");
+        std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        crate::cmd::raster::HELD_WHOLE.with(|limit| {
+            let before = limit.replace(Some(1));
+            read(&s, "layer.addData", &json!({"path": path}));
+            limit.set(before);
+        });
+    }
+    {
+        use base64::Engine;
+        let cloud = super::las_bytes(&[(1000.0, 1500.0, 300.0, 2)]);
+        let path = out("survey.las");
+        std::fs::write(&path, &cloud).unwrap();
+        read(&s, "layer.addData", &json!({"path": path, "crs": "EPSG:3857"}));
+        let data = base64::engine::general_purpose::STANDARD.encode(cloud);
+        read(&s, "layer.addDataBytes", &json!({"fileName": "survey.las", "data": data, "crs": "EPSG:3857"}));
+    }
     // Past the first few thousand features, the GeoJSON scan looks at Cancel again.
     let many: Vec<Value> = (0..4097)
         .map(|i| json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0 + f64::from(i) * 1e-4, 45.0]}}))
@@ -263,6 +299,21 @@ pub(super) fn long_commands(boundaries: bool) {
         read(&point, "identify", &json!({"lon": at.x, "lat": at.y, "mode": "visible"}));
         read(&point, "raster.spectral", &json!({"layer":id,"points":[[at.x,at.y],[at.x,at.y]]}));
         read(&point, "raster.spectral", &json!({"layer":id,"zone":"Squares"}));
+        let surface = point.map().layer(id).unwrap().name.clone();
+        point.map_mut().editing.settings.elevation = rustgis_map::design::Elevation::Surface(surface);
+        let target = point.map_mut().add_dataset(rustgis_data::Dataset::new("Surface points", rustgis_data::GeometryType::Point, vec![]));
+        let geometry = json!({"type":"Point","coordinates":[at.x,at.y]});
+        read(&point, "edit.addFeature", &json!({"layer":target,"geometry":geometry}));
+        read(&point, "edit.addPoint", &json!({"layer":target,"x":at.x,"y":at.y}));
+        let text = json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":geometry,"properties":{}}]}).to_string();
+        read(&point, "edit.paste", &json!({"layer":target,"text":text}));
+        let lines = point.map_mut().add_dataset(rustgis_data::Dataset::new("Surface lines", rustgis_data::GeometryType::Polyline, vec![]));
+        read(&point, "edit.traverse", &json!({"layer":lines,"start":[at.x,at.y],"legs":[{"distance":1.,"bearing":90.}]}));
+        let polygons =
+            point.map_mut().add_dataset(rustgis_data::Dataset::new("Surface polygons", rustgis_data::GeometryType::Polygon, vec![]));
+        let merc = rustgis_geom::lonlat_to_merc(at);
+        read(&point, "edit.addBox", &json!({"layer":polygons,"box":{"center":[merc.x,-merc.y],"width":1.,"height":1.,"angle":0.}}));
+        read(&point, "edit.addCircle", &json!({"layer":polygons,"circle":{"center":[merc.x,-merc.y],"radius":1.}}));
     }
     // A PDF's page is read on the same queue: the file, then its drawing, Cancel looked at between
     // (#2336).
@@ -280,7 +331,7 @@ pub(super) fn long_commands(boundaries: bool) {
             vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
         );
         for i in 0..64 {
-            table.features.push(rustgis_data::Feature { id: i + 1, geometry: None, attrs: vec![rustgis_data::Value::Int(i as i64)] });
+            table.features.push_row(rustgis_data::Feature { id: i + 1, geometry: None, attrs: vec![rustgis_data::Value::Int(i as i64)] });
         }
         let data = base64::engine::general_purpose::STANDARD.encode(rustgis_data::source::parquet::write(&table).unwrap());
         read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
@@ -368,7 +419,11 @@ pub(super) fn long_commands(boundaries: bool) {
         ("edit.calculateField", json!({"table": "calc", "field": "n", "expression": "n * 2"})),
         ("edit.delete", json!({"table": "calc", "rows": [0]})),
     ];
-    assert_eq!(listed(&edits), crate::cmd::edit::TABLE_EDITS.iter().map(|(id, ..)| *id).collect(), "add a new table worker here");
+    let table_edits = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::TableEdit { .. }).then_some(spec.id))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(listed(&edits), table_edits, "add a new table worker here");
     for (command, p) in edits {
         read(&s, command, &p);
         let script = json!({"script": format!("{command} {p}")});
@@ -486,16 +541,16 @@ pub(super) fn long_commands(boundaries: bool) {
     for (command, why) in exempt {
         assert!(!covered.contains(command), "{command} is run here: take it out of the exemptions ({why})");
     }
-    let registered = crate::cmd::reads::IN_BACKGROUND
-        .iter()
-        .map(|(c, _)| *c)
-        .chain(crate::cmd::edit::TABLE_EDITS.iter().map(|(c, ..)| *c))
+    let registered = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| spec.off_the_window.read().is_some().then_some(spec.id))
+        .chain(table_edits)
         .collect::<std::collections::BTreeSet<_>>();
     let known = covered.iter().copied().chain(exempt.iter().map(|(c, _)| *c)).collect::<std::collections::BTreeSet<_>>();
     // The boundary sweep leaves out the reads that keep first-check coverage only, so the first-check
     // run is the one that must reach every read.
     if !boundaries {
-        assert_eq!(known, registered, "a command read ahead (reads::IN_BACKGROUND) is run here, or exempted with the reason it isn't");
+        assert_eq!(known, registered, "a declared read-ahead command is run here, or exempted with the reason it isn't");
     }
 }
 
@@ -602,6 +657,16 @@ fn history(s: &Session) -> Value {
 /// A fresh session with meaningful Undo and Redo, on the same fixture, for each boundary.
 fn session(fixture: &Session) -> Session {
     let mut s = Session::new(fixture.project.clone());
+    // restore recreates the same fixture bytes with new file identities between runs. Refresh
+    // only at this fresh-session boundary, never before the immediate retry after Cancel.
+    for layer in &mut s.map_mut().layers {
+        if let Some(raster) = layer.raster.as_mut().filter(|r| r.in_place)
+            && let (Some(path), Some(data)) = (&raster.path, &mut raster.data)
+            && let Some(revision) = rustgis_data::raster::FileRevision::of(std::path::Path::new(path))
+        {
+            std::sync::Arc::make_mut(data).set_embedded_source_revision(revision);
+        }
+    }
     s.active_layout = fixture.active_layout;
     s.active_layer = fixture.active_layer;
     for name in ["Cities before", "Cities", "Cities redo"] {

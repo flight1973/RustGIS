@@ -4,6 +4,7 @@ pub mod arcgis;
 pub(crate) mod block_model;
 pub mod catalogs;
 pub mod clipboard;
+pub(crate) mod clipboard_source;
 pub mod connections;
 pub mod copernicus;
 pub mod cube;
@@ -65,6 +66,7 @@ pub mod sql;
 pub mod stac;
 pub mod stac_area;
 pub mod stac_bands;
+pub mod surface;
 pub mod table_stats;
 pub(crate) mod terrain_blocks;
 pub mod tile_export;
@@ -76,6 +78,9 @@ pub mod whole;
 pub mod workflows;
 pub mod workspace;
 pub mod zarr;
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -146,6 +151,21 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(nldi::commands());
     v.extend(time::commands());
     v
+}
+
+/// Looks up a built-in command by id without a session.
+pub fn spec(id: &str) -> Option<&'static CommandSpec> {
+    static SPECS: OnceLock<HashMap<&'static str, CommandSpec>> = OnceLock::new();
+    SPECS
+        .get_or_init(|| {
+            let commands = all();
+            let mut by_id = HashMap::with_capacity(commands.len());
+            for command in commands {
+                by_id.entry(command.id).or_insert(command);
+            }
+            by_id
+        })
+        .get(id)
 }
 
 /// Parse a user-supplied CRS and report an explicit WKT compatibility choice, or a shift its WKT

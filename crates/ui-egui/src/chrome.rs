@@ -675,6 +675,11 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         sep(ui, t);
         crate::exportjob::status(app, ui, t);
     }
+    #[cfg(target_arch = "wasm32")]
+    if crate::surfaceui::busy(app) {
+        sep(ui, t);
+        crate::surfaceui::status(app, ui);
+    }
     // A file read for Add Data, or a layer's features for Load All.
     #[cfg(not(target_arch = "wasm32"))]
     if crate::readjob::showing(app) {
@@ -735,8 +740,7 @@ pub(crate) const FINGER: f32 = 48.0;
 /// The width of a finger's strip's Cancel.
 const FINGER_CANCEL: f32 = 88.0;
 
-/// Restored local FlatGeobuf layers classify dates off the frame, including hidden maps.
-/// This status keeps progress and Cancel available until those scans finish.
+/// Shows progress and Cancel while local layers reopen off the frame, including hidden maps.
 #[cfg(not(target_arch = "wasm32"))]
 fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     let sources: Vec<_> = app
@@ -756,7 +760,9 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     sep(ui, t);
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
-    ui.label(egui::RichText::new(tl!("Reading dates…")).size(size.text).color(t.text_dim));
+    let label =
+        if sources.iter().any(|(source, _)| source.lidar_crs.is_some()) { tl!("Opening layers…") } else { tl!("Reading dates…") };
+    ui.label(egui::RichText::new(label).size(size.text).color(t.text_dim));
     let (done, total) =
         sources.iter().fold((0u64, 0u64), |(done, total), (_, (d, n, _))| (done.saturating_add(*d), total.saturating_add(*n)));
     if total > 0 && sources.iter().all(|(_, (_, n, _))| *n > 0) {
@@ -805,6 +811,11 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// Whether work is running that the status bar shows with its progress and Cancel: an export, a
 /// file or a layer being read, a download, a plugin command's summary.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    if crate::surfaceui::busy(app) {
+        return true;
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || !app.session.plugin_summaries().is_empty() {
         return true;
@@ -814,6 +825,9 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
 
 /// That work's progress and Cancel, as the status bar draws them, for a shell without one.
 pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
+    #[cfg(target_arch = "wasm32")]
+    crate::surfaceui::status(app, ui);
+
     let t = Tokens::get(ui.ctx());
     if history_jump_status(app, ui) {
         sep(ui, &t);
@@ -835,20 +849,20 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     }
 }
 
-/// Whether a restored layer's dates are still being read ([`source_open_status`] shows them).
+/// Whether a restored local layer is still opening ([`source_open_status`] shows its progress).
 #[cfg(not(target_arch = "wasm32"))]
 fn sources_opening(app: &RustGisApp) -> bool {
     app.session.project.maps.iter().flat_map(|m| &m.layers).filter_map(|l| l.source.as_ref()).any(|s| s.opening_progress().is_some())
 }
 
-/// Whether Parquet tables are being read by range, or windows or PDF pages off the frame (none
-/// in the browser).
+/// Whether Parquet tables are being read by range, or windows or PDF pages off the frame (PDF
+/// pages on the desktop only).
 fn reads_under_way(app: &RustGisApp) -> bool {
-    if !app.ui.table_reads.is_empty() {
+    if !app.ui.table_reads.is_empty() || !app.ui.window_reads.is_empty() {
         return true;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    return !app.ui.window_reads.is_empty() || !app.ui.page_reads.is_empty() || !app.ui.page_queue.is_empty();
+    return !app.ui.page_reads.is_empty() || !app.ui.page_queue.is_empty();
     #[cfg(target_arch = "wasm32")]
     false
 }
@@ -1160,24 +1174,25 @@ fn plain_undo(b: &crate::keymap::Binding) -> bool {
     b.command == "edit.undo" && (b.params.is_null() || b.params.as_object().is_some_and(serde_json::Map::is_empty))
 }
 
-/// The shortcuts of a window that holds only a part of the app, the Script editor's: those with
-/// Ctrl (⌘), as [`shortcuts`] takes them. A key without it, and the clipboard's, are the
-/// window's own, never the map's or the layers'.
-pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
+/// The shortcuts of a window that holds only a part of the app (the Script editor's, the attribute
+/// table's): those with Ctrl (⌘), as [`shortcuts`] takes them, acting as in `pane`, the part's,
+/// not the one last used in the main window. A key without it, and the clipboard's, are the
+/// window's own, never the map's or the layers': in the table's, Delete deletes its selected rows,
+/// as it does in the table under the map, unless a cell, a box or a menu has the key.
+pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: Pane) {
     if behind_a_dialog(app, ctx) {
         return;
     }
     let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
-    // The window is a pane of its own, as the Script pane is: not the one last used in the main
-    // window, whose rows or layers a key here would take.
-    let pane = Pane::Other;
+    let delete_rows =
+        pane == Pane::Table && !typing && !text_field && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused()).is_none();
     let element = app.session.active_layout.is_some() && app.layout.selected.is_some();
     let sketching = sketch_takes_keys(app, typing || text_field);
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
         for b in keymap.match_order() {
-            if !b.chord.command
+            if (!b.chord.command && !(delete_rows && b.command == "edit.delete"))
                 || crate::keymap::is_clipboard(b.chord)
                 || text_takes(Some(b.chord), typing, text_field)
                 || (b.command == "select.all" && select_all_left_alone(app, pane, typing || text_field))
@@ -1235,7 +1250,9 @@ fn typing(app: &RustGisApp, ctx: &egui::Context) -> bool {
         || crate::completion::menu_is_open(ctx)
         || crate::crspicker::list_is_open(ctx)
         || crate::searchbox::had_focus(&app.ui.search, pass)
-        || crate::table::had_focus(&app.table, pass)
+        // Not the pass count of the table's own window, once it holds the cells.
+        || ((!app.table.window.out || ctx.embed_viewports() || ctx.viewport_id() != egui::ViewportId::ROOT)
+            && crate::table::had_focus(&app.table, pass))
         // Not the pass count of the script's own window, once it holds the find bar.
         || ((!app.workflow.script_window.out || ctx.embed_viewports() || ctx.viewport_id() != egui::ViewportId::ROOT)
             && app.workflow.script_find.had_focus(pass))
@@ -1324,12 +1341,22 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
         if id == "ui.layoutNudge" {
             let (dx, dy) = (p["dx"].as_f64().unwrap_or(0.0), p["dy"].as_f64().unwrap_or(0.0));
             if let (Some(li), Some(el)) = (app.session.active_layout, app.layout.selected)
-                && let Some((x, y)) =
-                    app.session.project.layouts.get(li).and_then(|l| l.element(el)).filter(|e| !e.locked).map(|e| (e.x + dx, e.y + dy))
+                && let Some(layout) = app.session.project.layouts.get(li)
+                && let Some(element) = layout.element(el).filter(|e| !e.locked)
             {
-                let key = app.layout.nudge_key(li, el, ctx.input(|i| i.time));
-                app.session.merge_undo(key);
-                let _ = app.run("layout.update", json!({"layout": li, "element": el, "x": x, "y": y}));
+                // An anchored element's anchor moves by the same distance on the page, not its box.
+                let instance = layout.instance_id();
+                let nudge = crate::layoutview::nudged(layout, &app.session.project.maps, element, (dx, dy));
+                if nudge.is_none() {
+                    crate::layoutview::say_no_place(&mut app.session);
+                }
+                if let Some(mut p) = nudge {
+                    p["layout"] = json!(li);
+                    p["element"] = json!(el);
+                    let key = app.layout.nudge_key(instance, el, ctx.input(|i| i.time));
+                    app.session.merge_undo(key);
+                    let _ = app.run("layout.update", p);
+                }
             }
             continue;
         }
@@ -1420,6 +1447,17 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             && let Some(dialog) = renames_view(app, pane)
         {
             let _ = app.run("ui.dialog", json!({"name": dialog}));
+            continue;
+        }
+        // In a layer's table, Delete is the toolbar's Delete selected rows: never a layout's
+        // element or the vertex being edited.
+        if pane == Pane::Table && id == "edit.delete" && !targeted_delete && app.session.table_layer.is_some() {
+            match why_disabled(app, id) {
+                Some(why) => cannot_run(app, tl_raw!("Delete"), tl_raw!(why)),
+                None => {
+                    let _ = app.run_by_user(id, p);
+                }
+            }
             continue;
         }
         // With Edit Vertices, Delete removes the chosen vertex rather than the feature.
@@ -1560,73 +1598,11 @@ fn renames_view(app: &RustGisApp, pane: Pane) -> Option<&'static str> {
     }
 }
 
-/// Whether a UI command is available on the current platform.
+/// Whether Command Search and shortcut settings offer a command on this platform.
 pub(crate) fn command_available(id: &str, web: bool) -> bool {
-    !web || !matches!(
-        id,
-        "ui.checkUpdate"
-            | "ui.mcpRelay"
-            | "ui.themeLoad"
-            | "ui.themeReload"
-            | "ui.reloadData"
-            | "layer.reloadData"
-            | "map.reloadTiles"
-            | "map.repairTiles"
-    )
+    !web || (!matches!(id, "layer.reloadData" | "map.reloadTiles" | "map.repairTiles")
+        && crate::uicmds::ui_command(id).is_none_or(|c| c.web))
 }
-
-/// The `ui.*` commands Command Search lists: (id, label, ribbon location).
-pub(crate) const UI_COMMANDS: &[(&str, &str, &str)] = &[
-    ("ui.spectral.clearZone", "Clear Spectral Zone Result", "Imagery › Image Analysis"),
-    ("ui.shortcuts.import", "Import Keyboard Shortcuts…", "Settings › Customize › Keyboard Shortcuts"),
-    ("ui.shortcuts.export", "Export Keyboard Shortcuts…", "Settings › Customize › Keyboard Shortcuts"),
-    ("ui.customizeShortcuts", "Keyboard Shortcuts", "Settings › Customize"),
-    ("ui.addData", "Add Data…", "Home › Add"),
-    ("ui.addDelimited", "Add Delimited Text…", "Home › Add › Add Data"),
-    ("ui.addDxf", "Import DXF…", "Home › Add › Add Data"),
-    ("ui.addUrl", "Add Data From URL…", "Home › Add › Add Data"),
-    ("ui.addZarr", "Add Zarr Variable…", "Home › Add › Add Data"),
-    ("ui.addService", "Add From Service…", "Home › Add › Add Data"),
-    ("ui.searchOpenData", "Search Open Data…", "Home › Add › Web Data"),
-    ("ui.stac.planet", "Planet Open Data…", "Home › Add › Web Data"),
-    ("ui.stac.portolan", "Portolan…", "Home › Add › Web Data"),
-    ("ui.stac.sentinel2", "Sentinel-2 Explorer…", "Home › Add › Web Data"),
-    ("ui.stac.vantor", "Vantor…", "Home › Add › Web Data"),
-    ("ui.stac.usgsLidar", "USGS LiDAR…", "Home › Add › Web Data › United States"),
-    ("ui.pane.sources", "Data Sources", "Home › Add"),
-    ("ui.plugins", "Plugin Manager…", "Plugins"),
-    ("ui.extensions", "Extensions…", "Plugins › Extensions"),
-    ("ui.mcpRelay", "MCP Relay", "Help › Help"),
-    ("ui.pane.geoprocessing", "Tools Pane", "View › Windows"),
-    ("ui.pane.symbology", "Symbology Pane", "Style › Drawing"),
-    ("ui.pane.annotation", "Annotate", "Analyze › Annotate"),
-    ("ui.pane.labeling", "Labeling Pane", "View › Windows"),
-    ("ui.pane.layerProperties", "Layer Properties Pane", "View › Windows"),
-    ("ui.pane.diagnosticLog", "Messages", "View › Windows"),
-    ("ui.pane.assistant", "AI Assistant", "Analyze › AI"),
-    ("ui.pane.sql", "SQL Pane", "Analyze › Workflows"),
-    ("ui.pane.script", "Script", "Analyze › Geoprocessing"),
-    ("ui.script.window", "Script in Its Own Window", "Analyze › Geoprocessing"),
-    ("ui.pane.directions", "Directions", "Home › Navigate"),
-    ("ui.pane.bookmarks", "Bookmarks Pane", "Home › Navigate › Bookmarks"),
-    ("ui.theme", "Toggle Dark Mode", "Settings › Theme"),
-    ("ui.themeFile", "Follow the System", "Settings › Theme"),
-    ("ui.themeLoad", "Load a Theme from File…", "Settings › Theme"),
-    ("ui.themeReload", "Reload Themes", "Settings › Theme"),
-    ("ui.scale", "Reset Interface Scale", "Settings › Theme"),
-    ("ui.datumGrids", "Toggle Downloading Datum Grids", "Settings › Datum Grids"),
-    ("ui.sharpTiles", "Toggle Sharp Tiles on HiDPI Displays", "Settings › Map Tiles"),
-    ("ui.map.gpu", "Toggle GPU Rendering", "View"),
-    ("ui.importShapefile", "Import Shapefile with Projection…", "Home › Add"),
-    ("ui.measurementUnits", "Toggle Imperial Measurements", "Home › Inspect › Measure"),
-    ("ui.coordinateFormat", "Next Coordinate Format", "View"),
-    ("ui.moveSharedVertices", "Shared Vertices", "Edit › Features"),
-    ("ui.traceEdges", "Trace", "Edit › Features"),
-    ("ui.exportMap", "Export Map…", "Publish › Output"),
-    ("ui.checkUpdate", "Check for Updates…", "Help › Help"),
-    ("ui.reportProblem", "Report a Problem", "Help › Help"),
-    ("ui.touchInterface", "Use the Touch Interface", "View › Interface"),
-];
 
 /// Command Search's interactive entry points. These collect input without changing the engine API.
 #[derive(Clone, Copy)]
@@ -1714,6 +1690,8 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "project.importGeolibre" => OpenItem("geolibreProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "style.save" => SaveItem("styles"),
+        "raster.curve" => Pane(RightPane::Symbology),
+        "raster.saveCurve" => SaveItem("toneCurve"),
         "ramp.add" => OpenItem("ramps"),
         "ramp.save" => SaveItem("ramps"),
         "layout.import" => Command("ui.importLayout"),
@@ -2132,7 +2110,7 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                 hits.push((format!("panel:{}", m.id), label, format!("{} › {}", tl!("Plugins"), m.translate(lang, &m.name))));
             }
         }
-        for &(id, label, loc) in UI_COMMANDS {
+        for (id, label, loc) in crate::uicmds::search_entries() {
             // Match the platform availability used by the shortcut editor, including desktop
             // theme files and the loopback relay.
             if !command_available(id, cfg!(target_arch = "wasm32")) {

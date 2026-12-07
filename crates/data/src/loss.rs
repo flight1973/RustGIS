@@ -95,11 +95,23 @@ loss_codes! {
         "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.",
         "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all."
     ),
+    DroppedGeoreference => (
+        "dropped.georeference",
+        Dropped,
+        "A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.",
+        "Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.",
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,
         "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
+    ),
+    DroppedScale => (
+        "dropped.scale",
+        Dropped,
+        "A raster band's scale or offset was not applied, so its values are as stored rather than in the units the file says they mean. Examples are a band read with its stored values, a band whose values are indexes or classes, and a scale or offset that is not a usable number.",
+        "Multiply the values by the band's scale and add its offset (Raster Calculator), or fix the scale in the file's metadata or its .aux.xml sidecar.",
     ),
     DroppedSourceDetails => (
         "dropped.source-details",
@@ -137,6 +149,18 @@ loss_codes! {
         "A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.",
         "On reading, give the coordinate system in a form RustGIS reads (\"crs\" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name."
     ),
+    ChangedStaleSidecar => (
+        "changed.stale-sidecar",
+        Changed,
+        "A companion file was left behind and may no longer match the data written.",
+        "Remove the named companion file before using the data in another program."
+    ),
+    DroppedShapefileCompanion => (
+        "dropped.shapefile-companion",
+        Dropped,
+        "A Shapefile had several spellings of a companion file and was read with just one of them.",
+        "Keep only the intended companion file beside the Shapefile before reading it again."
+    ),
     DroppedEpoch => (
         "dropped.epoch",
         Dropped,
@@ -160,6 +184,12 @@ loss_codes! {
         Dropped,
         "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
+    ),
+    DroppedTransparencyMask => (
+        "dropped.transparency-mask",
+        Dropped,
+        "A TIFF's internal transparency mask was left out, so masked pixels show their stored values.",
+        "Read the TIFF whole if it fits, or make a smaller copy that retains its transparency mask."
     ),
     DroppedPhotoPosition => (
         "dropped.photo-position",
@@ -185,11 +215,29 @@ loss_codes! {
         "Part of a layout element lies past the page's edge, so the export cut it there, or the whole element is off the page and the export left it out.",
         "Move or resize the element so it lies inside the page, or make the page larger.",
     ),
+    DroppedAnchored => (
+        "dropped.anchored",
+        Dropped,
+        "A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.",
+        "Move the frame's centre or change its scale so the place is inside it, change the element's anchor, or remove the anchor.",
+    ),
+    DroppedAnchorUnlinked => (
+        "dropped.anchor-unlinked",
+        Dropped,
+        "A layout element that followed a place on a map frame is no longer anchored, because the frame was deleted. It keeps the place its box was set at.",
+        "Anchor the element to another map frame, or move it to where it should be.",
+    ),
     DroppedChartShape => (
         "dropped.chart-shape",
         Dropped,
         "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.",
         "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
+    ),
+    DroppedCurve => (
+        "dropped.curve",
+        Dropped,
+        "A curves file held curves a raster layer's tone curve has no channel for, or more than one curve for the same channel, and those were not read: curves past the fourth in a file that lists them in order (often a CMYK or Lab file's), in a slot past blue in a version 1 file whose header is a bitmap of channels, or in a slot past blue of its Crv extension, when they change tones; and a curve its Crv extension replaces with another for the same channel. A curves file doesn't record its colour mode: curves listed in order are read as composite, red, green and blue, a bitmap header's go to the channels its bits name, and an extension's to the channels it names.",
+        "Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.",
     ),
     DroppedReference => (
         "dropped.reference",
@@ -279,7 +327,13 @@ loss_codes! {
         "approximated.overview",
         Approximated,
         "A raster's overview values were used instead of full-resolution samples.",
-        "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. Load the whole raster before assigning surface elevations when full-resolution values matter."
+        "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter."
+    ),
+    ApproximatedFeatureSample => (
+        "approximated.feature-sample",
+        Approximated,
+        "The map drew a sample of the features in view.",
+        "Zoom in to see all features.",
     ),
     ApproximatedResolution => (
         "approximated.resolution",
@@ -328,6 +382,12 @@ loss_codes! {
         Assumed,
         "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
         "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8."
+    ),
+    AssumedExtrusionDirection => (
+        "assumed.extrusion-direction",
+        Assumed,
+        "A DXF entity was placed using a fallback extrusion direction because the supplied Z component (group 230) could not be read.",
+        "Correct the extrusion direction in the source drawing and import it again."
     ),
 }
 

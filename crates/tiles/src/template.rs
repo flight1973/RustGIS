@@ -147,9 +147,47 @@ pub fn sharp() -> bool {
 
 /// The device pixels a raster tile's or a single picture's pixel is fetched for at `ppp` device
 /// pixels a logical one: `ppp` up to [`MAX_DETAIL`] when sharp tiles are on, else 1 (a pixel a
-/// logical pixel, stretched over `ppp` device pixels).
+/// logical pixel, stretched over `ppp` device pixels). A [`with_display_scale`] scope takes
+/// precedence over `ppp`; helper threads carry [`scoped_detail`] with [`with_optional_detail`].
 pub fn detail(ppp: f32) -> f32 {
-    detail_with(ppp, sharp())
+    scoped_detail().unwrap_or_else(|| detail_with(ppp, sharp()))
+}
+
+thread_local! {
+    static DISPLAY_DETAIL: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The captured source detail on this thread, or `None` when detail follows the drawing's
+/// scale and the current sharp-tiles setting. Workers carry this value, not the display scale.
+pub fn scoped_detail() -> Option<f32> {
+    DISPLAY_DETAIL.with(|detail| detail.get())
+}
+
+/// Draws with tile detail chosen for the display, independently of the resolution of a preview
+/// or reprojection mosaic (#3750). Captures the sharp-tiles setting once so a setting change
+/// cannot mix source levels within a frame. Scoped to this thread and restored on return or
+/// unwind; workers carry [`scoped_detail`] with [`with_optional_detail`]. Without a scope,
+/// [`detail`] uses the drawing's scale and current setting.
+/// A nonpositive or nonfinite scale temporarily uses the drawing's own scale, even inside
+/// another display-scale scope.
+pub fn with_display_scale<R>(ppp: f32, draw: impl FnOnce() -> R) -> R {
+    let detail = (ppp.is_finite() && ppp > 0.0).then(|| detail_with(ppp, sharp()));
+    with_optional_detail(detail, draw)
+}
+
+/// Enters a captured source-detail scope on this thread, including on a worker. `None` uses
+/// the drawing's scale and current setting. A valid detail is clamped to [1, `MAX_DETAIL`];
+/// nonfinite or nonpositive values behave as `None`. Restores the previous scope on return or unwind.
+pub fn with_optional_detail<R>(detail: Option<f32>, draw: impl FnOnce() -> R) -> R {
+    struct Restore(Option<f32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DISPLAY_DETAIL.with(|detail| detail.set(self.0));
+        }
+    }
+    let detail = detail.filter(|d| d.is_finite() && *d > 0.0).map(|d| d.clamp(1.0, MAX_DETAIL));
+    let _restore = Restore(DISPLAY_DETAIL.with(|held| held.replace(detail)));
+    draw()
 }
 
 /// [`detail`] with the setting given.
@@ -171,6 +209,12 @@ pub fn zoom_for(m_per_px: f64, tile_size: u32, max: u8) -> u8 {
 pub fn style_zoom(m_per_px: f64) -> f32 {
     let z = (2.0 * HALF_WORLD / (512.0 * m_per_px)).log2();
     if z.is_finite() { z.clamp(0.0, 24.0) as f32 } else { 0.0 }
+}
+
+/// Whether a raster address has no placeholder in it (before any `#`): it names a TileJSON
+/// document, not a tile template (that has `{z}`, a WMS its `{bbox-epsg-3857}`).
+pub fn is_tilejson(url: &str) -> bool {
+    !url.split('#').next().unwrap_or_default().contains('{')
 }
 
 /// Recognises XYZ coordinates or a quadkey in the path or query, not in the fragment.
@@ -361,6 +405,23 @@ fn remove_dots(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A raster address with no placeholder names a TileJSON document; a template, a WMS and
+    /// a box address don't, and a `{` only in the fragment doesn't make one a template.
+    #[test]
+    fn an_address_without_placeholders_is_a_tilejson() {
+        for tilejson in ["https://x/tilejson.json?assets=a%7Cb&n=1", "https://x/t.json#{z}", "https://x/mosaic"] {
+            assert!(is_tilejson(tilejson), "{tilejson}");
+        }
+        for template in [
+            "https://x/{z}/{x}/{y}.png",
+            "https://x/wms?BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256",
+            "https://x/{q}.jpg#crs=3857",
+            "https://{s}.x/a.png",
+        ] {
+            assert!(!is_tilejson(template), "{template}");
+        }
+    }
 
     /// Empty-path references keep the document path and inherit only an absent query.
     #[test]

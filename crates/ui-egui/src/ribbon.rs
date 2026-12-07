@@ -4215,10 +4215,12 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
             let _ = app.run("ui.sharpTiles", json!({"on": on}));
         }
     });
-    // The browser has no threads to set.
-    if !cfg!(target_arch = "wasm32") {
-        group(ui, "Performance", |ui| threads_menu(app, ui));
-    }
+    group(ui, "Performance", |ui| {
+        if !cfg!(target_arch = "wasm32") {
+            threads_menu(app, ui);
+        }
+        read_budget_menu(app, ui);
+    });
     // The interval setting is for desktop recovery. Phones checkpoint completed edits.
     if app.services.recovery.is_some() && !app.autosave.phone {
         group(ui, "Autosave", |ui| autosave_menu(app, ui));
@@ -4260,6 +4262,39 @@ fn threads_menu(app: &mut RustGisApp, ui: &mut Ui) {
                 let _ = app.run("ui.threads", json!({"threads": n}));
                 ui.close();
             }
+        }
+    });
+}
+
+/// The cap for future complete chunked feature reads.
+fn read_budget_menu(app: &mut RustGisApp, ui: &mut Ui) {
+    use rustgis_engine::data::source::{MAX_READ_BYTES, read_budget};
+    let setting = read_budget::setting();
+    let label = format!(
+        "{}\n{}",
+        tl!("Whole-Read Memory"),
+        setting.map_or_else(|| tl!("Automatic").to_string(), |n| crate::i18n::fmt("{n} MiB", &[("n", &n.to_string())]),)
+    );
+    let tip = "Memory cap for reading all features from a source that can be read in chunks.";
+    big_form_menu(ui, app, "settings", &label, tip, move |ui, app| {
+        let draft = ui.scope_id().with("whole-read cap");
+        if ui.add(egui::Button::selectable(setting.is_none(), tl!("Automatic"))).clicked() {
+            ui.data_mut(|data| data.remove::<u32>(draft));
+            let _ = app.run("ui.readBudget", json!({"mib": null}));
+            ui.close();
+            return;
+        }
+        let mut cap = ui.data(|data| data.get_temp::<u32>(draft)).or(setting).unwrap_or((MAX_READ_BYTES >> 20) as u32);
+        ui.horizontal(|ui| {
+            let label = ui.label(tl!("Custom cap (MiB)"));
+            ui.add(egui::DragValue::new(&mut cap).range(1..=read_budget::MOST_MIB).update_while_editing(false)).labelled_by(label.id);
+        });
+        if ui.button(tl!("Apply")).clicked() {
+            ui.data_mut(|data| data.remove::<u32>(draft));
+            let _ = app.run("ui.readBudget", json!({"mib": cap}));
+            ui.close();
+        } else {
+            ui.data_mut(|data| data.insert_temp(draft, cap));
         }
     });
 }
@@ -4727,6 +4762,10 @@ pub(crate) fn raster_mask_form(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgi
 /// Masking, display filters, aggregation and extrusion for feature layers.
 fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map::Layer) {
     let gt = layer.geometry_type();
+    // A heat map's settings get a column of their own: a fourth row would run into the caption.
+    let heat = layer.aggregation.as_ref().and_then(|a| a.heat.clone()).filter(|_| gt == GeometryType::Point);
+    // Clusters' too (#882 piece 8c).
+    let cluster = layer.clusters().cloned();
     group(ui, "Drawing Effects", |ui| {
         col(ui, |ui| {
             mask_menu(ui, app, layer);
@@ -4756,22 +4795,59 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
                 }
             });
             if gt == GeometryType::Point {
-                let cur = layer.aggregation;
-                small_menu(ui, app, "count", "Aggregation", "Draw points as bins coloured by how many fall in each.", move |ui, app| {
-                    for (label, shape) in [("None", "none"), ("Hexagons", "hexagon"), ("Squares", "square")] {
-                        let on = match shape {
-                            "none" => cur.is_none(),
-                            "hexagon" => cur.is_some_and(|a| a.hexagons),
-                            _ => cur.is_some_and(|a| !a.hexagons),
-                        };
-                        if ui.radio(on, tl!(label)).clicked() {
-                            let _ = app.run("layer.aggregation", json!({"shape": shape, "size": cur.map_or(24.0, |a| a.size)}));
-                            ui.close();
+                let cur = layer.aggregation.clone();
+                small_menu(
+                    ui,
+                    app,
+                    "count",
+                    "Aggregation",
+                    "Draw points as bins coloured by how many fall in each, as a heat map, or near points as clusters.",
+                    move |ui, app| {
+                        for (label, shape) in [
+                            ("None", "none"),
+                            ("Hexagons", "hexagon"),
+                            ("Squares", "square"),
+                            ("Heat Map", "heatmap"),
+                            ("Clusters", "cluster"),
+                        ] {
+                            let bins = |a: &rustgis_engine::map::effects::Aggregation| a.heat.is_none() && a.cluster.is_none();
+                            let on = match (shape, &cur) {
+                                ("none", c) => c.is_none(),
+                                ("heatmap", Some(a)) => a.heat.is_some(),
+                                ("cluster", Some(a)) => a.heat.is_none() && a.cluster.is_some(),
+                                ("hexagon", Some(a)) => bins(a) && a.hexagons,
+                                ("square", Some(a)) => bins(a) && !a.hexagons,
+                                _ => false,
+                            };
+                            if ui.radio(on, tl!(label)).clicked() {
+                                let p = match shape {
+                                    "heatmap" | "cluster" | "none" => json!({"shape": shape}),
+                                    _ => json!({"shape": shape, "size": cur.as_ref().map_or(24.0, |a| a.size)}),
+                                };
+                                let _ = app.run("layer.aggregation", p);
+                                ui.close();
+                            }
                         }
-                    }
-                });
+                    },
+                );
             }
         });
+        if let Some(heat) = heat {
+            let (id, numeric) = (layer.id, numeric_fields(layer));
+            col(ui, |ui| {
+                small_form_menu(ui, app, "count", "Heat Map", "The heat map's radius, weight, maximum and colours.", move |ui, app| {
+                    heat_map_controls(app, ui, id, &heat, &numeric)
+                });
+            });
+        }
+        if let Some(cluster) = cluster {
+            let (id, own) = (layer.id, layer.symbol(0).fill);
+            col(ui, |ui| {
+                small_form_menu(ui, app, "count", "Clusters", "How near points join, and the clusters' symbol.", move |ui, app| {
+                    cluster_controls(app, ui, id, &cluster, own)
+                });
+            });
+        }
     });
     if gt == GeometryType::Polygon {
         let x = layer.extrusion.clone();
@@ -4856,6 +4932,159 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
                 });
             });
         }
+    }
+}
+
+/// A heat map's settings on layer `id` (#882 piece 8b): its radius and unit, the weight field,
+/// the maximum (automatic or fixed) and the colour ramp, each sent to `layer.aggregation` as it
+/// changes (a drag when it is let go).
+fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_engine::map::effects::HeatMap, fields: &[String]) {
+    use rustgis_engine::map::effects::{HEAT_RADIUS_METRES, HEAT_RADIUS_POINTS};
+    let set = |app: &mut RustGisApp, mut p: serde_json::Value| {
+        p["layer"] = json!(id);
+        p["shape"] = json!("heatmap");
+        let _ = app.run("layer.aggregation", p);
+    };
+    ui.horizontal(|ui| {
+        let input_label = ui.label(tl!("Radius"));
+        // The radius drawn: a stored one out of range (edited by hand) shows as held.
+        let shown = heat.drawn_radius();
+        let mut r = shown;
+        let drag = Dragged::lend(ui, egui::Id::unique(("heat_radius", id)), &mut r);
+        let (lo, hi) = if heat.metres { HEAT_RADIUS_METRES } else { HEAT_RADIUS_POINTS };
+        let resp = ui
+            .add(egui::DragValue::new(&mut r).update_while_editing(false).range(lo..=hi).speed(shown * 0.02).suffix(if heat.metres {
+                " m"
+            } else {
+                " pt"
+            }))
+            .labelled_by(input_label.id);
+        if drag.settled(ui, &resp, &mut r) && r != shown {
+            set(app, json!({"radius": r}));
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.radio(!heat.metres, tl!("Points")).on_hover_text(tl!("The same size on the screen at every zoom.")).clicked() && heat.metres {
+            set(app, json!({"radiusUnit": "points"}));
+        }
+        if ui.radio(heat.metres, tl!("Metres")).on_hover_text(tl!("The same ground at every zoom.")).clicked() && !heat.metres {
+            set(app, json!({"radiusUnit": "metres"}));
+        }
+    });
+    let none = tl!("None (1 each)").to_string();
+    // A quoted field name shows as the name the menu lists.
+    let shown = heat.weight.as_deref().map(|w| match w.strip_prefix('"').and_then(|w| w.strip_suffix('"')) {
+        Some(name) if !name.contains('"') || name.contains("\"\"") => name.replace("\"\"", "\""),
+        _ => w.to_string(),
+    });
+    egui::ComboBox::from_label(tl!("Weight")).selected_text(shown.unwrap_or_else(|| none.clone())).show_ui(ui, |ui| {
+        if ui.selectable_label(heat.weight.is_none(), &none).clicked() {
+            set(app, json!({"weight": null}));
+        }
+        for f in fields {
+            // Quoted, so a name with a space or a sign in it ("Pop total") reads as the field.
+            let quoted = format!("\"{}\"", f.replace('"', "\"\""));
+            let chosen = heat.weight.as_deref().is_some_and(|w| w == f || w == quoted);
+            if ui.selectable_label(chosen, f).clicked() {
+                set(app, json!({"weight": quoted}));
+            }
+        }
+    });
+    // The maximum drawn: a stored one that isn't above 0 shows as the densest place.
+    let drawn_max = heat.drawn_max();
+    let mut fixed = drawn_max.is_some();
+    if ui
+        .checkbox(&mut fixed, tl!("Fixed maximum"))
+        .on_hover_text(tl!(
+            "Colour up to a density of your own, so maps of several places compare. Off: up to the densest place in the view."
+        ))
+        .changed()
+    {
+        set(app, json!({"max": if fixed { json!(1.0) } else { json!(null) }}));
+    }
+    if let Some(m) = drawn_max {
+        ui.horizontal(|ui| {
+            let input_label = ui.label(tl!("Maximum"));
+            let mut v = m;
+            let drag = Dragged::lend(ui, egui::Id::unique(("heat_max", id)), &mut v);
+            let resp = ui
+                .add(
+                    egui::DragValue::new(&mut v)
+                        .update_while_editing(false)
+                        .range(1e-9..=1e12)
+                        // A stored maximum past the drag's range (set by command) shows as it is.
+                        .clamp_existing_to_range(false)
+                        .speed(m * 0.02),
+                )
+                .labelled_by(input_label.id)
+                .on_hover_text(tl!("A lone point of weight 1 gives 1 at its centre."));
+            if drag.settled(ui, &resp, &mut v) && v != m {
+                set(app, json!({"max": v}));
+            }
+        });
+    }
+    let custom: Vec<rustgis_engine::map::Ramp> =
+        app.session.project.ramps.iter().map(|r| rustgis_engine::map::Ramp::Custom(Box::new(r.clone()))).collect();
+    let current = if matches!(heat.ramp, rustgis_engine::map::Ramp::Custom(_)) {
+        heat.ramp.label().to_string()
+    } else {
+        tl!(heat.ramp.label()).to_string()
+    };
+    egui::ComboBox::from_label(tl!("Colours")).selected_text(current).show_ui(ui, |ui| {
+        for r in rustgis_engine::map::Ramp::ALL.into_iter().chain(custom) {
+            let label = if matches!(r, rustgis_engine::map::Ramp::Custom(_)) { r.label().to_string() } else { tl!(r.label()).to_string() };
+            if ui.selectable_label(r == heat.ramp, label).clicked() {
+                set(app, json!({"ramp": r.name()}));
+            }
+        }
+    });
+}
+
+/// Clusters' settings on layer `id` (#882 piece 8c): how near points join, the symbol's size, its
+/// fill (its points' own colour, or one of its own, starting from the layer's `own`) and whether
+/// it shows their number, each sent to `layer.aggregation` as it changes (a drag when it is let go).
+fn cluster_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, c: &rustgis_engine::map::effects::Cluster, own: rustgis_engine::map::Rgba) {
+    use rustgis_engine::map::effects::{CLUSTER_DISTANCE_POINTS, CLUSTER_SIZE_POINTS};
+    let set = |app: &mut RustGisApp, mut p: serde_json::Value| {
+        p["layer"] = json!(id);
+        p["shape"] = json!("cluster");
+        let _ = app.run("layer.aggregation", p);
+    };
+    // As drawn: a stored value out of range (edited by hand) shows as held.
+    let (distance, size) = c.drawn();
+    for (label, key, shown, (lo, hi), tip) in [
+        ("Distance", "distance", distance, CLUSTER_DISTANCE_POINTS, "How near on the page a point must lie to join a cluster."),
+        ("Symbol size", "symbolSize", size, CLUSTER_SIZE_POINTS, "The cluster circle's diameter."),
+    ] {
+        ui.horizontal(|ui| {
+            let input_label = ui.label(tl!(label));
+            let mut v = shown;
+            let drag = Dragged::lend(ui, egui::Id::unique(("cluster", key, id)), &mut v);
+            let resp = ui
+                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(lo..=hi).speed(shown * 0.02).suffix(" pt"))
+                .labelled_by(input_label.id)
+                .on_hover_text(tl!(tip));
+            if drag.settled(ui, &resp, &mut v) && v != shown {
+                set(app, json!({key: v}));
+            }
+        });
+    }
+    let mut count = c.count.is_some();
+    if ui.checkbox(&mut count, tl!("Show count")).on_hover_text(tl!("Write the number of points on each cluster.")).changed() {
+        set(app, json!({"count": count}));
+    }
+    let mut points = c.fill.is_none();
+    if ui
+        .checkbox(&mut points, tl!("Points' colour"))
+        .on_hover_text(tl!("Fill each cluster with its points' colour where they share one, else the layer's first symbol's."))
+        .changed()
+    {
+        set(app, json!({"fill": if points { json!(null) } else { json!(own.with_alpha(255).hex()) }}));
+    }
+    if let Some(fill) = c.fill
+        && let Some(picked) = opaque_picker(ui, app, fill)
+    {
+        set(app, json!({"fill": picked.hex()}));
     }
 }
 

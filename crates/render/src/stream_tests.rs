@@ -189,7 +189,7 @@ fn complete_chunks_accumulate_point_bins_across_boundaries() {
     let mut m = Map::new("test");
     m.add_dataset(ds);
     m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
-    m.layers[0].aggregation = Some(rustgis_map::effects::Aggregation { size: 18.0, hexagons: false });
+    m.layers[0].aggregation = Some(rustgis_map::effects::Aggregation::bins(false, 18.0));
     m.layers[0].selection = vec![0];
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
     let expected = render(&mut m.clone(), &view).unwrap();
@@ -201,6 +201,38 @@ fn complete_chunks_accumulate_point_bins_across_boundaries() {
         assert!(
             got.pixmap.data() == expected.pixmap.data(),
             "aggregation changed across chunks: {:?}",
+            got.pixmap.data().iter().zip(expected.pixmap.data()).position(|(a, b)| a != b)
+        );
+    }
+}
+
+/// A heat map read in place sums every batch's points before it is coloured (#882 piece 8b):
+/// the picture is the one the whole layer gives, however the source cuts its chunks.
+#[test]
+fn complete_chunks_accumulate_a_heat_map_across_boundaries() {
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+    for i in 0..211 {
+        ds.push(Some(Geometry::Point(Coord::new((i % 13) as f64 * 0.002, (i % 7) as f64 * 0.002))), vec![]);
+    }
+    let mut m = Map::new("test");
+    m.add_dataset(ds);
+    m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
+    // Weighed by `@row_number`, which keeps its place in the layer in every chunk.
+    let heat = rustgis_map::effects::HeatMap { radius: 12.0, weight: Some("@row_number".into()), ..Default::default() };
+    m.layers[0].aggregation =
+        Some(rustgis_map::effects::Aggregation { heat: Some(heat), ..rustgis_map::effects::Aggregation::bins(true, 24.0) });
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
+    let expected = render(&mut m.clone(), &view).unwrap();
+    let mut hidden = m.clone();
+    hidden.layers[0].visible = false;
+    assert!(render(&mut hidden, &view).unwrap().pixmap.data() != expected.pixmap.data(), "the heat map draws");
+    for size in [1, 17, 300] {
+        let mut actual = m.clone();
+        actual.layers[0] = streamed(&m.layers[0], size);
+        let got = render(&mut actual, &view).unwrap();
+        assert!(
+            got.pixmap.data() == expected.pixmap.data(),
+            "the heat map changed across chunks of {size}: {:?}",
             got.pixmap.data().iter().zip(expected.pixmap.data()).position(|(a, b)| a != b)
         );
     }
@@ -598,6 +630,7 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            wrap_width: None,
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
@@ -1130,13 +1163,13 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
     };
     let flat = base.flat();
     let scale = base.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, false, &mut None, None).unwrap();
+    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None).unwrap();
     let info = streamed(base.layer(mask).unwrap(), 1).source.unwrap().info().unwrap().clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut actual = base.clone();
     actual.layer_mut(mask).unwrap().source =
         Some(SourceLayer::from_path("mask.shp", None, Box::new(Counted { chunks: Chunks { info, ds, size: 1 }, calls: calls.clone() })));
-    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, false, &mut None, None).unwrap();
+    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(got.len(), 2);
     for ((id, got), (expected_id, expected)) in got.iter().zip(&expected) {
@@ -1165,7 +1198,7 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
                 _ => {}
             }
         }
-        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, false, &mut None, None);
+        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None);
         if mode == 4 {
             assert!(got.is_none(), "a failed required mask must still fail the frame");
         } else {
@@ -2382,6 +2415,94 @@ fn streamed_row_number_keeps_layer_position_across_chunks() {
         };
         assert!(got.pixmap.data() == expected.pixmap.data(), "{name}: streamed pixels differed from whole layer");
     }
+}
+
+/// The production streamed painter still sees fields used by expressions and labels.
+#[test]
+fn shapefile_draw_fields_match_resident_pixels() {
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("styled.shp");
+    let mut ds = Dataset::new(
+        "styled",
+        GeometryType::Point,
+        vec![Field::new("spare", FieldType::Text), Field::new("score", FieldType::Integer), Field::new("name", FieldType::Text)],
+    );
+    for i in 0..4 {
+        ds.push(
+            Some(Geometry::Point(Coord::new(i as f64 - 1.5, 0.0))),
+            vec![Value::Text("unused".into()), Value::Int(i), Value::Text(format!("Site {i}"))],
+        );
+    }
+    rustgis_data::io::write_path_in(&ds, &path, rustgis_data::raster::Crs::LonLat).unwrap();
+    let source = rustgis_data::source::shp::ShpSource::open_path(&path, "styled").unwrap();
+    ds.fields = source.info().fields.clone();
+    let mut resident = Map::new("styles");
+    resident.basemap = rustgis_map::Basemap::Blank;
+    resident.add_dataset(ds);
+    let layer = &mut resident.layers[0];
+    layer.definition_query = Some("score > 0".into());
+    layer.symbol_by.size = Some("5 + score".into());
+    layer.labels.enabled = true;
+    layer.labels.default.field = "name".into();
+    assert_eq!(draw_fields(layer), Some(vec![1, 2]));
+    let view = View { width: 360.0, height: 120.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1500.0), sky: false };
+    let expected = render_with(&mut resident.clone(), &view, true).unwrap();
+    resident.layers[0].source = Some(SourceLayer::from_path(path.to_string_lossy(), None, Box::new(source)));
+    let rendered = render_with(&mut resident, &view, true).unwrap();
+    assert_eq!(rendered.pixmap.data(), expected.pixmap.data());
+}
+
+/// A broad interactive draw says when it samples, and a zoomed view within the same
+/// layer renders every match once the independent index count is below the cap.
+#[test]
+fn shapefile_broad_draw_samples_only_above_the_view_limit() {
+    use rustgis_data::loss::LossCode;
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overview.shp");
+    let mut ds = Dataset::new("overview", GeometryType::Point, vec![]);
+    for i in 0..24 {
+        ds.push(Some(Geometry::Point(Coord::new(i as f64 * 0.1 - 1.15, 0.0))), vec![]);
+    }
+    rustgis_data::io::write_path_in(&ds, &path, rustgis_data::raster::Crs::LonLat).unwrap();
+    let opened = rustgis_data::source::shp::ShpSource::open_path(&path, "overview").unwrap();
+    ds.fields = opened.info().fields.clone();
+    let mut resident = Map::new("overview");
+    resident.basemap = rustgis_map::Basemap::Blank;
+    resident.add_dataset(ds);
+    let mut linked = resident.clone();
+    let mut source = SourceLayer::from_path(path.to_string_lossy(), None, Box::new(opened));
+    source.limit = 4;
+    linked.layers[0].source = Some(source);
+    let mut view =
+        View { width: 360.0, height: 120.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1000.0), sky: false };
+    // Validate the file's boxes before a view can use its spatial index.
+    render(&mut linked, &view).unwrap();
+    approximations::take();
+    let sampled = render(&mut linked, &view).unwrap();
+    let complete = render(&mut resident, &view).unwrap();
+    assert_ne!(sampled.pixmap.data(), complete.pixmap.data());
+    assert!(
+        approximations::take()
+            .iter()
+            .any(|note| { note.loss == Some(LossCode::ApproximatedFeatureSample) && note.contains("4 of the 24 features") })
+    );
+
+    // Four points fit the viewport. Its draw margin also includes the next point on
+    // either side, which must not turn an under-cap view into a sample.
+    view.camera.res = 145.0;
+    let zoomed = render(&mut linked, &view).unwrap();
+    let complete = render(&mut resident, &view).unwrap();
+    assert_eq!(zoomed.pixmap.data(), complete.pixmap.data());
+    assert!(approximations::take().iter().all(|note| note.loss != Some(LossCode::ApproximatedFeatureSample)));
+
+    view.camera.res = 25.0;
+    view.camera.center = rustgis_geom::lonlat_to_merc(Coord::new(-0.05, 0.0));
+    let zoomed = render(&mut linked, &view).unwrap();
+    let complete = render(&mut resident, &view).unwrap();
+    assert_eq!(zoomed.pixmap.data(), complete.pixmap.data());
+    assert!(approximations::take().iter().all(|note| note.loss != Some(LossCode::ApproximatedFeatureSample)));
 }
 
 /// Complete Shapefile drawings must not clear the interaction window's numbering refusal.

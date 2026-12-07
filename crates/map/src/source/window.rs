@@ -17,7 +17,6 @@ pub(crate) struct Cache {
     pub vertices: usize,
     pub key: String,
     pub mean_bytes: usize,
-    pub feature_bytes: usize,
     pub projected_bytes: usize,
     /// The read kept the definition query's matches (its `matched` counts them).
     pub filtered: bool,
@@ -32,6 +31,7 @@ pub(crate) struct Cache {
 
 fn base_bytes(batch: &Batch, projected: &Drawn) -> usize {
     memory::features_bytes(&batch.features)
+        .max(rustgis_data::Features::held_bytes_for_rows(&batch.features))
         .saturating_add(projected.as_ref().map_or(0, crate::lod::cache_bytes))
         .saturating_add(batch.features.len().saturating_mul(std::mem::size_of::<Extent>()))
 }
@@ -246,11 +246,10 @@ fn whole(batch: Batch, projection: &crate::Projection, crs: Crs) -> (Batch, Cach
     let projected = projected_rows(&flat, crs, &batch.features);
     let (extents, vertices, projected_bytes) = drawn_stats(&batch.features, &projected);
     let cache = Cache {
-        areas: super::AmbiguousAreas::from_features_in(&batch.features, crs),
+        areas: super::AmbiguousAreas::from_features_in(batch.features.iter().map(rustgis_data::Feature::as_row), crs),
         extents,
         vertices,
         mean_bytes: 0,
-        feature_bytes: memory::features_bytes(&batch.features),
         projected_bytes,
         own: projected.is_none(),
         projected: Arc::new(projected.unwrap_or_default()),
@@ -296,6 +295,13 @@ fn read(
     read_with_fields(source, req, bytes, projection, estimate, None)
 }
 
+/// The same row count bound sizes a view read and a render sample. Leave room for
+/// projection and display levels beside the estimated bytes of the decoded rows.
+pub(super) fn count_for(limit: usize, bytes: usize, mean_bytes: usize) -> usize {
+    let base_budget = bytes.saturating_mul(3) / 4;
+    limit.min(base_budget.saturating_mul(9) / 10 / mean_bytes.max(1)).max(usize::from(limit > 0))
+}
+
 /// Reads a view within `bytes`: a small probe sizes the rows (unless `estimate` already has),
 /// then as many as fit, padded to the layer's `fields`.
 fn read_with_fields(
@@ -308,8 +314,7 @@ fn read_with_fields(
 ) -> Result<(Batch, Cache)> {
     let flat = crate::projection::Flat::of(projection);
     let crs = source.coord_crs();
-    let base_budget = bytes.saturating_mul(3) / 4;
-    let count_for = |cost: usize| req.limit.min(base_budget.saturating_mul(9) / 10 / cost.max(1)).max(usize::from(req.limit > 0));
+    let count_for = |cost| count_for(req.limit, bytes, cost);
     let mut request = Request { limit: if estimate == 0 { req.limit.min(64) } else { count_for(estimate) }, ..*req };
     let mut batch = if estimate == 0 || req.limit == 0 { source.read_budgeted(&request, bytes)? } else { source.read(&request)? };
     // Trusted row sizes avoid a second probe, but never exempt a newly oversized row.
@@ -409,8 +414,7 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
     }
     let (extents, vertices, projected_bytes) = drawn_stats(&batch.features, &projected);
     let mean_bytes = base_bytes(&batch, &projected).div_ceil(batch.features.len().max(1));
-    let feature_bytes = memory::features_bytes(&batch.features);
-    let areas = super::AmbiguousAreas::from_features_in(&batch.features, crs);
+    let areas = super::AmbiguousAreas::from_features_in(batch.features.iter().map(rustgis_data::Feature::as_row), crs);
     Ok((
         batch,
         Cache {
@@ -421,7 +425,6 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
             vertices,
             key: projection.code(),
             mean_bytes,
-            feature_bytes,
             projected_bytes,
             filtered: false,
             whole: false,
@@ -639,6 +642,23 @@ mod tests {
         for layer in map.layers.iter_mut().filter(|l| l.visible) {
             assert!(!layer.sync_source(extent, true));
         }
+    }
+
+    #[test]
+    fn wide_window_must_fit_after_its_columns_are_installed() {
+        let width = 100;
+        let mut values = vec![Value::Null; width];
+        values[0] = Value::Text("x".repeat(4096));
+        let batch = Batch { features: vec![rustgis_data::Feature::new(1, None, values)], matched: 1, complete: true, ..Batch::default() };
+        let rows = memory::features_bytes(&batch.features);
+        let columns = rustgis_data::Features::held_bytes_for_rows(&batch.features);
+        assert_eq!(columns, rustgis_data::Features::from(batch.features.clone()).held_bytes());
+        assert!(columns > rows + 100);
+        let try_with = |budget| trim(batch.clone(), None, budget, &crate::Projection::WebMercator, Crs::LonLat);
+        let extents = std::mem::size_of::<Extent>();
+        assert!(matches!(try_with(rows + extents + 100), Err(DataError::Format(msg))
+            if msg.contains("one projected feature exceeds the view memory budget")));
+        assert_eq!(try_with(columns + extents).unwrap().0.features.len(), 1);
     }
 
     #[test]

@@ -33,9 +33,11 @@ mod connectionui;
 mod connectui;
 mod coordreadout;
 mod copernicusui;
+mod crsexplorer;
 mod crspicker;
 mod cswui;
 mod cubesui;
+mod detach;
 mod diagnosticlog;
 mod dialogs;
 #[cfg(not(target_arch = "wasm32"))]
@@ -97,8 +99,13 @@ mod popupmedia;
 mod portalsui;
 mod problemreport;
 mod publicationwizard;
+mod readbudgetui;
+#[cfg(not(target_arch = "wasm32"))]
+pub use readbudgetui::read_budget_save_pending;
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
+#[cfg(any(target_arch = "wasm32", test))]
+mod surfaceui;
 #[cfg(not(target_arch = "wasm32"))]
 mod syncmark;
 
@@ -122,6 +129,7 @@ mod reportpane;
 mod ribbon;
 mod s3ui;
 mod saveprompt;
+mod scriptcollapse;
 mod scriptcolor;
 mod scriptcomplete;
 mod scriptfind;
@@ -148,6 +156,7 @@ mod tilelegend;
 mod tilt_drape;
 mod tilt_settle;
 mod timebar;
+mod uicmds;
 mod update;
 mod vertexedit;
 mod webdataui;
@@ -171,6 +180,7 @@ pub use chrome::{DoubleClick, TitlebarMetrics};
 pub use coordreadout::{CoordReadout, MapSystem};
 pub use rustgis_assistant;
 pub use rustgis_engine;
+pub use uicmds::ui_command_ids;
 pub use vertexedit::unplaced_feature_notice;
 pub use widgets::big_split_menu;
 
@@ -244,17 +254,17 @@ fn is_sidecar(name: &str) -> bool {
     ["prj", "cpg", "cst", "shx", "sbn", "sbx", "qmd"].contains(&ext.as_str())
 }
 
-/// Whether a file picked or dropped as `name` is opened by Add Data, so can take a QGIS style
-/// picked with it ([`pair_picked_styles`]): not a project of any kind (RustGIS, QGIS, GeoLibre),
-/// a RustGIS item (a layer file, styles, a task, …) or a data file's companion.
-fn adds_layers(name: &str) -> bool {
+/// Whether a picked or dropped file is opened by Add Data. These files can take a QGIS style
+/// picked with them and are subject to the browser's data upload limit.
+#[doc(hidden)]
+pub fn adds_layers(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     rustgis_engine::project::open_command(name) == "layer.addData"
         && !replaces_project(name)
         && !is_qgis_project_file(&lower)
         // RustGIS's own items, notebooks, models and colour ramps, which open as they are (a plain
         // `.json` is GeoJSON, so it does take one).
-        && !lower.rsplit_once('.').is_some_and(|(_, ext)| ext.starts_with("rgis") || ["ipynb", "cpt"].contains(&ext))
+        && !lower.rsplit_once('.').is_some_and(|(_, ext)| ext.starts_with("rgis") || ["ipynb", "cpt", "rgplugin"].contains(&ext))
         && !lower.ends_with(".model.json")
         && !is_sidecar(name)
 }
@@ -262,9 +272,17 @@ fn adds_layers(name: &str) -> bool {
 /// Files read asynchronously (browser uploads, drops) waiting to be opened: (file name, bytes).
 pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
 
-/// Starts the name of a file the web shell's `"text"` picker (Add Delimited Text) put in the
-/// inbox, so the dialog's options go with that file and no other (a drop, another picker).
+/// Starts the name of a delimited-text picker answer from a shell that snapshots the options
+/// with the request, as the phone shell does.
 pub const DELIMITED_PICK: &str = "\u{1}delimited:";
+
+/// A browser delimited-text answer followed by its request ID, a colon, and the file name.
+pub const DELIMITED_REQUEST_PICK: &str = "\u{1}delimited-request:";
+
+fn delimited_request(name: &str) -> Option<(u64, &str)> {
+    let (id, name) = name.strip_prefix(DELIMITED_REQUEST_PICK)?.split_once(':')?;
+    Some((id.parse().ok()?, name))
+}
 
 /// Marks files returned by the source-CRS picker, so its override never applies to a drop or
 /// another picker. Several selected Shapefiles share the same import options.
@@ -340,6 +358,7 @@ pub const ITEM_EXTS: &[&str] = &[
     "json",
     "rgistool",
     "rgislayout",
+    "acv",
 ];
 
 /// Whether lower-cased file name `lower` names a QGIS project (`.qgs` or `.qgz`), which an
@@ -367,6 +386,8 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
     ("dlPackage", "dl.import", &["rgisdlpk"], "RustGIS deep learning package", "item"),
     // A field package sent back from a phone: its edits, to the area it came from.
     ("fieldPackage", "offline.bringBack", &["rgisfield"], "RustGIS field package", "item"),
+    // A tone curve (#3148), into the active raster layer.
+    ("toneCurve", "raster.curve", &["acv"], "Photoshop curves", "item"),
 ];
 
 /// The largest script file the Script pane's Load… reads, as the assistant's command file; the
@@ -452,9 +473,55 @@ mod work_off_frame_tests {
 #[cfg(not(target_arch = "wasm32"))]
 static WINDOW_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How a window waiting for its turn in the browser starts ([`WindowTurns`]): with the token it
+/// holds while it reads, or none when it was cancelled (or its project closed) while it waited.
+#[cfg(any(target_arch = "wasm32", test))]
+type WindowStart = Box<dyn FnOnce(Option<std::sync::Arc<()>>) + Send>;
+
+/// The browser's windows take their turns as the desktop's threads take [`WINDOW_TURN`] (#3928):
+/// one read at a time, each holding up to 256 MB of values and its decoded tiles, in the page's
+/// one memory. The frame passes the turn ([`WindowTurns::pass`]). A read holds it until its last
+/// request has answered, cancelled or not; a request that stalls is given up (the browser's
+/// fetches of a file's parts are), so one that never answers doesn't hold it for good.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct WindowTurns {
+    /// The token of the read holding the turn: it holds it while its count is above 0.
+    held: Option<std::sync::Weak<()>>,
+    /// The windows waiting for it, oldest first, each with its Cancel (`left`).
+    waiting: std::collections::VecDeque<(std::sync::Arc<std::sync::atomic::AtomicBool>, WindowStart)>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WindowTurns {
+    /// Adds a window to those waiting for the turn.
+    fn wait(&mut self, left: std::sync::Arc<std::sync::atomic::AtomicBool>, start: WindowStart) {
+        self.waiting.push_back((left, start));
+    }
+
+    /// Ends the waiting windows cancelled meanwhile and, while the turn is free, starts the next
+    /// (one that ends at once, from what was read before, lets the next start too).
+    fn pass(&mut self) {
+        let left = |l: &std::sync::Arc<std::sync::atomic::AtomicBool>| l.load(std::sync::atomic::Ordering::Relaxed);
+        let (given_up, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|(l, _)| left(l));
+        self.waiting = waiting.into();
+        for (_, start) in given_up {
+            start(None);
+        }
+        while !self.held.as_ref().is_some_and(|t| t.strong_count() > 0) {
+            let Some((_, start)) = self.waiting.pop_front() else {
+                self.held = None;
+                return;
+            };
+            let turn = std::sync::Arc::new(());
+            self.held = Some(std::sync::Arc::downgrade(&turn));
+            start(Some(turn));
+        }
+    }
+}
+
 /// How many windows may be under way off the frame, being read or waiting for their turn: each
 /// holds a thread.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_WINDOW_READS: usize = 16;
 
 /// How many Parquet tables may be read by range at once ([`TableRead`]): each may fetch up to
@@ -508,7 +575,6 @@ pub(crate) struct UnderWay {
 type PageRead = Slot<Result<(Vec<u8>, rustgis_engine::cmd::raster::DownloadRead), String>>;
 
 /// See [`UiState::window_reads`].
-#[cfg(not(target_arch = "wasm32"))]
 type WindowRead = (
     u64,
     String,
@@ -1293,6 +1359,8 @@ pub struct UiState {
     /// Add Delimited Text, for the file being picked (web): `null` opens its dialog for the file,
     /// a script's options are read with it.
     pub pending_csv: Option<Value>,
+    /// The last browser delimited-text picker request.
+    csv_request: u64,
     /// Import DXF options by picker request (web): `null` opens the dialog; a script's options
     /// are read with its drawing even when other pickers finish first.
     pub pending_dxf: std::collections::BTreeMap<u64, Value>,
@@ -1330,10 +1398,11 @@ pub struct UiState {
     /// an agent or a script, which skips [`RustGisApp::reset_replaced_project`], retires them too.
     pub reads_opened: u64,
     /// Windows of cloud-optimised GeoTIFFs (`"bbox"`), and the rows of a box of GRIB records
-    /// (`"bytes"` with `"bbox"`, #3055), being read on threads: the session's download id, the
-    /// address, the parameters to add it with, where the read lands, whether its project was
-    /// closed, and how far a GRIB record's requests have come (a window's tiles aren't counted).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// (`"bytes"` with `"bbox"`, #3055, on the desktop), being read off the frame, on threads on
+    /// the desktop and with callbacks in the browser (`read_cog_window_async`, #3881): the
+    /// session's download id, the address, the parameters to add it with, where the read lands,
+    /// whether its project was closed, and how far a GRIB record's requests have come (a window's
+    /// tiles aren't counted).
     pub window_reads: Vec<WindowRead>,
     /// PDF downloads whose page is being drawn on a thread before it is added (#2336): the
     /// download, where its bytes and page land, and whether it was cancelled (or its project
@@ -1342,8 +1411,10 @@ pub struct UiState {
     pub(crate) page_reads: Vec<(serviceui::Landed, PageRead, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Windows and pages cancelled while their threads were still reading or drawing: each takes a
     /// place under [`MAX_WINDOW_READS`] until its thread ends (and lets its slot go).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) windows_ending: Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>>,
+    /// The browser's windows' turns, one read at a time ([`WindowTurns`]).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) window_turns: WindowTurns,
     /// PDF downloads waiting for a place among [`UiState::page_reads`] (past
     /// [`MAX_WINDOW_READS`] reads under way), oldest first: the download, its bytes, and its page
     /// to draw ([`rustgis_engine::cmd::raster::download_page`]).
@@ -1376,6 +1447,8 @@ pub struct UiState {
     pub tile_legends: tilelegend::Legends,
     /// A text field's right-click menu: the field it's open on, and the row picked.
     pub field_menu: fieldmenu::FieldMenu,
+    /// The parts of the main window in windows of their own, as saved, and the monitors.
+    pub(crate) detached: detach::Saved,
     /// S3…: the connection form, the bucket browsed and the listing under way.
     pub s3: s3ui::State,
     /// New/Edit Connection: the form and the Test under way.
@@ -1559,6 +1632,7 @@ impl Default for UiState {
             web_file: None,
             opening_file: false,
             pending_csv: None,
+            csv_request: 0,
             pending_dxf: Default::default(),
             next_dxf: 0,
             pending_shapefile: None,
@@ -1572,12 +1646,12 @@ impl Default for UiState {
             table_reads: Vec::new(),
             table_reads_ending: Vec::new(),
             reads_opened: 0,
-            #[cfg(not(target_arch = "wasm32"))]
             window_reads: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             page_reads: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             windows_ending: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            window_turns: WindowTurns::default(),
             #[cfg(not(target_arch = "wasm32"))]
             page_queue: Vec::new(),
             service_pages: Vec::new(),
@@ -1592,6 +1666,7 @@ impl Default for UiState {
             stac: Default::default(),
             tile_legends: Default::default(),
             field_menu: Default::default(),
+            detached: Default::default(),
             s3: Default::default(),
             connection: Default::default(),
             s3_chooser: Default::default(),
@@ -1647,18 +1722,14 @@ impl Default for UiState {
     }
 }
 
-/// Native UI dispatch choices share one pre/post lifecycle; command JSON cannot select them.
+/// UI dispatch choices share one pre/post lifecycle; command JSON cannot select them.
 enum AppDispatch {
     Direct,
     Prepared(Box<rustgis_engine::policy::PreparedCommand>),
     InPlace(u64),
     Download(u64),
-    #[cfg(not(target_arch = "wasm32"))]
     Read(Box<rustgis_engine::cmd::reads::Read>),
-    ResolvedTiles {
-        template: String,
-        crossed_origin: bool,
-    },
+    ResolvedTiles { template: String, crossed_origin: bool },
 }
 
 /// The resolution of a layout copied to the clipboard.
@@ -1764,6 +1835,8 @@ pub struct RustGisApp {
     /// Add Data's and Load All's reads on their own thread, and those waiting (see [`readjob`]).
     #[cfg(not(target_arch = "wasm32"))]
     reads: readjob::Reads,
+    #[cfg(any(target_arch = "wasm32", test))]
+    surface_reads: surfaceui::State,
     /// Add Data and Load All Features read on a thread of their own (the desktop app; see
     /// [`readjob`]). Off, as for tests and the examples, they read as the command runs.
     pub reads_off_frame: bool,
@@ -1870,9 +1943,7 @@ pub struct RustGisApp {
     /// Where the relay snapshot's window screenshot lands.
     #[cfg(not(target_arch = "wasm32"))]
     relay_arrived: relayshot::Arrived,
-    /// The frame's `egui::Context`, kept so `ui.mcpRelay` can hand the relay its wake callback:
-    /// a queued message asks for a repaint, or it waits for the user to move the mouse.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The frame's context, retained for native relay wakes and browser surface-read completion.
     frame_ctx: Option<egui::Context>,
     /// Set when `ui.mcpRelay` started the relay before the first frame, where there is no context
     /// to give its wake callback yet: `logic` installs the wake as soon as a context exists.
@@ -2166,6 +2237,8 @@ impl RustGisApp {
             export_job: None,
             #[cfg(not(target_arch = "wasm32"))]
             reads: readjob::Reads::default(),
+            #[cfg(any(target_arch = "wasm32", test))]
+            surface_reads: surfaceui::State::default(),
             reads_off_frame: false,
             chrome: None,
             touch: None,
@@ -2219,7 +2292,6 @@ impl RustGisApp {
             relay_arrived: relayshot::Arrived::default(),
             #[cfg(not(target_arch = "wasm32"))]
             connect: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             frame_ctx: None,
             #[cfg(not(target_arch = "wasm32"))]
             relay_wake_pending: false,
@@ -2268,6 +2340,7 @@ impl RustGisApp {
         shortcutui::load(&mut self);
         // After the language, so a notice about the saved value is in it.
         threadsui::load(&mut self);
+        readbudgetui::load(&mut self, readbudgetui::OnMissing::Keep);
         // A stored value that is neither `auto` nor a known worldview means `auto`; `china`, as
         // earlier versions saved it, is China's view. One this version doesn't know (from a newer
         // RustGIS) is said, and stays saved until another is chosen.
@@ -2331,6 +2404,9 @@ impl RustGisApp {
             .and_then(|load| load(crspicker::RECENT_PREF))
             .map(|v| crspicker::from_pref(&v))
             .unwrap_or_default();
+        // The parts of the main window that were in windows of their own, and where.
+        let detached = self.services.load_pref.as_ref().and_then(|load| load(detach::PREF));
+        detach::restore(&mut self, detached.as_deref());
         // How new single-band rasters are drawn (Save as Default in the raster Symbology pane).
         if let Some(d) = self.services.load_pref.as_ref().and_then(|load| load(RASTER_DEFAULTS_PREF))
             && let Ok(d) = serde_json::from_str::<rustgis_engine::map::RasterDefaults>(&d)
@@ -2995,8 +3071,8 @@ impl RustGisApp {
         self.open_bytes_with(name, bytes, None)
     }
 
-    /// Opens a file from the inbox: one the `"text"` picker marked ([`DELIMITED_PICK`]) opens Add
-    /// Delimited Text for it, or is read with a script's options; one the tool file picker marked
+    /// Opens a file from the inbox. Delimited-text picks open Add Delimited Text or use options
+    /// supplied by the request. A file the tool file picker marked
     /// ([`TOOL_FILE_PICK`]) goes to the Tools pane. Source-CRS picks carry [`SHAPEFILE_PICK`];
     /// shortcut picks carry [`SHORTCUT_PICK`] and open the validated merge preview; script picks
     /// carry [`SCRIPT_PICK`] and open in the Script pane; marker picks carry [`MARKER_PICK`] and
@@ -3075,21 +3151,27 @@ impl RustGisApp {
                 self.import_dxf_bytes(name, bytes, options)
             };
         }
-        match name.strip_prefix(DELIMITED_PICK) {
-            // A cancelled picker opens nothing; its request's options end with it. No shell sends
-            // a bare `DELIMITED_PICK` now (the web's `read_together` and the phone's `waits` answer
-            // only DXF and marker requests), but without this arm an empty name would fall through
-            // to `open_bytes_with("")`. It clears `pending_csv` whatever it holds, so a shell that
-            // sends it must not race a newer Add Delimited Text request.
-            Some("") => {
-                self.ui.pending_csv = None;
-                Ok(Value::Null)
+        if name.starts_with(DELIMITED_REQUEST_PICK) {
+            let (id, name) = delimited_request(name).ok_or(tl!("Invalid Add Delimited Text picker request"))?;
+            if id != self.ui.csv_request || self.ui.pending_csv.is_none() {
+                if !name.is_empty() {
+                    self.session.notify(tl!("The Add Delimited Text request for this file is no longer active."), false);
+                }
+                return Ok(Value::Null);
             }
-            Some(name) => match self.ui.pending_csv.take() {
-                Some(Value::Null) => dialogs::open_csv(self, name, dialogs::CsvSource::Bytes(bytes.to_vec())),
-                csv => self.open_bytes_with(name, bytes, csv),
-            },
-            None => self.open_bytes(name, bytes),
+            return self.open_delimited_pick(name, bytes);
+        }
+        if let Some(name) = name.strip_prefix(DELIMITED_PICK) {
+            return self.open_delimited_pick(name, bytes);
+        }
+        self.open_bytes(name, bytes)
+    }
+
+    fn open_delimited_pick(&mut self, name: &str, bytes: &[u8]) -> Result<Value, String> {
+        match self.ui.pending_csv.take() {
+            _ if name.is_empty() => Ok(Value::Null),
+            Some(Value::Null) => dialogs::open_csv(self, name, dialogs::CsvSource::Bytes(bytes.to_vec())),
+            csv => self.open_bytes_with(name, bytes, csv),
         }
     }
 
@@ -3105,7 +3187,7 @@ impl RustGisApp {
     fn import_dxf_bytes(&mut self, name: &str, bytes: &[u8], mut options: Value) -> Result<Value, String> {
         use base64::Engine;
         options["fileName"] = json!(name);
-        options["data"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        options["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
         self.run("layer.addDataBytes", options)
     }
 
@@ -3165,6 +3247,7 @@ impl RustGisApp {
             (".rgisdlpk", "dl.import"),
             (".model.json", "model.import"),
             (".rgistool", "model.import"),
+            (".acv", "raster.curve"),
         ]
         .iter()
         .find(|(e, _)| lower.ends_with(e))
@@ -3245,8 +3328,8 @@ impl RustGisApp {
             || (lower.ends_with(".dat") && std::str::from_utf8(bytes).is_err())
         {
             use base64::Engine;
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            let mut p = json!({"fileName": name, "data": data});
+            let mut p = json!({"fileName": name});
+            p["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
             // Picked vector files and delimited tables retain their import options.
             let takes_options = rustgis_engine::data::sheets::is_sheet_name(name)
                 || lower.ends_with(".zip")
@@ -3617,6 +3700,7 @@ impl RustGisApp {
                     self.ui.download_grids = load(self, key).is_some_and(|v| v == "on");
                     self.datum_grids_changed();
                 }
+                rustgis_engine::READ_BUDGET_KEY => readbudgetui::load(self, readbudgetui::OnMissing::Reset),
                 "sharp_tiles" => {
                     self.ui.sharp_tiles = load(self, key).is_none_or(|v| v != "off");
                     self.sharp_tiles_changed();
@@ -3946,6 +4030,53 @@ impl RustGisApp {
         self.ui.last_project = Some(path);
     }
 
+    /// Adds a map feature, delivering its actual outcome to `completed` even when heights read
+    /// in the background. A queued acknowledgement is not an edit result. Tables use their own
+    /// worker path and are not accepted here.
+    pub fn add_map_feature_by_user(&mut self, params: Value, completed: Slot<Landed>) -> Result<Value, String> {
+        self.run_surface_edit_by_user("edit.addFeature", params, completed)
+    }
+    /// Only map feature creation commands may use this completion path; table workers differ.
+    pub(crate) fn run_surface_edit_by_user(
+        &mut self,
+        command: &'static str,
+        mut params: Value,
+        completed: Slot<Landed>,
+    ) -> Result<Value, String> {
+        i18n::unmark_params(&mut params);
+        if !rustgis_engine::cmd::surface::COMMANDS.contains(&command) {
+            let error = tl!("This completion path needs a map feature creation command.").to_string();
+            *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::NotRun(error.clone()));
+            return Err(error);
+        }
+        if params.get("table").is_some_and(|v| !v.is_null()) {
+            let error = tl!("This addition needs a map layer, not a table.").to_string();
+            *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::NotRun(error.clone()));
+            return Err(error);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.statistics_need_read_ahead(self.reads_off_frame);
+        if rustgis_engine::cmd::surface::reads_in_place(&self.session, command, &params)
+            && (cfg!(target_arch = "wasm32") || self.reads_off_frame)
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let result = readjob::run_with_reply(self, command, params, completed.clone());
+            #[cfg(target_arch = "wasm32")]
+            let result = surfaceui::start_with_reply(self, command, params, completed.clone());
+            if let Err(error) = &result {
+                let mut slot = completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(Landed::NotRun(error.clone()));
+                }
+            }
+            result
+        } else {
+            let result = self.run_by_user(command, params);
+            *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::Ran(result.clone()));
+            result
+        }
+    }
+
     /// Puts the open project first in the Start page's Recent Projects, by its full path. A project
     /// opened or saved by a command run here counts at once, even at the path already open (a
     /// project taken off the list returns); one a script or an agent opened or saved on the session
@@ -4081,6 +4212,13 @@ impl RustGisApp {
     fn retire_reads_of_replaced_project(&mut self) {
         self.ui.reads_opened = self.session.opened;
         self.retire_cog_probes();
+        // A window being read stops at once, its header or tiles not yet asked for never asked
+        // for: a window no download claims has no `Still` of its own to say its project is gone,
+        // and the next frame's look at its download may come after them. It ends, and is said,
+        // as one given up during its read.
+        for (.., left, _) in &self.ui.window_reads {
+            left.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Reports pending header reads, and Parquet tables being read by range, retired by either
@@ -4120,6 +4258,21 @@ impl RustGisApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // Names and values made from interface text are data from here on.
         i18n::unmark_params(&mut params);
+        // Opened again while it is in a window of its own, the table's window comes forward.
+        if id == "table.open" {
+            self.table.window.forward = true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.statistics_need_read_ahead(self.reads_off_frame);
+        if rustgis_engine::cmd::surface::reads_in_place(&self.session, id, &params)
+            && (cfg!(target_arch = "wasm32") || self.reads_off_frame)
+            && let Some(command) = rustgis_engine::cmd::surface::COMMANDS.iter().find(|c| **c == id)
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            return readjob::run(self, command, params);
+            #[cfg(target_arch = "wasm32")]
+            return surfaceui::start(self, command, params);
+        }
         #[cfg(target_arch = "wasm32")]
         if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
             return spectralui::start(self, params, None);
@@ -4128,8 +4281,7 @@ impl RustGisApp {
         if let Some(answer) = self.browser_identify(id, &params) {
             return answer;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        self.session.statistics_need_read_ahead(self.reads_off_frame);
+
         #[cfg(not(target_arch = "wasm32"))]
         if id == "identify" && self.reads_off_frame && params.get("defer").and_then(rustgis_engine::cmd::bool_value) != Some(true) {
             return self.identify_in_popup(&params);
@@ -4148,7 +4300,7 @@ impl RustGisApp {
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
-            // A Parquet file's contents are decoded, opened and read on a thread of its own (#3539).
+            // Parquet files and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
                 return readjob::run(self, "layer.addDataBytes", params);
             }
@@ -4284,13 +4436,19 @@ impl RustGisApp {
     }
 
     /// Lands an admitted read through the same notices, recording and preferences as a command.
-    #[cfg(not(target_arch = "wasm32"))]
     fn run_read(&mut self, id: &str, params: Value, read: rustgis_engine::cmd::reads::Read) -> Result<Value, String> {
         self.run_with_prepared(id, params, AppDispatch::Read(Box::new(read)))
     }
 
     /// Keeps direct, prepared and resolved-service dispatch within the same UI lifecycle.
-    fn run_with_prepared(&mut self, id: &str, params: Value, dispatch: AppDispatch) -> Result<Value, String> {
+    fn run_with_prepared(&mut self, id: &str, mut params: Value, dispatch: AppDispatch) -> Result<Value, String> {
+        if id == "edit.addPoint"
+            && let AppDispatch::Read(read) = &dispatch
+            && read.creates_point_layer()
+            && let Some(params) = params.as_object_mut()
+        {
+            params.insert("newLayer".into(), Value::Bool(true));
+        }
         let _diagnostics = self.session.diagnostics.enter();
         if !matches!(id, "ui.menu" | "ui.ribbon" | "ui.language" | "ui.worldview") {
             self.ui.ribbon_peek = false;
@@ -4301,7 +4459,6 @@ impl RustGisApp {
             // A read on a thread bound to its layer's id (`readjob`): the step names the layer, as
             // every step does, so it replays on that layer by name. One given no layer names the
             // layer it acts on, as a command run here does.
-            #[cfg(not(target_arch = "wasm32"))]
             AppDispatch::Read(_) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
             _ => self.layer_acted_on(id, &params),
         };
@@ -4315,9 +4472,9 @@ impl RustGisApp {
             Some((task.steps.len(), at.map(|s| (s.title.clone(), s.instructions.clone(), s.command.clone()))))
         };
         let steps_before = (matches!(id, "edit.undo" | "edit.redo") && self.ws.task_edit.is_some()).then(|| task_steps(self)).flatten();
-        // Element ids are per layout: a selection made in one layout must not reach an element
-        // of another, so it ends when the open layout changes (or layouts come and go).
-        let open_layout = |app: &Self| (app.session.active_layout, app.session.project.layouts.len());
+        // Element ids are per layout: keep the selection while the same layout is open.
+        let open_layout =
+            |app: &Self| app.session.active_layout.and_then(|at| app.session.project.layouts.get(at)).map(|layout| layout.instance_id());
         let layout_before = open_layout(self);
         let notice_mark = self.session.notice_mark();
         // A plugin's command that adds data by address doesn't freeze the app: the download is
@@ -4340,7 +4497,6 @@ impl RustGisApp {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
             AppDispatch::Download(id) => self.session.complete_download(id, &params),
-            #[cfg(not(target_arch = "wasm32"))]
             AppDispatch::Read(read) => rustgis_engine::cmd::reads::read_land(&mut self.session, *read),
             AppDispatch::ResolvedTiles { template, crossed_origin } => {
                 rustgis_engine::cmd::service::add_resolved_tiles(&mut self.session, &params, &template, crossed_origin)
@@ -4517,6 +4673,9 @@ impl RustGisApp {
         }
         // Coordinate entry uses only a loaded point layer; a fallback must not record the
         // incompatible selection as an explicit target that replay would refuse.
+        if id == "edit.addPoint" && params.get("newLayer").and_then(rustgis_engine::cmd::bool_value) == Some(true) {
+            return None;
+        }
         if id == "edit.addPoint"
             && !self
                 .session
@@ -4544,7 +4703,6 @@ impl RustGisApp {
     }
 
     /// The name of the layer `params` gives by id, and whether another layer shares it.
-    #[cfg(not(target_arch = "wasm32"))]
     fn layer_named(&self, params: &Value) -> Option<(String, bool)> {
         let map = self.session.map();
         let id = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok())?;
@@ -4940,6 +5098,11 @@ impl RustGisApp {
                 self.workflow.script_window.forward = self.ui.right == Some(RightPane::Script);
             }
             "ui.script.window" => scriptwindow::command(self, p)?,
+            // The touch interface draws no attribute table, nor a window for it.
+            "ui.table.window" if self.chrome.is_some() => {
+                return Err(tl!("The attribute table goes to a window of its own only in the desktop interface.").to_string());
+            }
+            "ui.table.window" => detach::command::<table::Window>(self, p)?,
             // The Directions pane; with "from"/"to" (and "via", "mode"), opened on that route.
             "ui.pane.directions" if p.get("from").is_some() || p.get("to").is_some() => navui::open_with(self, p),
             "ui.pane.directions" => toggle_right(&mut self.ui, RightPane::Directions),
@@ -5112,6 +5275,7 @@ impl RustGisApp {
             }
             "ui.autosave" => return autosave::command(self, p),
             "ui.threads" => return threadsui::command(self, p),
+            "ui.readBudget" => return readbudgetui::command(self, p),
             // Adds a file as a drop or Add Data does: one holding several layers asks which (#934).
             "ui.addFile" => {
                 let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).ok_or("path is required")?;
@@ -5471,7 +5635,12 @@ impl RustGisApp {
                     if let Some(snapshot) = &self.services.open_options {
                         snapshot(&self.ui);
                     }
-                    open("text");
+                    if cfg!(target_arch = "wasm32") {
+                        self.ui.csv_request = self.ui.csv_request.wrapping_add(1);
+                        open(&format!("text:{}", self.ui.csv_request));
+                    } else {
+                        open("text");
+                    }
                 } else if let Some(path) = dialogs::pick_open(
                     &["csv", "tsv", "txt", "dat", "gz", "xlsx", "xlsm", "xlsb", "xls", "ods"],
                     tl!("Delimited text and spreadsheets"),
@@ -5743,60 +5912,10 @@ impl RustGisApp {
                     open("data");
                 } else if let Some(path) = dialogs::pick_open(
                     &[
+                        rustgis_engine::data::io::READ_EXTENSIONS,
                         &[
-                            "geojson",
-                            "json",
-                            "csv",
-                            "tsv",
-                            "txt",
-                            "dat",
-                            "gz",
-                            "xlsx",
-                            "xlsm",
-                            "xlsb",
-                            "xls",
-                            "ods",
-                            "rss",
-                            "georss",
-                            "atom",
-                            "xml",
-                            "landxml",
-                            "jpg",
-                            "jpeg",
-                            "shp",
-                            "dbf",
-                            "zip",
-                            "gpkg",
-                            "parquet",
-                            "geoparquet",
-                            "fgb",
-                            "duckdb",
-                            "ddb",
-                            "pmtiles",
-                            "mbtiles",
-                            "kml",
-                            "kmz",
-                            "gpx",
-                            "gml",
-                            "topojson",
-                            "dxf",
-                            "dwg",
-                            // A File Geodatabase is a folder: any of its tables adds it.
-                            "gdbtable",
-                            "tab",
-                            "mif",
-                            "osm",
-                            "pbf",
-                            "las",
-                            "laz",
-                            "tif",
-                            "tiff",
-                            "asc",
-                            // GRIB weather and climate model output.
-                            "grb",
-                            "grib",
-                            "grb2",
-                            "grib2",
+                            "jpg", "jpeg", "duckdb", "ddb", "pmtiles", "mbtiles", "dwg", "gdbtable", "tab", "osm", "tif", "tiff", "asc",
+                            "grb", "grib", "grb2", "grib2",
                         ][..],
                         // SRTM height tiles and DTED, read natively.
                         &rustgis_engine::data::raster::ELEVATION_EXTENSIONS[..],
@@ -6496,9 +6615,7 @@ impl RustGisApp {
                 let annotation_export = id == "ui.annotationExport";
                 let table = id == "ui.exportTable";
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
-                // Any format the dialog offers here (`dialogs::export_formats`): not GeoPackage or
-                // FlatGeobuf, which the command refuses in the browser. A Shapefile, several files,
-                // goes in a zip.
+                // A Shapefile is downloaded as a zip containing all its component files.
                 let ext = p.get("format").and_then(Value::as_str).unwrap_or("geojson").to_ascii_lowercase();
                 rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
@@ -6587,10 +6704,9 @@ impl RustGisApp {
                 let table = id == "ui.exportTable";
                 let (command, target_key) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
                 let ext = p.get("format").and_then(Value::as_str).unwrap_or("geojson").to_ascii_lowercase();
-                let label = dialogs::EXPORT_FORMATS
-                    .iter()
+                let label = dialogs::export_formats(false)
                     .find(|(_, e)| *e == ext)
-                    .map(|(l, _)| *l)
+                    .map(|(l, _)| l)
                     .ok_or_else(|| format!("unknown format '{ext}'"))?;
                 // Into a GeoPackage that exists: picked to open, as it is kept, not replaced.
                 // Checked as the command checks them, before a file is asked for; then passed on.
@@ -6978,7 +7094,7 @@ impl RustGisApp {
             // With a range, the rows of the box of a GRIB record are read off the frame the same
             // way (#3055), the range marked on the address. A `false` box is no box, as the
             // command reads it.
-            let window = cfg!(not(target_arch = "wasm32")) && p.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+            let window = p.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
             if !window && url.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|u| u.ends_with(".pmtiles")) {
                 let before = self.session.sources.changes();
                 let result = if let Some(id) = claim {
@@ -7012,7 +7128,10 @@ impl RustGisApp {
                 let slot: Slot<Result<bool, String>> = Slot::default();
                 let land = slot.clone();
                 if remote {
-                    use rustgis_engine::data::source::{parquet, remote::READ_WHOLE};
+                    use rustgis_engine::data::source::{
+                        parquet,
+                        remote::{own_words, reads_whole},
+                    };
                     let tell = move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                     // A Parquet table: read by range once the probe lands, with only the columns
                     // asked for (#3539).
@@ -7021,11 +7140,11 @@ impl RustGisApp {
                         &address,
                         Box::new(move |r| match r {
                             Ok(_) => tell(Ok(true)),
-                            Err(e) if e.to_string().contains(parquet::TABLE_BY_ADDRESS) => {
+                            Err(e) if own_words(&e.to_string()).contains(parquet::TABLE_BY_ADDRESS) => {
                                 tables.lock().unwrap_or_else(|e| e.into_inner()).push(table);
                                 tell(Ok(true));
                             }
-                            Err(e) if e.to_string().contains(READ_WHOLE) => tell(Ok(false)),
+                            Err(e) if reads_whole(&e.to_string()) => tell(Ok(false)),
                             Err(e) => tell(Err(e.to_string())),
                         }),
                     );
@@ -7070,8 +7189,8 @@ impl RustGisApp {
             }
             // How the bytes are read, as `layer.addData` takes it (a command asking by
             // address, such as a plugin's: the dialog gives none of these).
-            // "fields": a Parquet table's columns read (#3539).
-            for k in ["x", "y", "wkt", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields"] {
+            // "fields": a Parquet table's columns read (#3539); "scaled": a raster's values as stored.
+            for k in ["x", "y", "wkt", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields", "scaled"] {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
                 }
@@ -7114,7 +7233,6 @@ impl RustGisApp {
             if let Some(origin) = &origin {
                 q[connectiontree::ORIGIN] = json!(origin);
             }
-            #[cfg(not(target_arch = "wasm32"))]
             if window {
                 return self.start_window_read(p, url, q, claim, request.and_then(rustgis_engine::UrlRequest::view_asked));
             }
@@ -7363,8 +7481,8 @@ impl RustGisApp {
                 }
             }
         }
-        // Windows read on threads, added as a download is.
-        #[cfg(not(target_arch = "wasm32"))]
+        // Windows read off the frame (on threads, or with callbacks in the browser), added as a
+        // download is.
         {
             let mut read = Vec::new();
             let session = &self.session;
@@ -7388,6 +7506,10 @@ impl RustGisApp {
                     Err(e) => self.landed_failed(id, &url, &p, e),
                 }
             }
+            // The browser's next window starts once the one before has let its turn go, and those
+            // cancelled while they waited end.
+            #[cfg(target_arch = "wasm32")]
+            self.ui.window_turns.pass();
         }
     }
 
@@ -7400,9 +7522,9 @@ impl RustGisApp {
         };
         let downloads = self.ui.downloads.iter().map(|d| shown(d.id, &d.url, Some(&d.progress)));
         let downloads = downloads.chain(self.ui.table_reads.iter().map(|t| shown(t.id, &t.url, None)));
+        let downloads = downloads.chain(self.ui.window_reads.iter().map(|(id, url, _, _, _, progress)| shown(*id, url, progress.as_ref())));
         #[cfg(not(target_arch = "wasm32"))]
         let downloads = downloads
-            .chain(self.ui.window_reads.iter().map(|(id, url, _, _, _, progress)| shown(*id, url, progress.as_ref())))
             .chain(self.ui.page_reads.iter().map(|(l, ..)| shown(l.id, &l.url, None)))
             .chain(self.ui.page_queue.iter().map(|(l, ..)| shown(l.id, &l.url, None)));
         let mut under_way: Vec<_> = downloads.collect();
@@ -7428,7 +7550,6 @@ impl RustGisApp {
             self.ui.table_reads_ending.push(std::sync::Arc::downgrade(&t.slot));
             Some((t.url, t.params))
         });
-        #[cfg(not(target_arch = "wasm32"))]
         let cancelled = cancelled.or_else(|| {
             let i = self.ui.window_reads.iter().position(|d| d.0 == id)?;
             let (_, url, p, slot, left, _) = self.ui.window_reads.remove(i);
@@ -7506,7 +7627,10 @@ impl RustGisApp {
     /// Adds the Parquet tables read by range that landed; one the server stopped answering by
     /// range, or whose columns are more than one read takes, is downloaded whole instead.
     fn poll_table_reads(&mut self) {
-        use rustgis_engine::data::source::{parquet::OVER_BUDGET, remote::READ_WHOLE};
+        use rustgis_engine::data::source::{
+            parquet::OVER_BUDGET,
+            remote::{own_words, reads_whole},
+        };
         // Cancelled reads that ended give their places back.
         self.ui.table_reads_ending.retain(|read| read.strong_count() > 0);
         let mut landed = Vec::new();
@@ -7528,8 +7652,8 @@ impl RustGisApp {
                     continue;
                 }
                 Ok(None) => tl_raw!("it has a geometry column"),
-                Err(e) if e.contains(OVER_BUDGET) => tl_raw!("the columns read are more than one read takes"),
-                Err(e) if e.contains(READ_WHOLE) => tl_raw!("its server stopped answering byte ranges"),
+                Err(e) if own_words(&e).contains(OVER_BUDGET) => tl_raw!("the columns read are more than one read takes"),
+                Err(e) if reads_whole(&e) => tl_raw!("its server stopped answering byte ranges"),
                 Err(e) => {
                     self.landed_failed(id, &url, &params, e);
                     continue;
@@ -7546,10 +7670,13 @@ impl RustGisApp {
 
     /// The places taken under [`MAX_WINDOW_READS`]: windows being read, pages being drawn, and
     /// those cancelled whose threads haven't ended yet (those that have give their places back).
-    #[cfg(not(target_arch = "wasm32"))]
     fn windows_held(&mut self) -> usize {
         self.ui.windows_ending.retain(|read| read.strong_count() > 0);
-        self.ui.window_reads.len() + self.ui.page_reads.len() + self.ui.windows_ending.len()
+        #[cfg(not(target_arch = "wasm32"))]
+        let pages = self.ui.page_reads.len();
+        #[cfg(target_arch = "wasm32")]
+        let pages = 0;
+        self.ui.window_reads.len() + pages + self.ui.windows_ending.len()
     }
 
     /// Says why a download or a window's read failed, and answers the command waiting for it.
@@ -7566,7 +7693,6 @@ impl RustGisApp {
     /// thread, to add it with `q` when it lands (#1330). The command line waits for it in
     /// `layer.addUrl` instead; a plugin's command or a script the app runs leaves it to the app.
     /// What's wrong with what was asked is refused here, on the frame.
-    #[cfg(not(target_arch = "wasm32"))]
     fn start_window_read(
         &mut self,
         p: &Value,
@@ -7605,65 +7731,123 @@ impl RustGisApp {
         let slot: Slot<Result<rustgis_engine::cmd::layer::CogWindow, String>> = Slot::default();
         let land = slot.clone();
         let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let leaving = left.clone();
-        // A GRIB record's rows (#3055) are whole requests on this thread: counted, as a download
-        // is, and stopped at their next bytes once cancelled or no longer wanted by their claim
-        // (a window's tiles look at `left` themselves).
-        let rows = rustgis_engine::cmd::layer::asks_rows(p);
-        let progress = rows.then(std::sync::Arc::<rustgis_engine::render::rustgis_tiles::cache::Progress>::default);
-        let counted = progress.clone();
-        let claimed = claim.and_then(|id| self.session.download_still(id)).filter(|_| rows);
-        let watched = left.clone();
-        let wanted: Option<rustgis_engine::render::rustgis_tiles::cache::Still> =
-            rows.then(|| std::sync::Arc::new(move || !watched.load(std::sync::atomic::Ordering::Relaxed)) as _);
-        // Its requests stay in the session's diagnostics.
-        let diagnostics = self.session.diagnostics.capture();
-        let spawned = std::thread::Builder::new().name("cog-window".into()).spawn(move || {
-            let _diagnostics = diagnostics.enter();
-            let turn = window_turn(&leaving);
-            let read = if turn.is_some() {
-                use rustgis_engine::render::rustgis_tiles::cache;
-                // On a thread no command's catch reaches: a bug must not leave it running forever.
-                let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    cache::with_optional_still(claimed, || {
-                        cache::with_optional_still(wanted, || {
-                            cache::with_progress(counted, || rustgis_engine::cmd::layer::read_cog_window_until(&asked, &leaving))
+        #[cfg(not(target_arch = "wasm32"))]
+        let progress = {
+            let leaving = left.clone();
+            // A GRIB record's rows (#3055) are whole requests on this thread: counted, as a download
+            // is, and stopped at their next bytes once cancelled or no longer wanted by their claim
+            // (a window's tiles look at `left` themselves).
+            let rows = rustgis_engine::cmd::layer::asks_rows(p);
+            let progress = rows.then(std::sync::Arc::<rustgis_engine::render::rustgis_tiles::cache::Progress>::default);
+            let counted = progress.clone();
+            let claimed = claim.and_then(|id| self.session.download_still(id)).filter(|_| rows);
+            let watched = left.clone();
+            let wanted: Option<rustgis_engine::render::rustgis_tiles::cache::Still> =
+                rows.then(|| std::sync::Arc::new(move || !watched.load(std::sync::atomic::Ordering::Relaxed)) as _);
+            // Its requests stay in the session's diagnostics.
+            let diagnostics = self.session.diagnostics.capture();
+            let spawned = std::thread::Builder::new().name("cog-window".into()).spawn(move || {
+                let _diagnostics = diagnostics.enter();
+                let turn = window_turn(&leaving);
+                let read = if turn.is_some() {
+                    use rustgis_engine::render::rustgis_tiles::cache;
+                    // On a thread no command's catch reaches: a bug must not leave it running forever.
+                    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cache::with_optional_still(claimed, || {
+                            cache::with_optional_still(wanted, || {
+                                cache::with_progress(counted, || rustgis_engine::cmd::layer::read_cog_window_until(&asked, &leaving))
+                            })
                         })
+                    }));
+                    let read = read.unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the window"), payload.as_ref())));
+                    // Stopped by `left`: said as one given up before its turn is. A read that failed
+                    // for its own reason keeps it.
+                    read.map_err(|e| {
+                        if leaving.load(std::sync::atomic::Ordering::Relaxed)
+                            && e.contains(rustgis_engine::render::rustgis_tiles::cog::STOPPED)
+                        {
+                            tl!("given up during its read: its project was closed, or more than 64 downloads started after it").to_string()
+                        } else {
+                            e
+                        }
                     })
-                }));
-                let read = read.unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the window"), payload.as_ref())));
-                // Stopped by `left`: said as one given up before its turn is. A read that failed
-                // for its own reason keeps it.
-                read.map_err(|e| {
-                    if leaving.load(std::sync::atomic::Ordering::Relaxed) && e.contains(rustgis_engine::render::rustgis_tiles::cog::STOPPED)
-                    {
-                        tl!("given up during its read: its project was closed, or more than 64 downloads started after it").to_string()
-                    } else {
-                        e
-                    }
-                })
-            } else {
-                Err(tl!("given up before its read began: its project was closed, or more than 64 downloads started after it").to_string())
+                } else {
+                    Err(tl!("given up before its read began: its project was closed, or more than 64 downloads started after it")
+                        .to_string())
+                };
+                *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                // The next read waits for the frame to take this one, or for the app to be gone.
+                while std::sync::Arc::strong_count(&land) > 1 && land.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                drop(turn);
+            });
+            if let Err(e) = spawned {
+                // Answered and given back as a refused window is.
+                let e = i18n::fmt(
+                    "{url}: its read didn't start: {error}",
+                    &[("url", &rustgis_engine::sources::address_in_message(&url)), ("error", &e.to_string())],
+                );
+                self.session.request_failed(p, &e);
+                if let Some(id) = claim {
+                    self.session.download_failed(id);
+                }
+                return Err(e);
+            }
+            progress
+        };
+        // In the browser it is read with callbacks on later turns of the page (#3881), one window
+        // at a time ([`WindowTurns`]), under its download's Cancel; `left`, set once it is cancelled
+        // or its project closed, stops it too.
+        #[cfg(target_arch = "wasm32")]
+        let progress = {
+            let claimed = claim.and_then(|id| self.session.download_still(id));
+            // What the address may reach as the window is asked for: its read keeps to it, however
+            // long it waits, the address named directly meanwhile or not.
+            let ceiling = rustgis_engine::render::rustgis_tiles::cog::window_ceiling(asked.address());
+            let stopped = left.clone();
+            // The page may have nothing else to draw: the read landing asks for the frame that takes it.
+            let wake = self.frame_ctx.clone();
+            let landed = move |read: Result<rustgis_engine::cmd::layer::CogWindow, String>| {
+                *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                if let Some(ctx) = &wake {
+                    ctx.request_repaint();
+                }
             };
-            *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
-            // The next read waits for the frame to take this one, or for the app to be gone.
-            while std::sync::Arc::strong_count(&land) > 1 && land.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            drop(turn);
-        });
-        if let Err(e) = spawned {
-            // Answered and given back as a refused window is.
-            let e = i18n::fmt(
-                "{url}: its read didn't start: {error}",
-                &[("url", &rustgis_engine::sources::address_in_message(&url)), ("error", &e.to_string())],
-            );
-            self.session.request_failed(p, &e);
-            if let Some(id) = claim {
-                self.session.download_failed(id);
-            }
-            return Err(e);
-        }
+            let start: WindowStart = Box::new(move |turn| {
+                let Some(turn) = turn else {
+                    return landed(Err(tl!(
+                        "given up before its read began: its project was closed, or more than 64 downloads started after it"
+                    )
+                    .to_string()));
+                };
+                rustgis_engine::render::rustgis_tiles::cache::with_optional_still(claimed, || {
+                    rustgis_engine::cmd::layer::read_cog_window_async(
+                        asked,
+                        ceiling,
+                        stopped.clone(),
+                        Box::new(move |read| {
+                            let read = read.map_err(|e| {
+                                if stopped.load(std::sync::atomic::Ordering::Relaxed)
+                                    && e.contains(rustgis_engine::render::rustgis_tiles::cog::STOPPED)
+                                {
+                                    tl!("given up during its read: its project was closed, or more than 64 downloads started after it")
+                                        .to_string()
+                                } else {
+                                    e
+                                }
+                            });
+                            landed(read);
+                            // The turn passes once what it read is in its slot.
+                            drop(turn);
+                        }),
+                    );
+                });
+            });
+            self.ui.window_turns.wait(left.clone(), start);
+            self.ui.window_turns.pass();
+            None
+        };
         // Named redacted, and by the address an S3 connection's wraps.
         let shown = rustgis_engine::sources::address_in_message(&url);
         self.session.notify(i18n::fmt("Reading {url}…", &[("url", &shown)]), false);
@@ -8113,11 +8297,11 @@ impl RustGisApp {
             map.basemap = basemap;
             self.session.revision = self.session.revision.wrapping_add(1);
         }
+        self.frame_ctx = Some(ctx.clone());
         // The MCP relay: what attached agents sent runs here, on this session, before the frame
         // draws (Session lives on this thread; the listener only queues messages).
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.frame_ctx = Some(ctx.clone());
             // Agents the user turned on last time: the relay starts with the app.
             connectui::resume(self);
             // The Earthdata token remembered on this computer is read now, off the frame, so a
@@ -8475,7 +8659,7 @@ impl RustGisApp {
                 // kinds keep theirs: SCRIPT, SHAPEFILE, MARKER, ASSISTANT, TOOL_FILE and SHORTCUT
                 // answers end no request, `pending_shapefile` is read without being taken, and
                 // marker ids are checked when an answer lands.
-                if name.starts_with(DELIMITED_PICK) {
+                if name.starts_with(DELIMITED_PICK) || delimited_request(&name).is_some_and(|(id, _)| id == self.ui.csv_request) {
                     self.ui.pending_csv = None;
                 } else if !name.starts_with('\u{1}') {
                     self.ui.pending_open = None;
@@ -8669,6 +8853,11 @@ impl RustGisApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        #[cfg(any(target_arch = "wasm32", test))]
+        if surfaceui::follow(self) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        dialogs::follow_point(self);
         if self.ui.backstage {
             backstage::show(self, ui);
         } else if let Some(chrome) = self.chrome {
@@ -8697,6 +8886,8 @@ impl RustGisApp {
             analysispane::script_details(self, &ctx);
         }
         scriptwindow::show(self, &ctx);
+        table::show_window(self, &ctx);
+        detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);
         saveprompt::show(self, &ctx);
@@ -9583,7 +9774,7 @@ pub(crate) fn click_in_one_frame(h: &mut egui_kittest::Harness<'_, RustGisApp>, 
     h.input_mut().time = None;
 }
 
-/// Runs a test that owns process-wide accounts/registrations in its own executable process.
+/// Runs a test that owns process-wide accounts, registrations or settings in its own executable process.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn isolate_account_test(name: &str) -> bool {
     if std::env::var("RUSTGIS_ACCOUNT_SCENARIO").as_deref() == Ok(name) {
@@ -10507,7 +10698,7 @@ mod record_tests {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as V};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
         for i in 0..3u64 {
-            ds.features.push(Feature { id: i + 1, geometry: None, attrs: vec![V::Int(i as i64), V::Text("x".into())] });
+            ds.features.push_row(Feature { id: i + 1, geometry: None, attrs: vec![V::Int(i as i64), V::Text("x".into())] });
         }
         let bytes = rustgis_engine::data::source::parquet::write(&ds).unwrap();
         let mut app = RustGisApp::with_sample();
@@ -10956,7 +11147,7 @@ mod record_tests {
         use rustgis_engine::render::rustgis_tiles::cache;
         use std::io::{Read, Write};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
-        ds.features.push(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7), Cell::Text("x".into())] });
+        ds.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7), Cell::Text("x".into())] });
         let body = rustgis_engine::data::source::parquet::write(&ds).unwrap();
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", server.local_addr().unwrap());
@@ -11006,7 +11197,7 @@ mod record_tests {
                     char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
                 })
                 .collect();
-            ds.features.push(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
+            ds.features.push_row(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
         }
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         let mut app = RustGisApp::with_sample();
@@ -11056,13 +11247,15 @@ mod record_tests {
             _ => None,
         };
         assert_eq!(rows, Some(8_000));
-        // From here the server holds every request: the table is added as it was read.
+        // The worker may have reached the server while it was held at startup. Count only
+        // requests held after the decoded table is ready for the frame to add.
+        let held_before_landing = slow.held.load(Ordering::Relaxed);
         slow.open.store(false, Ordering::Relaxed);
         app.poll_data_downloads();
         let table = app.session.project.tables.iter().find(|t| t.name == "ranged").expect("the table");
         let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!((names, table.features.len()), (vec!["a"], 8_000));
-        assert_eq!(slow.held.load(Ordering::Relaxed), 0, "nothing more is asked of the server");
+        assert_eq!(slow.held.load(Ordering::Relaxed), held_before_landing, "nothing more is asked of the server");
         assert!(app.ui.downloads.is_empty() && app.ui.table_reads.is_empty() && app.downloads_under_way().is_empty());
         // Read by range, as asked: no word of downloading it whole.
         assert!(app.session.notices.iter().all(|n| !n.text.contains("downloading the whole file")), "{:?}", app.session.notices);
@@ -11196,6 +11389,83 @@ mod record_tests {
         assert!(app.session.notices.iter().any(|n| n.text == said), "{said:?} in {:?}", app.session.notices);
     }
 
+    /// The browser's windows take turns, as the desktop's threads do (#3928): the second starts
+    /// once the first lets its turn go (its read landed, or, cancelled, its requests answered),
+    /// never while the first reads; one cancelled while it waits ends at once, without a turn.
+    #[test]
+    fn browser_windows_read_one_at_a_time() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::sync::{Arc, Mutex};
+        type Turns = Arc<Mutex<Vec<(usize, Option<Arc<()>>)>>>;
+        let started: Turns = Arc::default();
+        let mut turns = crate::WindowTurns::default();
+        let window = |n: usize| -> crate::WindowStart {
+            let started = started.clone();
+            Box::new(move |turn| started.lock().unwrap().push((n, turn)))
+        };
+        let lefts: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::default()).collect();
+        for (n, left) in lefts.iter().enumerate() {
+            turns.wait(left.clone(), window(n));
+        }
+        turns.pass();
+        let taken = |started: &Turns| started.lock().unwrap().iter().map(|(n, t)| (*n, t.is_some())).collect::<Vec<_>>();
+        assert_eq!(taken(&started), [(0, true)], "one window reads at a time");
+        turns.pass();
+        assert_eq!(taken(&started), [(0, true)], "the second waits while the first reads");
+        // The first is cancelled: it keeps the turn until its requests have answered.
+        lefts[0].store(true, Relaxed);
+        // The third is cancelled while it waits: it ends at once, without a turn.
+        lefts[2].store(true, Relaxed);
+        turns.pass();
+        assert_eq!(taken(&started), [(0, true), (2, false)], "a window cancelled while it waits ends");
+        // The first's last request answers: its turn goes to the second.
+        let first = started.lock().unwrap()[0].1.take();
+        drop(first);
+        turns.pass();
+        assert_eq!(taken(&started), [(0, false), (2, false), (1, true)]);
+        // The second lands: the fourth starts.
+        let second = started.lock().unwrap()[2].1.take();
+        drop(second);
+        turns.pass();
+        assert_eq!(taken(&started), [(0, false), (2, false), (1, false), (3, true)]);
+        // A window that ends as it starts (read before) lets the next start at once.
+        let fourth = started.lock().unwrap()[3].1.take();
+        drop(fourth);
+        let (left, at_once) = (Arc::new(AtomicBool::new(false)), started.clone());
+        turns.wait(
+            left,
+            Box::new(move |turn| {
+                assert!(turn.is_some(), "started with the turn, which it lets go as it ends");
+                at_once.lock().unwrap().push((4, None));
+            }),
+        );
+        turns.wait(Arc::default(), window(5));
+        turns.pass();
+        assert_eq!(taken(&started)[4..], [(4, false), (5, true)], "the next starts once one ends at once");
+    }
+
+    /// A window being read when its project is replaced, even one no download claims (`ui.addUrl`
+    /// with a box), stops asking for its header and tiles at once, not at the next frame (#3881).
+    #[test]
+    fn window_reads_of_a_replaced_project_stop_at_once() {
+        let mut app = RustGisApp::with_sample();
+        app.follow_project_reads();
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.ui.window_reads.push((
+            0,
+            "https://example.com/old.tif".into(),
+            serde_json::Value::Null,
+            Default::default(),
+            left.clone(),
+            None,
+        ));
+        app.follow_project_reads();
+        assert!(!left.load(std::sync::atomic::Ordering::Relaxed), "read on while its project is open");
+        app.session.run("project.new", &json!({})).unwrap();
+        app.follow_project_reads();
+        assert!(left.load(std::sync::atomic::Ordering::Relaxed), "stopped as its project is replaced");
+    }
+
     /// An app started on a session whose project was replaced before (as a sample's is) keeps a
     /// read registered before its first frame (#3539).
     #[test]
@@ -11246,7 +11516,7 @@ mod record_tests {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as Cell};
         let _turn = crate::fetching::turn();
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer)]);
-        ds.features.push(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7)] });
+        ds.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7)] });
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         // Held: nothing lands while what was started is looked at.
         slow.open.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -12723,6 +12993,31 @@ mod peer_output_tests {
         assert_eq!(h.state().session.map().name, "Unsaved Map");
     }
 
+    #[test]
+    fn browser_delimited_picker_ignores_stale_files_and_refusals() {
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        let options = json!({"x": "lon", "y": "lat"});
+        app.ui.csv_request = 2;
+        app.ui.pending_csv = Some(options.clone());
+        let csv = b"lon,lat\n1,2\n";
+
+        app.open_picked(&format!("{DELIMITED_REQUEST_PICK}1:"), &[]).unwrap();
+        app.open_picked(&format!("{DELIMITED_REQUEST_PICK}1:stale.csv"), csv).unwrap();
+        assert_eq!(app.ui.pending_csv, Some(options));
+        assert!(app.session.map().layers.is_empty());
+
+        app.open_picked(&format!("{DELIMITED_REQUEST_PICK}2:current.csv"), csv).unwrap();
+        assert!(app.ui.pending_csv.is_none());
+        assert_eq!(app.session.map().layers.len(), 1);
+        assert_eq!(app.session.map().layers.first().map(|layer| layer.name.as_str()), Some("current"));
+
+        app.ui.csv_request = 3;
+        app.ui.pending_csv = Some(Value::Null);
+        app.open_picked(&format!("{DELIMITED_REQUEST_PICK}3:"), &[]).unwrap();
+        assert!(app.ui.pending_csv.is_none());
+        assert!(app.dialogs.open.is_none());
+    }
+
     /// A project arriving in the inbox after data opens first: the data isn't added to the
     /// project about to be replaced, and is said while the save prompt waits.
     #[test]
@@ -13678,5 +13973,26 @@ mod datum_grid_setting_tests {
             assert!(!app.ui.download_grids && !rustgis_engine::grids::enabled());
         }
         assert_eq!(saved.lock().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod surface_recording_tests {
+    use super::*;
+    #[test]
+    fn new_layer_recording_accepts_the_engines_true_values() {
+        for value in [json!(1), json!("true"), json!(true)] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.run("layer.template", json!({"template":"points","name":"Existing"})).unwrap();
+            let existing = app.session.active_layer.unwrap();
+            app.ws.recording = Some(Vec::new());
+            app.run("edit.addPoint", json!({"x":1,"y":2,"newLayer":value})).unwrap();
+            let step = app.ws.recording.as_ref().unwrap().last().unwrap();
+            assert!(step.params.get("layer").is_none(), "{:?}", step.params);
+            let params = step.params.clone();
+            app.session.active_layer = Some(existing);
+            app.run("edit.addPoint", params).unwrap();
+            assert!(app.session.map().layer(existing).unwrap().dataset.features.is_empty());
+        }
     }
 }

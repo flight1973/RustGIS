@@ -33,6 +33,8 @@ pub fn layout_svg_within(
     limit: &Limit,
 ) -> Result<(String, Vec<(u32, String)>), String> {
     let _budget = crate::layout::legend_budget();
+    let placed = crate::layout::with_anchors(layout, maps);
+    let layout = placed.as_ref().unwrap_or(layout);
     let revisions = crate::layout::archive_revisions(layout, maps);
     let mut source_error = None;
     let result = layout_svg_inner(layout, maps, dpi, info, limit, &mut source_error);
@@ -115,7 +117,7 @@ fn elements(
         let _ = writeln!(s, r#"<g id="element-{}" inkscape:label="{}" inkscape:groupmode="layer">"#, e.id, esc(&e.name));
         // Its background first, as a shape of its own (#2257): the content drawn as a picture
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
-        background(&mut s, e);
+        background(&mut s, (layout, &*maps), e, ppp * PT_PER_MM);
         let (x, y, w, h) = (e.x, e.y, e.w, e.h);
         // Turned about its box's centre: what is written below, or its picture, is upright. A
         // text writes its own turn.
@@ -406,9 +408,11 @@ fn stroke(color: rustgis_map::Rgba, width: f64, dash: Option<&rustgis_map::symbo
 
 /// An element's background (#2257) as a `<rect>`: its box grown by the padding, its corners
 /// rounded as the page rounds them (at most half the shorter side), turned with a turned text.
-fn background(s: &mut String, e: &rustgis_map::layout::Element) {
+/// A scale bar's follows what it draws, measured at `k` pixels a millimetre as the page draws it
+/// ([`crate::layout::drawn_background_box`]).
+fn background(s: &mut String, (layout, maps): (&Layout, &[Map]), e: &rustgis_map::layout::Element, k: f64) {
     let Some(b) = e.background else { return };
-    let (x, y, w, h) = e.background_box();
+    let (x, y, w, h) = crate::layout::drawn_background_box(layout, maps, e, k);
     let _ = write!(
         s,
         r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}"{}{}"#,
@@ -568,6 +572,7 @@ mod tests {
                 patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                 patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                 patch_shape: Default::default(),
+                wrap_width: None,
                 font: Default::default(),
                 font_name: None,
                 styles: Default::default(),
@@ -626,6 +631,7 @@ mod tests {
                 patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                 patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                 patch_shape: Default::default(),
+                wrap_width: None,
                 font: Default::default(),
                 font_name: None,
                 styles: Default::default(),

@@ -7,13 +7,14 @@ use serde_json::{Value as Json, json};
 
 use super::{need_layer_or_table, ps};
 use crate::notice_text::NoticeText;
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::{CmdResult, CommandSpec as C, OffTheWindow, Session};
 
 pub fn commands() -> Vec<C> {
     let box_roles: &[crate::ParamRole] =
         &[crate::ParamRole { key: "box", role: crate::Role::Opaque }, crate::ParamRole { key: "attributes", role: crate::Role::Opaque }];
     vec![
         C::new("edit.previewShapeConversion", "Preview Shape Conversion", "Edit › Features", crate::shape_conversion::preview).inputs(crate::shape_conversion::preview_inputs)
+            .read_ahead("Preview Shape Conversion", true, |s, p, _| Ok(crate::shape_conversion::ahead(s, p).into()))
             .roles(&[crate::ParamRole {key:"frame",role:crate::Role::Opaque}]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view()
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"kind":"circle|rotatedBox","request"?:number (preview correlation only),"image"?:GeoTIFF layer name|id,"frame"?:construction grid as edit.addBox.box.frame (otherwise the layer's own grid when it is held in a projected EPSG system, else Web Mercator; give {"epsg":3857} for Web Mercator)}"#),
         C::new("edit.applyShapeConversion", "Apply Shape Conversion", "Edit › Features", crate::shape_conversion::apply).inputs(crate::shape_conversion::apply_inputs)
@@ -23,31 +24,41 @@ pub fn commands() -> Vec<C> {
             .when(super::design::need_editable)
             .params(r#"{"layer"?, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "create": bool, "overwrite": bool, "property": string, "unit": string, "epsg"?: number, "scope": "all"|"selected"}"#),
         C::new("edit.addPoint", "Create Point by Coordinates", "Edit › Features", add_point).inputs(point_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"x": number or degrees text, "y": number or degrees text, "crs"?: coordinate system|"map"|layer name (omitted: longitude/latitude, including degrees text), "layer"?: name|id (otherwise the active loaded point layer, or a new Points layer), "name"?: text (requires a text field named name in an existing layer)}"#),
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
+            .params(r#"{"x": number or degrees text, "y": number or degrees text, "crs"?: coordinate system|"map"|layer name (omitted: longitude/latitude, including degrees text), "layer"?: name|id (otherwise the active loaded point layer, or a new Points layer), "newLayer"?: bool (true: create a new Points layer regardless of selection; incompatible with layer), "name"?: text (requires a text field named name in an existing layer)}"#),
         C::new("edit.addFeature", "Create Feature", "Edit › Features", add_feature).inputs(super::design::new_feature_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+            .table_edit("Add Row", add_feature)
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table: adds a row, without geometry or template), "geometry": GeoJSON geometry (lon/lat; left out for a table), "attributes"?: {field: value}, "template"?: feature template}"#),
         C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection_or_table)
+            .table_edit("Delete Rows", delete)
             .params(r#"{"table"?: name|id (a standalone table: deletes its "rows"; left out, every layer's selected features are deleted), "rows"?: [number|[first, last]] (with "table": the rows to delete, numbered from 0 as the read_features tool's _row; [first, last] is a run of rows, both deleted)}"#),
         C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
+            .table_edit("Edit Attribute", set_value)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "value": any, "classStyle"?: bool (a layer text field: ensure the applied class has a Unique Values colour rule, in the same undoable transaction)}"#),
         C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
+            .table_edit("Add Field", add_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "name": string, "type": "long"|"double"|"text"|"boolean"|"date"|"datetime"}"#),
         C::new("edit.deleteField", "Delete Field", "Data › Data Design › Fields", delete_field).roles(&[]).effects(crate::policy::Effects::NONE)
+            .table_edit("Delete Field", delete_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused)}"#),
         C::new("edit.fieldAlias", "Rename Column", "Attribute Table", field_alias).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "alias"?: string|null (the column's display name, at most 255 characters; the field keeps its name; empty, null or left out shows the name again)}"#),
         C::new("edit.convertField", "Convert Field to Dates", "Attribute Table", convert_field).roles(&[]).effects(crate::policy::Effects::NONE)
+            .table_edit("Convert Field", convert_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "type": "date"|"datetime", "format"?: "iso" (default)|strftime numeric pattern|"excel1900"|"excel1904", "pivotYear"?: first year of the 100-year window for %y}"#),
         C::new("edit.calculateField", "Calculate Field", "Attribute Table", calculate_field).roles(&[]).effects(crate::policy::Effects::NONE)
+            .table_edit("Calculate Field", calculate_field)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer: every row), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "expression": expression (fields, 'text', numbers, + - * / % ^ ||, functions: see the Expressions page)}"#),
         C::new("edit.addBox", "Add Rotated Box", "Edit › Features", crate::box_edit::add).inputs(crate::box_edit::new_box_inputs).roles(box_roles).effects(crate::policy::Effects::NONE)
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?: name|id, "box": {"center":[x,y],"width":number,"height":number,"angle":clockwise degrees,"frame"?:{"epsg":number,"width":pixels,"height":pixels,"affine":[x0,xc,xr,y0,yc,yr]}},"attributes"?:{field:value},"template"?:string}"#),
         C::new("edit.updateBox", "Update Rotated Box", "Edit › Features", crate::box_edit::update).roles(&[crate::ParamRole { key: "box", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"box":as edit.addBox}"#),
@@ -56,6 +67,7 @@ pub fn commands() -> Vec<C> {
         C::new("edit.boxInfo", "Box Construction", "Edit › Features", crate::box_edit::info).roles(&[]).effects(crate::policy::Effects::NONE).view()
             .params(r#"{"layer"?:name|id,"row":number}"#),
         C::new("edit.addCircle", "Add Circle", "Edit › Features", crate::circle_edit::add).inputs(crate::circle_edit::new_circle_inputs).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }, crate::ParamRole { key: "attributes", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?: name|id, "circle": {"center":[x,y],"radius":number,"tolerance"?:number (default 0.25 grid units),"frame"?:{"epsg":number,"width":pixels,"height":pixels,"affine":[x0,xc,xr,y0,yc,yr]}},"attributes"?:{field:value},"template"?:string}"#),
         C::new("edit.updateCircle", "Update Circle", "Edit › Features", crate::circle_edit::update).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"circle":as edit.addCircle}"#),
@@ -72,8 +84,14 @@ pub fn accepts_coordinate_point(l: &rustgis_map::Layer) -> bool {
 }
 
 /// A loaded point layer can accept a single point without reading or materializing a source.
-fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>, String> {
+pub(crate) fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>, String> {
     let s = input.input_context();
+    if p.get("newLayer").and_then(super::bool_value) == Some(true) {
+        if p.get("layer").is_some_and(|v| !v.is_null()) {
+            return Err("newLayer and layer cannot be combined".into());
+        }
+        return Ok(None);
+    }
     let explicit = match p.get("layer") {
         None | Some(Json::Null) => false,
         Some(Json::String(_) | Json::Number(_)) => true,
@@ -91,7 +109,7 @@ fn point_target(input: &impl super::InputSource, p: &Json) -> Result<Option<u32>
 fn point_inputs(input: &super::InputContext<'_>, p: &Json) -> Result<super::Inputs, String> {
     let target = point_target(input, p)?;
     let mut inputs = super::Inputs::layers(target.and_then(|id| input.map().layer(id)).map(|l| (input.map(), l)));
-    inputs.uses_default = p.get("layer").is_none_or(Json::is_null);
+    inputs.uses_default = p.get("newLayer").and_then(super::bool_value) != Some(true) && p.get("layer").is_none_or(Json::is_null);
     super::design::include_new_feature_surface(input, &mut inputs);
     // Match typed_place's resolution order: map, a layer name, then a literal system.
     // The planner already binds private selector state to the displayed approval.
@@ -126,7 +144,7 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
     }
     // Combined positions are rejected above; the X/Y path produces no approximation notice.
     let (at, _) = super::navigate::typed_place(s.map(), p, false)?;
-    let target = point_target(s, p)?;
+    let target = if super::surface::coordinate_fallback(s) { None } else { point_target(s, p)? };
     let name = match p.get("name") {
         None | Some(Json::Null) => "",
         Some(Json::String(t)) => t.trim(),
@@ -158,13 +176,35 @@ fn add_point(s: &mut Session, p: &Json) -> CmdResult {
         let result = add_geometry(s, id, &json!({"attributes":attributes}), Geometry::Point(at))?;
         if target.is_none() {
             // The UI explains the fallback before submission; non-UI callers need it too.
-            s.notify("Created a Points layer because no loaded point layer was selected", false);
+            s.notify(
+                if p.get("newLayer").and_then(super::bool_value) == Some(true) {
+                    "Created a new Points layer"
+                } else {
+                    "Created a Points layer because no loaded point layer was selected"
+                },
+                false,
+            );
         }
         Ok(json!({"layer":id,"row":result.get("row")}))
     };
     // Existing-layer refusals are rolled back by add_geometry without a row snapshot.
     // Fallback also restores the layer it created if a plugin handles the error.
     if target.is_none() { s.savepoint("Create Point by Coordinates", create) } else { create(s) }
+}
+
+/// The coordinate point as it will be stored, including the template layer's system.
+pub(super) fn point_geometry(s: &Session, p: &Json) -> Result<(Option<u32>, rustgis_data::raster::Crs, Geometry), String> {
+    let (at, _) = super::navigate::typed_place(s.map(), p, false)?;
+    let target = point_target(s, p)?;
+    if let Some(id) = target {
+        return Ok((target, s.map().layer(id).ok_or("no layer")?.dataset.coord_crs(), stored_geometry(s, id, Geometry::Point(at))?));
+    }
+    let mut ds = rustgis_data::Dataset::new("Points", GeometryType::Point, Vec::new());
+    if let Some(crs) = s.project.coordinate_system {
+        ds.hold_as(crs, (crs != rustgis_data::raster::Crs::LonLat).then_some(crs))?;
+    }
+    let g = ds.edit_from_lonlat(Geometry::Point(at), &rustgis_data::HeldPlaces::default())?;
+    Ok((None, ds.coord_crs(), g))
 }
 
 /// What an edit command changes: a layer, or a standalone table (by its position among the
@@ -287,17 +327,24 @@ fn fits(s: &Session, id: u32, g: &Geometry) -> Result<(), String> {
 
 /// Inserts an already validated construction through the same attributes, templates and rules.
 pub(crate) fn add_geometry(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
+    let g = stored_geometry(s, id, g)?;
+    insert(s, id, p, g)
+}
+
+/// Prospective geometry, without inserting or retaining the target's rows.
+pub(crate) fn stored_geometry(s: &Session, id: u32, g: Geometry) -> Result<Geometry, String> {
     // A place snapped to a stored one stays as stored.
     let held = super::design::held_places(s, id, &[], &[&g]);
     fits(s, id, &g)?;
     // Given in longitude/latitude, written in the layer's own coordinates.
-    let g = s.map().layer(id).ok_or("no layer")?.dataset.edit_from_lonlat(g, &held)?;
-    insert(s, id, p, g)
+    s.map().layer(id).ok_or("no layer")?.dataset.edit_from_lonlat(g, &held)
 }
 
 /// Inserts `g`, in layer `id`'s own coordinates, with a feature template's defaults and the given
 /// attributes, as one edit.
 fn insert(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
+    let points = if super::surface::needs_points(s) { vec![g.label_point()] } else { Vec::new() };
+    let samples = super::surface::sample(s, id, points)?;
     let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
     // A feature template's defaults, then the given attributes.
     let template = match ps(p, "template") {
@@ -312,7 +359,7 @@ fn insert(s: &mut Session, id: u32, p: &Json, g: Geometry) -> CmdResult {
     let row = l.dataset.features.len();
     let fields = l.dataset.fields.len();
     l.dataset.push(Some(g), attrs);
-    if let Err(error) = super::design::apply(s, id, vec![super::design::Change { before: None, row: Some(row) }]) {
+    if let Err(error) = super::design::apply_sampled(s, id, vec![super::design::Change { before: None, row: Some(row) }], samples) {
         // Design only writes the new row, apart from appending an elevation column of nulls
         // to older rows. Remove both on refusal without retaining another full row vector.
         if let Some(l) = s.map_mut().layer_mut(id) {
@@ -1255,7 +1302,7 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     ds.fields.push(Field::new(name, ty));
     rustgis_data::progress::begin(ds.features.len());
-    // Shared rows are copied once, each at its new length, and Cancel is checked before each row.
+    // The new column is made with Cancel checked before each row; no shared row is copied.
     ds.features.try_add_columns(1, Value::Null, || rustgis_data::progress::step(1).map_err(|e| e.to_string()))?;
     Ok(Json::Null)
 }
@@ -1497,8 +1544,8 @@ fn field_alias(s: &mut Session, p: &Json) -> CmdResult {
 
 /// `edit.deleteField`: removes a field and the references to it (symbology and its expressions
 /// by feature, labels and their expressions by feature, the data design, diagrams, the
-/// extrusion's height and base, the marker rotation), or refuses while the definition query, a
-/// display filter or the time slider reads it.
+/// extrusion's height and base, the marker rotation, a heat map's weight), or refuses while the
+/// definition query, a display filter or the time slider reads it.
 /// A standalone table's field just goes: nothing refers to it. Its rows are changed on the
 /// desktop worker ([`table_ahead`]), with progress and Cancel.
 fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
@@ -1549,6 +1596,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             rustgis_map::design::RuleKind::Constraint => needs(&r.expression),
         })
         .collect();
+    // The heat map's weight that reads the field, found while it is there (#882 piece 8b).
+    let heat_read = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()).is_some_and(needs);
     // The symbol's expressions by feature that read the field, found while it is there (#2081).
     let by = &l.symbol_by;
     let by_read = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].map(|t| t.as_deref().is_some_and(needs));
@@ -1784,6 +1833,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         l.marker_rotation = None;
         rotation_note = Some(format!("{}: its markers turned by the deleted field {removed}, so they are no longer turned", l.name));
     }
+    // Nor its heat map's weight: each point counts 1 again.
+    let mut heat_note = None;
+    if heat_read && let Some(h) = l.aggregation.as_mut().and_then(|a| a.heat.as_mut()) {
+        h.weight = None;
+        heat_note = Some(format!("{}: its heat map's weight read the deleted field {removed}, so each point counts 1", l.name));
+    }
     let mut size_note = None;
     if l.size_by.as_ref().is_some_and(|b| names_removed(&b.field)) {
         l.size_by = None;
@@ -1819,6 +1874,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     for note in [
         plain(extrusion_note),
         plain(rotation_note),
+        plain(heat_note),
         plain(size_note),
         plain(by_note),
         plain(label_note),
@@ -1977,22 +2033,18 @@ fn and_list(parts: &[&str]) -> String {
     }
 }
 
-/// Table writes use one admitted worker path, including the first copy of shared rows. The
-/// handler runs on a session containing only the input table, never the caller's layers or secrets.
-pub(crate) const TABLE_EDITS: &[(&str, &str, fn(&mut Session, &Json) -> CmdResult)] = &[
-    ("edit.setValue", "Edit Attribute", set_value),
-    ("edit.addFeature", "Add Row", add_feature),
-    ("edit.addField", "Add Field", add_field),
-    ("edit.deleteField", "Delete Field", delete_field),
-    ("edit.convertField", "Convert Field", convert_field),
-    ("edit.calculateField", "Calculate Field", calculate_field),
-    ("edit.delete", "Delete Rows", delete),
-];
+pub(crate) type TableHandler = fn(&mut Session, &Json) -> CmdResult;
+
+fn table_edit(command: &str) -> Option<(&'static str, &'static str, TableHandler)> {
+    let spec = super::spec(command)?;
+    let OffTheWindow::TableEdit { name, handler, .. } = spec.off_the_window else { return None };
+    Some((spec.id, name, handler))
+}
 
 /// The registered command and progress label for a table write. Layer invocations keep their
 /// existing path except Add Field and date conversion, which also prepare loaded layer rows.
 pub fn table_edit_in_background(command: &str) -> Option<(&'static str, &'static str)> {
-    TABLE_EDITS.iter().find(|(id, ..)| *id == command).map(|(id, name, _)| (*id, *name))
+    table_edit(command).map(|(id, name, _)| (id, name))
 }
 
 /// One table edit's input and completed result. Shared rows let landing detect concurrent edits
@@ -2064,6 +2116,10 @@ pub(crate) fn script_table(
     answer
 }
 
+pub(super) fn prepare_table_edit(s: &mut Session, p: &Json, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    table_ahead(s, ctx.command, p).map(Into::into)
+}
+
 /// Prepares a pure table write after admission, with no caller state on the worker except the
 /// table and editing flag. Cancel is checked between rows and before/after the handler. The
 /// shared row storage's first copy and one expression evaluation cannot be interrupted.
@@ -2075,7 +2131,7 @@ pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option
             Ok(None)
         };
     };
-    let &(_, name, handler) = TABLE_EDITS.iter().find(|(id, ..)| *id == command).ok_or("not a table edit")?;
+    let (_, name, handler) = table_edit(command).ok_or("not a table edit")?;
     let table = s.project.tables.get(i).ok_or("no such table")?.clone();
     let (opened, id, input, p, editing) = (s.opened, table.id, table.dataset.clone(), p.clone(), s.map().editing.settings.enabled);
     Ok(Some(super::reads::ahead(name, command.into(), move || {
@@ -2118,7 +2174,7 @@ fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::rea
         };
         check_layer_dates(s, id, fi, ty)?;
     }
-    let &(command, name, handler) = TABLE_EDITS.iter().find(|(id, ..)| *id == command).ok_or("not a field edit")?;
+    let (command, name, handler) = table_edit(command).ok_or("not a field edit")?;
     let (opened, instance, input) = (s.opened, layer.instance_id(), layer.dataset.clone());
     let (dataset, mut p) = (input.clone(), p.clone());
     Ok(super::reads::ahead(name, command.into(), move || {
@@ -2365,7 +2421,7 @@ pub fn preview_calculation(
         one.features.set_value(0, field, value.clone());
         let (cuts, _) = super::design::calculation_rules(d, &mut one, metadata, &[0], row);
         let written = cuts.iter().rfind(|(_, name, ..)| ds.field_index(name) == Some(field)).map(|(.., losses, _)| losses.previewed());
-        let refusal = super::design::refusal(d, &one, constraints, 0, Some(&super::design::Was::Row(&before)), row);
+        let refusal = super::design::refusal(d, &one, constraints, 0, Some(&super::design::Was::Row(before.as_row())), row);
         Some((written.map(|lost| (one.value(0, field).clone(), lost)), refusal))
     };
     Ok(rows

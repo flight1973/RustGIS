@@ -93,7 +93,8 @@ to apply its detected bounds, or enter the **Values** drawn smallest and largest
 line with the value, as GeoLibre and MapLibre size circles. Values past either end take that end's
 size; a feature whose value is empty or not a number keeps its class's size. A final size of zero
 draws no marker. A web style or web layer shared from it draws the classes' sizes, and says so;
-while its points are aggregated into bins, the bins are drawn instead, and that is said too.
+while its points are aggregated into bins or drawn as a heat map, those are drawn instead, and that
+is said too.
 The legend lists the
 classes, then the smallest, middle and largest size. Switching to another renderer keeps the
 setting unused, for when you switch back; a **Size** by expression, if set, wins over it. By
@@ -760,27 +761,28 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   The inside is measured on a grid of 8 points, so a label may be kept up to that far from a fill's
   edge, and a part of a fill narrower than that, without an outline, may not be found. A polygon
   under 8 points across (on the globe, as drawn) is one obstacle over all of it: if filled, while
-  any of its fill shows, even where a layer mask or swipe hides the rest; if only outlined,
-  off the globe and where no layer mask or swipe applies to its layer. An extruded polygon counts
-  by its roof only while the roof isn't raised further than its edge reaches (no height, or a scale
-  at which it hardly shows): raised past it, it is no obstacle. The globe, and a tilted view while
-  it moves, draw polygons flat. A label never keeps off its own feature's point, line, outline or
-  fill (a border it shares with a neighbour is the neighbour's too, so it keeps off that), nor, for
-  a point's label, a point in the same place on the screen in any layer (an annotation goes over
-  the point it came from); it keeps off the other features, of its layer too. Only the features
-  drawn count (a clustered or heat map layer draws none), whether or not their layer's labels are
-  on; vector tile labels keep off them too. Features that show nothing (a wholly transparent layer,
-  symbol or stroke) are none. Obstacles in one point of the screen count as one, so a dense layer
-  takes room as the view does, not as its rows do, and a marker or a stroke counts as no more than
-  32 points from its centre. A frame holds only as many obstacles as memory allows (never fewer
-  than 250,000), and walks no more than 8 million samples of its lines and outlines and cells of
-  its fills: past either, the layer's remaining features aren't kept off, and a notice says how
-  many. Points a layer mask hides still count; the stretches of a line or outline, and the parts of
-  a fill, a mask or the swipe divider hides don't. The elements of a graphics layer are no
-  obstacle. A label moved by hand, one with Show all labels and locked labels are drawn where they
-  go, over them or not. The row is the same for every class of the layer, and a command sets it too
-  (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is rounded and a
-  number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
+  any of its fill shows, even where a layer mask or swipe hides the rest; if only outlined, off the
+  globe and where no layer mask or swipe applies to its layer. An extruded polygon counts by its
+  roof only while the roof isn't raised further than its edge reaches (no height, or a scale at
+  which it hardly shows): raised past it, it is no obstacle. The globe, and a tilted view while it
+  moves, draw polygons flat. A label never keeps off its own feature's point, line, outline or fill
+  (a border it shares with a neighbour is the neighbour's too, so it keeps off that), nor, for a
+  point's label, a point in the same place on the screen in any layer (an annotation goes over the
+  point it came from); it keeps off the other features, of its layer too. Only the features drawn
+  count (a binned or heat map layer draws none; a clustered layer only its points alone), whether
+  or not their layer's labels are on; vector tile labels keep off them too. Features that show
+  nothing (a wholly transparent layer, symbol or stroke) are none. Obstacles in one point of the
+  screen count as one, so a dense layer takes room as the view does, not as its rows do, and a
+  marker or a stroke counts as no more than 32 points from its centre. A frame holds only as many
+  obstacles as memory allows (never fewer than 250,000), and walks no more than 8 million samples
+  of its lines and outlines and cells of its fills: past either, the layer's remaining features
+  aren't kept off, and a notice says how many. Points a layer mask hides still count; the stretches
+  of a line or outline, and the parts of a fill, a mask or the swipe divider hides don't. The
+  elements of a graphics layer are no obstacle. A label moved by hand, one with Show all labels and
+  locked labels are drawn where they go, over them or not. The row is the same for every class of
+  the layer, and a command sets it too (`labels.placement={"layer": "Hospitals", "obstacleWeight":
+  5}`; a fraction is rounded and a number past 0 or 10 brought to it, with a notice; `0` or `null`
+  turns it off).
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points
@@ -857,8 +859,10 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   has its label on one line along its centre line, the longest path down the middle of its part
   in view, as a lake's or a valley's name follows its shape: from its middle, else as near it as
   the text fits, with the polygon at least half the text's height either side and the centre
-  line trimmed short of its tips. A polygon too short, narrow or sharply bent for its text is
-  labelled as automatic (`labels.placement={"layer": "Lakes", "position": "curved"}`).
+  line trimmed short of its tips. A polygon narrower than the text (a river drawn as an area, at
+  a scale where it is thin) has its label along the same line moved off it to one side, above as
+  the text reads or else below, clear of the outline. A polygon too short or sharply bent for its
+  text is labelled as automatic (`labels.placement={"layer": "Lakes", "position": "curved"}`).
 - **Guide lines**: a point's or a polygon's label can be curved along a line of another layer,
   as a range's name follows its ridge (ridge and valley lines from GeoLibre's
   `ridge_and_valley_vectors`, or lines drawn by hand; the guide layer needn't be shown). Each
@@ -888,18 +892,40 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   take the place a less important one had. The class's offset applies to every place, and Lock
   keeps the place each label took
   (`labels.placement={"layer": "Cities", "otherPositions": true}`).
-- **Stacked point labels**: a point's label that fits nowhere on one line tries the same places
-  with its text on two lines, broken at the space that leaves the longer line shortest, counted in
-  characters ("Bosnia and" over "Herzegovina"): its own place, then, with **Try other places round
-  the point**, the others. Its lines align as the class's **Line alignment** says. Only where
-  those fail too does a callout move it, on one line, and View Unplaced shows it on one line. Text
-  of one word, or already on several lines (wrapping, or a line break in the value), isn't
+- **Stacked labels**: a point's or a polygon's label that fits nowhere on one line tries the same
+  places with its text on two lines, broken at the space that leaves the longer line shortest,
+  counted in characters ("Bosnia and" over "Herzegovina"): for a point, its own place, then, with
+  **Try other places round the point**, the others; for a polygon, its place, then, with **Try other
+  places inside and around the polygon**, those, further inside only where both lines are inside it,
+  whether or not one line would be. Its lines align as the class's **Line alignment** says. Only
+  where those fail too does a callout move it, on one line, and View Unplaced shows it on one line.
+  Text of one word, or already on several lines (wrapping, or a line break in the value), isn't
   stacked, nor a label moved by hand or of a class showing all labels, nor one set square to a line
-  or along a guide where it finds one. Off by default: a label that now fits can take the place a
-  less important one had. Lock keeps it stacked where it was; removing duplicates compares the text
-  on one line. Turn it on at Labeling pane › Position ›
-  **Stack the text on two lines when it doesn't fit** (point layers), or with
+  or following a guide or curve where it finds one, nor a polygon's turned by an angle expression.
+  Off by default: a label that now fits can take the place a less important one had. Lock keeps it
+  stacked where it was; removing duplicates compares the text on one line. Turn it on at Labeling
+  pane › Position › **Stack the text on two lines when it doesn't fit** (point and polygon layers),
+  or with
   `labels.placement={"layer": "Cities", "stack": true}`.
+- **Smaller labels**: a point's or a polygon's label that fits nowhere at its size, at any place it
+  tries, tries them all again at up to three smaller sizes, spread evenly down to a minimum you
+  give: a 12 pt label with a minimum of 6 tries 10, 8 and 6. The minimum is a size like the
+  label's own, in points, so where a layer's reference scale makes its labels bigger or smaller the
+  minimum scales with them. At each size it tries one line first, then, where it stacks, two. A
+  polygon's label tries at each size the places further inside it too, and one that only a smaller
+  size fits is placed there at that size; one wider than the box of its polygon keeps going round
+  that box, at every size. Only where those fail too does a callout move it, at its own size, and
+  View Unplaced shows it at that size. A label sized by expression shrinks from its own size, and
+  one already at the minimum or under it keeps it. A label moved by hand, of a class showing all
+  labels, set square to a line or following a guide or curve where it finds one, or a polygon's
+  turned by its angle expression, isn't shrunk. Off by default: a label that now fits can take the
+  place a less important one had. Lock keeps the place a label took and the form it took, which is
+  a step down towards the minimum, not a size in points: where an expression gives the label
+  another size later, it replays that form at the new one (a 12 pt label with a minimum of 6,
+  locked at 10, is about 15.3 pt after the expression gives 20), and where that size has no form so
+  small it keeps the place, at its size. Turn it on at Labeling pane › Position › **Make the label
+  smaller when it doesn't fit** (point and polygon layers), which sets a minimum of 6 pt you can
+  change under it, or with `labels.placement={"layer": "Cities", "minSize": 7}`.
 - **Other places inside polygons**: a polygon's label goes where its shape fits best inside the
   polygon, as seen on the screen (the point with the most room round it for something as wide and
   tall as the text), so a name sits in the body of a lake or bay rather than against a shore. Where
@@ -1076,14 +1102,88 @@ the Layers pane, it changes what that pane shows, not the layer, so it isn't a s
 
 On the **Style** tab, **Masking** shows a layer only inside another layer's polygons;
 **Display Filters** show different features at different scales (a SQL condition per scale
-range); **Aggregation** draws points as hexagon or square bins coloured by count.
+range); **Aggregation** draws points as hexagon or square bins coloured by count, as a heat map, or
+near points as clusters.
 **Extrusion** raises polygons by a constant height or numeric field (in metres), multiplied by
 **Factor**, with **Face Culling**, **Lighting** and **Cast Shadow** controls. It draws in an
 oblique view on an untilted flat map and in perspective on a tilted map; the globe draws the
 polygons flat. See [Rotating and tilting the map](maps.md#navigating). On a tilted map, a masked or
 swiped layer's extrusions stand up only where its ground shows them, each by the ground at its
-footprint's middle: a building across the mask's edge or the swipe divider stands up whole or not
-at all.
+footprint's middle, read on a margin of about 30% of each band's picture past the view's edge: a
+building across the mask's edge or the swipe divider stands up whole or not at all.
+
+**Aggregation › Heat Map** draws a point layer's density: each point spreads its weight over a disc
+with a quartic kernel, and the sums are coloured on a colour ramp whose lowest fifth fades in from
+transparent, so what lies beneath shows through. It is worked out again for every view, so it
+follows the zoom, in the window, exports and layouts alike. The **Heat Map** menu beside
+**Aggregation** sets:
+
+- **Radius**, in **Points** (the same size on the screen at every zoom; 20 by default, 1 to 200)
+  or **Metres** (the same ground at every zoom, 0.01 to 1,000,000);
+- **Weight**, a numeric field (the `layer.aggregation` command also takes an expression of
+  fields); with none, each point counts 1. A point whose weight is no number, or below 0, adds
+  nothing. On a layer too large to read whole for this, a weight that gives no number for the
+  points read is said rather than refused;
+- **Fixed maximum**: off, the densest place in the view takes the ramp's end; on, the density you
+  set does, so maps of several places compare. A lone point of weight 1 gives 1 at its centre;
+- **Colours**, any colour ramp, the project's own among them (Inferno by default).
+
+A QGIS layer drawn with QGIS's heat map renderer comes in as a heat map
+([QGIS projects and styles](workspace.md#qgis-projects-and-styles)).
+
+```text
+layer.aggregation={"layer":"Museums","shape":"heatmap","radius":30,"weight":"visitors"}
+layer.aggregation={"layer":"Museums","shape":"heatmap","radiusUnit":"metres","radius":500,"max":10}
+layer.aggregation={"layer":"Museums","shape":"heatmap","weight":"visitors / 1000","ramp":"Viridis"}
+```
+
+The command's `weight` can also be an expression; a heat map key left out keeps the layer's heat
+map setting, except that `radiusUnit` given without `radius` and changing the unit takes that
+unit's default radius (20 points or 1000 metres), and a heat map saved with a radius or maximum out of range (a file edited
+by hand) saves what it draws with at its next change: a radius out of range held to its range, a
+maximum not above 0 replaced by the densest place (a valid maximum stays). `shape` left out turns
+aggregation off, a bin shape without `size` takes 24 points, and a key of another shape (a heat
+map key with `"shape": "none"` or no `shape`) is refused unless it is `null`; `size` given with
+`"none"` is ignored, as before heat maps. A
+project, map or layer file with a heat map lists the `heat-map` capability, so a RustGIS from
+before it refuses the file instead of drawing bins.
+
+**Aggregation › Clusters** draws points that lie near one another on the page as one circle with the
+number of them written on it, as QGIS's point cluster renderer does. In the layer's order, a point
+joins the cluster whose first point lies within the distance of it across and down (the one whose
+middle is nearest, if more than one does), else it starts one; a cluster's circle is drawn at the
+middle of its points. A multipoint of several points isn't clustered. A point with no other near it
+is drawn as the layer draws it, with its own symbol, label and diagram; the points in a cluster
+aren't, nor are their labels (but see a layer read in parts, below). The clusters are worked out
+again for every view, so they follow the zoom, in the window, exports and layouts alike. On the
+globe the distance is measured as on the flat map at the view's scale, so a click reaches the
+circle's points there too. A count stays upright when the map turns, and the circle grows with the
+layer's symbols at a reference scale. A QGIS style with a renderer of its own, imported onto the
+layer, takes the clusters' place, as in QGIS (said). Clicking a cluster's circle identifies or
+selects all its points, as a selection rectangle reaching it does; selecting by a drawn outline or a
+radius goes by where the points lie. A cluster holding a selected point is ringed in the selection's
+colour. A layer read from its source in parts (a large file kept in place) groups each part's points
+with the clusters before it, so a point alone in its part that a later part's point joins is drawn
+under its cluster's circle. The **Clusters** menu beside **Aggregation** sets:
+
+- **Distance**, how near on the page, in points (8.5 by default, QGIS's 3 mm; 1 to 200);
+- **Symbol size**, the circle's diameter in points (11.3 by default, QGIS's 4 mm; 4 to 100);
+- **Show count**, the number written in white;
+- **Points' colour**: on, each circle takes its points' colour where they share one, else the
+  layer's first symbol's; off, the colour you pick.
+
+```text
+layer.aggregation={"layer":"Museums","shape":"cluster"}
+layer.aggregation={"layer":"Museums","shape":"cluster","distance":20,"symbolSize":16,"fill":"#2850C8"}
+layer.aggregation={"layer":"Museums","shape":"cluster","outline":"#FFFFFF","count":"#000000"}
+```
+
+The command's `outline` is the circle's outline (dark grey by default) and `count` the number's
+colour, or `false` for none. A cluster key left out keeps the layer's setting, and a distance or
+size saved out of range (a file edited by hand) draws, and is saved at its next change, held to its
+range. Bins or a heat map in the clusters' place keep none of their settings. A project, map or
+layer file with clusters lists the `point-clusters` capability, so a RustGIS from before it refuses
+the file instead of drawing bins.
 
 An extrusion can stand on a **base**: its walls rise from the base to the base plus the height,
 so a balcony or a bridge floats above the ground. The base is a numeric field's value (such as the

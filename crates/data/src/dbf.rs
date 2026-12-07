@@ -27,6 +27,27 @@ impl DbfEncoding {
         }
     }
 
+    /// Decode a streamed character field and detect replacements in the same pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn decode_reported<'a>(
+        &self,
+        bytes: &'a [u8],
+        decoder: &dyn shapefile::dbase::Encoding,
+    ) -> (std::borrow::Cow<'a, str>, bool) {
+        match self {
+            Self::Standard(encoding) if *encoding != rs::UTF_8 => {
+                let (text, _, malformed) = encoding.decode(bytes);
+                (text, malformed && !bytes.is_ascii())
+            }
+            // Preserve a leading U+FEFF, and distinguish invalid bytes from a literal U+FFFD.
+            Self::Standard(_) | Self::Utf8 => match std::str::from_utf8(bytes) {
+                Ok(text) => (text.into(), false),
+                Err(_) => (String::from_utf8_lossy(bytes), true),
+            },
+            Self::Oem(_) => (decoder.decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes)), false),
+        }
+    }
+
     /// Whether `text` holds bytes this encoding can't read. Its decoder puts U+FFFD in place of
     /// them without a word, so the read counts them itself ([`not_utf8`]). It asks the decoder
     /// `dbase` calls, so a count is of the values that were replaced. A DOS page gives every
@@ -320,22 +341,30 @@ fn retype_columns(dbf: &mut [u8], from: u8, to: u8) -> Vec<usize> {
 /// dBASE's reader gives every record the header counts, one for each shape: it passes over a
 /// deleted record, which would pair every later shape with the next record. Only the records the
 /// header counts that the file holds are looked at.
-pub(crate) fn take_deleted(dbf: &mut [u8]) -> Vec<usize> {
+pub(crate) fn take_deleted(dbf: &mut [u8], allowance: usize, too_large: impl FnOnce() -> crate::DataError) -> crate::Result<Vec<usize>> {
     let le16 = |at: usize| Some(usize::from(u16::from_le_bytes([*dbf.get(at)?, *dbf.get(at + 1)?])));
-    let (Some(header_len), Some(record_len)) = (le16(8), le16(10)) else { return Vec::new() };
+    let (Some(header_len), Some(record_len)) = (le16(8), le16(10)) else { return Ok(Vec::new()) };
     let count = dbf.get(4..8).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, u32::from_le_bytes);
     if record_len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Some(body) = dbf.get_mut(header_len..) else { return Vec::new() };
+    let Some(body) = dbf.get_mut(header_len..) else { return Ok(Vec::new()) };
+    let rows = usize::try_from(count).unwrap_or(usize::MAX);
+    let marked = body.chunks_exact(record_len).take(rows).filter(|record| record.first() == Some(&b'*')).count();
+    if crate::memory::allocation_block(marked.saturating_mul(size_of::<usize>())) > allowance {
+        return Err(too_large());
+    }
     let mut deleted = Vec::new();
-    for (k, record) in body.chunks_exact_mut(record_len).take(usize::try_from(count).unwrap_or(usize::MAX)).enumerate() {
-        if let Some(flag) = record.first_mut().filter(|f| **f == b'*') {
-            *flag = b' ';
-            deleted.push(k);
+    if marked != 0 {
+        deleted.try_reserve_exact(marked).map_err(|_| crate::DataError::Format("not enough memory for deleted dBASE records".into()))?;
+        for (k, record) in body.chunks_exact_mut(record_len).take(rows).enumerate() {
+            if let Some(flag) = record.first_mut().filter(|f| **f == b'*') {
+                *flag = b' ';
+                deleted.push(k);
+            }
         }
     }
-    deleted
+    Ok(deleted)
 }
 
 /// A column of a `.dbf` as its header describes it: its name's bytes (up to the first NUL),
@@ -412,12 +441,6 @@ fn column_descriptors(dbf: &[u8], header_len: usize) -> Option<Vec<Column>> {
 fn column_descriptor(d: &[u8]) -> Option<Column> {
     let name = d.get(..11)?.split(|b| *b == 0).next()?.to_vec();
     Some(Column { name, ty: *d.get(11)?, len: *d.get(16)?, decimals: *d.get(17)? })
-}
-
-/// The generated descriptors precede the first record even if the writer's header length wrapped.
-pub(crate) fn written_declarations(dbf: &[u8], count: usize) -> Option<Vec<Column>> {
-    let end = count.checked_mul(32)?.checked_add(32)?;
-    dbf.get(32..end)?.as_chunks::<32>().0.iter().map(|d| column_descriptor(d)).collect()
 }
 
 impl Column {
@@ -558,6 +581,21 @@ pub(crate) fn read_cpg(path: &std::path::Path, ldid: u8, notes: &mut crate::loss
     cpg_result(try_read_cpg(path), ldid, notes)
 }
 
+/// As [`read_cpg`], for the `.cpg` a Shapefile's [`crate::sidecar::Sidecars`] found (`None` when
+/// it has none): that one file, so the reader takes the spelling publish and save write back.
+/// Anything there but a regular file (a folder, a named pipe) is said as unreadable.
+pub(crate) fn read_cpg_at(cpg: Option<&std::path::Path>, ldid: u8, notes: &mut crate::loss::Notes) -> crate::Result<Option<Vec<u8>>> {
+    let Some(cpg) = cpg else { return Ok(None) };
+    let read = match read_one_cpg(cpg) {
+        Ok(Some(bytes)) => Ok(Some(bytes)),
+        Ok(None) => Err(std::io::Error::other("not a regular file")),
+        // Gone since its folder was listed: there is none.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    cpg_result(read, ldid, notes)
+}
+
 /// An optional declaration can fall back after an I/O failure, but Cancel must end the read.
 fn cpg_result(result: std::io::Result<Option<Vec<u8>>>, ldid: u8, notes: &mut crate::loss::Notes) -> crate::Result<Option<Vec<u8>>> {
     match result.map_err(crate::DataError::from) {
@@ -575,34 +613,23 @@ fn cpg_result(result: std::io::Result<Option<Vec<u8>>>, ldid: u8, notes: &mut cr
     }
 }
 
-/// Every ASCII case of the `.cpg` extension, the conventional spellings first: tried in turn,
-/// without scanning a potentially large directory. Non-file spellings are skipped; the first
-/// regular file wins.
-pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
+/// Every ASCII case of the `.cpg` extension, lower case first, then in byte order, the order a
+/// Shapefile's parts are taken in ([`crate::sidecar::case_spellings`]): tried in turn, without
+/// scanning a potentially large directory. Non-file spellings are skipped; the first regular file
+/// wins.
+pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "CPg", "CpG", "Cpg", "cPG", "cPg", "cpG"];
 
-/// Every ASCII case of a Shapefile attribute table's extension, in reader preference order.
-pub const DBF_SPELLINGS: [&str; 8] = ["dbf", "DBF", "Dbf", "dBf", "dbF", "DBf", "DbF", "dBF"];
+/// Every ASCII case of a Shapefile attribute table's extension, in reader preference order (as
+/// [`CPG_SPELLINGS`]).
+pub const DBF_SPELLINGS: [&str; 8] = ["dbf", "DBF", "DBf", "DbF", "Dbf", "dBF", "dBf", "dbF"];
 
 /// Skips special-file spellings, retaining an unusable-declaration notice if none is regular.
 fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
-    use std::io::Read;
     let mut non_file = false;
     for ext in CPG_SPELLINGS {
-        let candidate = path.with_extension(ext);
-        match open_regular_file(&candidate) {
-            Ok(None) => {
-                non_file = true;
-                continue;
-            }
-            Ok(Some(file)) => {
-                crate::provenance::opened(&candidate, &file);
-                let mut bytes = Vec::new();
-                (&file).take(MAX_CPG_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-                if bytes.len() <= MAX_CPG_BYTES {
-                    crate::provenance::buffer(&path.with_extension(ext), &file, &bytes);
-                }
-                return Ok(Some(bytes));
-            }
+        match read_one_cpg(&path.with_extension(ext)) {
+            Ok(None) => non_file = true,
+            Ok(Some(bytes)) => return Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -611,6 +638,20 @@ fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
         return Err(std::io::Error::other("not a regular file"));
     }
     Ok(None)
+}
+
+/// The `.cpg` at `cpg` when it is a regular file (`None` when it is something else, never opened
+/// for reading), its bytes recorded as a source input.
+fn read_one_cpg(cpg: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let Some(file) = open_regular_file(cpg)? else { return Ok(None) };
+    crate::provenance::opened(cpg, &file);
+    let mut bytes = Vec::new();
+    (&file).take(MAX_CPG_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() <= MAX_CPG_BYTES {
+        crate::provenance::buffer(cpg, &file, &bytes);
+    }
+    Ok(Some(bytes))
 }
 
 /// Reads the first present code-page spelling without recording a provenance input.

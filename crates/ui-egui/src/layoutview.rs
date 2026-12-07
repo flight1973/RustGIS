@@ -12,6 +12,9 @@ use serde_json::json;
 
 mod actions;
 #[cfg(test)]
+mod anchor_tests;
+mod anchored;
+#[cfg(test)]
 mod drawn_tests;
 mod format;
 mod handles;
@@ -29,6 +32,8 @@ mod tests;
 
 pub(crate) use actions::locked_delete;
 use actions::*;
+use anchored::*;
+pub(crate) use anchored::{nudged, say_no_place};
 pub use format::format;
 #[cfg(test)]
 use format::*;
@@ -87,7 +92,7 @@ pub(crate) fn say_pictures(app: &mut RustGisApp, notices: Vec<String>) {
 /// the interface's thread, which doesn't wait for them), so it is drawn again as they land, even
 /// while it was drawn (see [`preview_current`]).
 pub(crate) fn preview_key(base: &str, said: &rustgis_engine::render::ShadowsSaid, drawn_at: u64) -> String {
-    if said.to_come { format!("{base}#shadows@{drawn_at}") } else { base.to_string() }
+    if said.to_come() { format!("{base}#shadows@{drawn_at}") } else { base.to_string() }
 }
 
 /// Whether a preview kept under `kept` (see [`preview_key`]) is still the one `base` asks for:
@@ -195,7 +200,7 @@ pub struct LayoutView {
     /// The selection the Format pane last opened for, by layout and element (ids are per layout):
     /// a new one opens it again, so closing the pane keeps the selection without the pane coming
     /// back by itself.
-    formatted: Option<(usize, u32)>,
+    formatted: Option<(u64, u32)>,
     /// The element whose fields the Format pane drew this frame, by layout and element: text
     /// typed into any other is saved at the end of the frame (`save_drafts`).
     drawn: Option<(usize, u32)>,
@@ -219,6 +224,8 @@ pub struct LayoutView {
     /// The layout shown, shared between frames until the project changes (layouts can hold
     /// megabytes of pictures, too much to copy every frame), keyed by layout and revision.
     shown: Option<(usize, u64, std::sync::Arc<Layout>)>,
+    /// The same layout with its anchored elements where the page draws them (#3925), by the same key.
+    placed: Option<(usize, u64, std::sync::Arc<Layout>)>,
     /// The map series page count and the current page's name, by the same key.
     series: Option<(usize, u64, usize, String)>,
     /// Dragged elements don't snap (they do by default; Alt places freely for one drag).
@@ -242,7 +249,7 @@ pub struct LayoutView {
     /// The arrow-key nudges so far: how many runs of them there have been, and the last one's
     /// layout, element and time (seconds), for [`LayoutView::nudge_key`].
     nudges: u64,
-    nudged: Option<(usize, u32, f64)>,
+    nudged: Option<(u64, u32, f64)>,
 }
 
 /// How far (mm) an arrow key nudges the selected layout element, and with Shift.
@@ -250,15 +257,15 @@ pub const NUDGE_MM: f64 = 1.0;
 pub const NUDGE_FAST_MM: f64 = 10.0;
 
 impl LayoutView {
-    /// The undo key for an arrow key nudging element `id` of layout `li` at `now` (seconds): the
+    /// The undo key for an arrow key nudging element `id` of layout `layout_id` at `now` (seconds): the
     /// last nudge's while the same element keeps being nudged, at most a second apart, so a held
     /// key (or quick taps) is one step to undo.
-    pub fn nudge_key(&mut self, li: usize, id: u32, now: f64) -> String {
-        let same = self.nudged.is_some_and(|(l, i, t)| l == li && i == id && (0.0..=1.0).contains(&(now - t)));
+    pub fn nudge_key(&mut self, layout_id: u64, id: u32, now: f64) -> String {
+        let same = self.nudged.is_some_and(|(l, i, t)| l == layout_id && i == id && (0.0..=1.0).contains(&(now - t)));
         if !same {
             self.nudges = self.nudges.wrapping_add(1);
         }
-        self.nudged = Some((li, id, now));
+        self.nudged = Some((layout_id, id, now));
         format!("layout nudge {}", self.nudges)
     }
 }
@@ -301,7 +308,9 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
     if !app.layout.typing_order.iter().copied().eq(layouts.iter().map(Layout::instance_id)) {
         let was = std::mem::replace(&mut app.layout.typing_order, layouts.iter().map(Layout::instance_id).collect());
         let now = &app.layout.typing_order;
-        let follow = |(l, id, field): format::DraftKey| Some((now.iter().position(|m| Some(m) == was.get(l))?, id, field));
+        let place = |l: usize| now.iter().position(|m| Some(m) == was.get(l));
+        let follow = |(l, id, field): format::DraftKey| Some((place(l)?, id, field));
+        app.layout.drawn = app.layout.drawn.and_then(|(l, id)| Some((place(l)?, id)));
         let typing = std::mem::take(&mut app.layout.typing);
         app.layout.typing = typing.into_iter().filter_map(|(key, text)| Some((follow(key)?, text))).collect();
         // What a field sent goes with it, so a refused text isn't sent as new.
@@ -530,7 +539,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     }
     // Selecting an element shows its properties in the Format pane (#516). The pane is drawn
     // before the page, so it shows them from the next frame.
-    let selected = app.layout.selected.map(|id| (li, id));
+    let selected = app.layout.selected.map(|id| (layout.instance_id(), id));
     if selected != app.layout.formatted {
         app.layout.formatted = selected;
         if selected.is_some() {
@@ -546,7 +555,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 0.0, if t.dark { Color32::from_gray(38) } else { Color32::from_rgb(0xD9, 0xDD, 0xE3) });
     let (page, s) = page_rect(&app.layout, area, &layout);
-    interact(app, ui, &resp, &layout, li, page, s);
+    // Where the page draws an anchored element, not the box stored, is where it is hit and moved.
+    let Some(placed) = placed_layout(app, li) else { return };
+    interact(app, ui, &resp, &placed, li, page, s);
     // The right-click menu of the selected element: a right-click on empty page cleared the
     // selection, so none opens there, nor while a drawing tool is picked. Before the page is
     // drawn, as its rows change the layout.
@@ -558,6 +569,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // The properties, a drag or the menu may have just changed the layout: draw the page as it is
     // now, or the texture would be keyed to the new revision but show the old layout (#325).
     let Some(layout) = shown_layout(app, li) else { return };
+    let Some(placed) = placed_layout(app, li) else { return };
     let (page, s) = page_rect(&app.layout, area, &layout);
     // The picture stays when a page can't be drawn, so it goes with its layout, whatever its name:
     // never another's, nor another project's. So does why it couldn't be, as last said.
@@ -693,7 +705,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     }
     // The dragged element's outline where it will land, and the lines it snapped to.
     if let Some(p) = pointer
-        && let Some((dragged, r, sx, sy)) = drag_landing(&app.layout, ui, &layout, s, to_mm(page, s, p))
+        && let Some((dragged, r, sx, sy)) = drag_landing(&app.layout, ui, &placed, s, to_mm(page, s, p))
     {
         if let Some(x) = sx {
             vline(to_screen(page, s, (x, 0.0)).x, SNAP_COLOR);
@@ -702,10 +714,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             hline(to_screen(page, s, (0.0, y)).y, SNAP_COLOR);
         }
         // Turned as the element being dragged is.
-        let rot = layout.element(dragged).map_or(0.0, |e| e.rotation());
+        let rot = placed.element(dragged).map_or(0.0, |e| e.rotation());
         painter.add(egui::Shape::closed_line(turned_corners(page, s, r, rot).to_vec(), Stroke::new(1.5, accent)));
     }
-    if let Some(e) = app.layout.selected.and_then(|id| layout.element(id)) {
+    if let Some(e) = app.layout.selected.and_then(|id| placed.element(id)) {
         let r = Rect::from_min_max(to_screen(page, s, (e.x, e.y)), to_screen(page, s, (e.x + e.w, e.y + e.h)));
         // A turned text's box turned with it.
         let [lt, rt, rb, lb] = turned_corners(page, s, (e.x, e.y, e.w, e.h), e.rotation());
@@ -713,7 +725,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         // The handle under the pointer, or being dragged, is filled.
         let active = match app.layout.drag {
             Some(Drag::Resize(id, h, _)) if id == e.id => Some(h),
-            None => pointer.and_then(|p| handle_at(app, &layout, page, s, p)).map(|(_, h)| h),
+            None => pointer.and_then(|p| handle_at(app, &placed, page, s, p)).map(|(_, h)| h),
             _ => None,
         };
         if e.locked {
@@ -727,9 +739,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             }
             // A line's rotation handle: a round knob on a stem above it, filled while it's under
             // the pointer or turning.
-            if let Some((_, knob, _)) = rotate_handle(app, &layout, page, s) {
+            if let Some((_, knob, _)) = rotate_handle(app, &placed, page, s) {
                 let on = matches!(app.layout.drag, Some(Drag::Rotate(..)))
-                    || (app.layout.drag.is_none() && pointer.is_some_and(|p| rotate_at(app, &layout, page, s, p).is_some()));
+                    || (app.layout.drag.is_none() && pointer.is_some_and(|p| rotate_at(app, &placed, page, s, p).is_some()));
                 painter.line_segment([pos2(r.center().x, r.top()), knob], Stroke::new(1.2, accent));
                 painter.circle(knob, HANDLE * 0.6, if on { accent } else { Color32::WHITE }, Stroke::new(1.5, accent));
             }

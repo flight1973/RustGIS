@@ -51,6 +51,11 @@ impl MapOwner {
 
 #[derive(Default)]
 pub struct Dialogs {
+    /// How many times a dialog has been opened through [`Dialogs::open`], so a window serving one dialog can tell it from the
+    /// next one that opens under the same name (the drawings of a drop, one after the other).
+    pub(crate) opened: u64,
+    pub(crate) point_read: Option<PointRead>,
+    pub(crate) point_focus: bool,
     /// Project Properties: the system text last read, and what was said of it (and whether that is
     /// an error); empty when the dialog opens, so each opening reads its text once.
     pub project_crs_said: Option<(String, Option<(String, bool)>)>,
@@ -169,7 +174,8 @@ impl Dialogs {
             other => return Err(format!("dialog '{other}' doesn't open on a table")),
         };
         let table = s.project.table(id).ok_or("no such table")?;
-        *self = Dialogs { open: Some(name), mode: "new", reset_collapse: true, table: Some((s.opened, id)), ..Dialogs::default() };
+        let opened = self.opened + 1;
+        *self = Dialogs { open: Some(name), mode: "new", reset_collapse: true, table: Some((s.opened, id)), opened, ..Dialogs::default() };
         match name {
             "addField" => self.b = "Double".into(),
             "exportTable" => {
@@ -270,7 +276,9 @@ impl Dialogs {
         if name == "selectByAttributes" && s.map().layers.is_empty() {
             return Err(tl!("the map has no layers").into());
         }
-        *self = Dialogs { open: Some(name), mode: "new", edit: which == "pgAddLayer", reset_collapse: true, ..Dialogs::default() };
+        // Each opening is counted, kept across the reset a new dialog starts from.
+        let opened = self.opened + 1;
+        *self = Dialogs { open: Some(name), mode: "new", edit: which == "pgAddLayer", reset_collapse: true, opened, ..Dialogs::default() };
         self.layer = active.or_else(|| s.map().layers.first()).map(|l| l.name.clone()).unwrap_or_default();
         match name {
             "defineProjection" => {
@@ -402,6 +410,7 @@ fn is_source_target_error(error: &str) -> bool {
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // From the app's first frame, so a dialog's first frame has the focus it began with.
     record_focus_at_pass_start(ctx);
+    crate::crsexplorer::show(ctx, app.dialogs.opened);
     let Some(which) = app.dialogs.open else { return };
     if which == "calculateGeometry" {
         crate::geometrycalc::show(app, ctx);
@@ -1116,34 +1125,32 @@ fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     })
 }
 
-/// The formats Export Features writes: (name, extension). Format names aren't translated.
-pub const EXPORT_FORMATS: &[(&str, &str)] = &[
-    ("GeoJSON", "geojson"),
-    ("GeoPackage", "gpkg"),
-    ("GeoParquet", "parquet"),
-    ("Shapefile", "shp"),
-    ("FlatGeobuf", "fgb"),
-    ("CSV", "csv"),
-    ("KML", "kml"),
-    ("KMZ", "kmz"),
-    ("GPX", "gpx"),
-];
-
 /// Where Export Features puts a GeoPackage's table: (`share.exportLayer` mode, label shown).
 pub const GPKG_MODES: &[(&str, &str)] =
     &[("newFile", "A new GeoPackage"), ("addTable", "A new table in a GeoPackage"), ("replaceTable", "A table replaced in a GeoPackage")];
 
-/// The formats Export Features offers: all of [`EXPORT_FORMATS`] on the desktop. The web app
-/// leaves out GeoPackage, written with SQLite, and FlatGeobuf, whose writer needs a temporary
-/// file; the browser has neither.
-pub(crate) fn export_formats(web: bool) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    EXPORT_FORMATS.iter().filter(move |(_, e)| !(web && matches!(*e, "gpkg" | "fgb")))
+/// The formats Export Features offers, in dialog order. Format names are not translated.
+pub(crate) fn export_formats(web: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    use std::sync::LazyLock;
+
+    static FORMATS: LazyLock<Vec<(u8, &'static str, &'static str, bool)>> = LazyLock::new(|| {
+        let mut formats: Vec<_> = rustgis_engine::data::formats::FORMATS
+            .iter()
+            .filter_map(|format| {
+                let write = format.write?;
+                Some((write.dialog_order?, format.name, *format.extensions.first()?, write.web))
+            })
+            .collect();
+        formats.sort_unstable_by_key(|(order, ..)| *order);
+        formats
+    });
+    FORMATS.iter().filter(move |(_, _, _, downloadable)| !web || *downloadable).map(|(_, label, ext, _)| (*label, *ext))
 }
 
 /// The formats Export Table offers: [`export_formats`], less, for a table without geometry,
 /// Shapefile and FlatGeobuf (which refuse it) and KML, KMZ and GPX (whose file would hold none
 /// of its rows).
-pub(crate) fn table_formats(web: bool, geometry: bool) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+pub(crate) fn table_formats(web: bool, geometry: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
     export_formats(web).filter(move |(_, e)| geometry || !matches!(*e, "shp" | "fgb" | "kml" | "kmz" | "gpx"))
 }
 
@@ -1207,17 +1214,17 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
                 .is_some_and(|t| t.dataset.geometry_type != GeometryType::None);
         let formats = || table_formats(web, geometry);
         // Another table picked may not take the format chosen for the last one.
-        if table && !formats().any(|(_, e)| *e == app.dialogs.mode) {
+        if table && !formats().any(|(_, e)| e == app.dialogs.mode) {
             app.dialogs.mode = "csv";
         }
         let input_label = ui.label(tl!("Format"));
-        let shown = EXPORT_FORMATS.iter().find(|(_, e)| *e == app.dialogs.mode).map(|(l, _)| *l).unwrap_or("GeoJSON");
+        let shown = export_formats(false).find(|(_, e)| *e == app.dialogs.mode).map(|(l, _)| l).unwrap_or("GeoJSON");
         egui::ComboBox::from_id_salt("export_format")
             .selected_text(shown)
             .width(220.0)
             .show_ui(ui, |ui| {
                 for (label, ext) in formats() {
-                    ui.selectable_value(&mut app.dialogs.mode, *ext, *label);
+                    ui.selectable_value(&mut app.dialogs.mode, ext, label);
                 }
             })
             .response
@@ -1306,17 +1313,67 @@ pub fn open_dxf_path(app: &mut RustGisApp, path: &str) -> Result<Value, String> 
     open_dxf(app, path, DxfSource::Path(path.to_string()))
 }
 
-/// A repeat-use form: errors retain the entry, successful creation clears it and keeps focus
-/// on X. The current selection is named each frame because this dialog is not modal.
+pub(crate) struct PointRead {
+    destination: Option<(u32, u64, String)>,
+    done: crate::Slot<crate::Landed>,
+    opened: u64,
+    map: u64,
+    fields: [String; 4],
+}
+/// Follow even while the dialog is hidden; reopening replaces the ticket with the dialog.
+pub(crate) fn follow_point(app: &mut RustGisApp) {
+    let result = app.dialogs.point_read.as_ref().and_then(|r| r.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+    let Some(result) = result else {
+        return;
+    };
+    let Some(read) = app.dialogs.point_read.take() else {
+        return;
+    };
+    if app.session.opened != read.opened
+        || app.session.map().instance_id() != read.map
+        || app.dialogs.open != Some("createPointXY")
+        || read.fields != [app.dialogs.a.clone(), app.dialogs.b.clone(), app.dialogs.c.clone(), app.dialogs.text.clone()]
+    {
+        return;
+    }
+    match result {
+        crate::Landed::Ran(Ok(_)) => {
+            app.dialogs.a.clear();
+            app.dialogs.b.clear();
+            app.dialogs.text.clear();
+            app.dialogs.error = None;
+            app.dialogs.point_focus = true;
+        }
+        crate::Landed::Ran(Err(e)) | crate::Landed::NotRun(e) => app.dialogs.error = Some(e),
+    }
+}
+/// A repeat-use form: queued reads retain input until their edit actually succeeds.
 fn create_point_xy(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    follow_point(app);
+    let waiting = app.dialogs.point_read.is_some();
+    if waiting {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tl!("Saving point… Coordinates kept until the edit finishes."));
+        });
+    }
+    ui.add_enabled_ui(!waiting, |ui| create_point_xy_body(app, ui, waiting));
+}
+fn create_point_xy_body(app: &mut RustGisApp, ui: &mut egui::Ui, waiting: bool) {
     let target = app
         .session
         .active_layer
         .and_then(|id| app.session.map().layer(id))
         .filter(|l| rustgis_engine::cmd::edit::accepts_coordinate_point(l));
-    let target = target.map(|l| l.name.clone()).unwrap_or_else(|| tl!("New Points layer").into());
+    let target = match &app.dialogs.point_read {
+        Some(read) => read.destination.as_ref().map(|(id, instance, name)| {
+            app.session.map().layer(*id).filter(|l| l.instance_id() == *instance).map_or_else(|| name.clone(), |l| l.name.clone())
+        }),
+        None => target.map(|l| l.name.clone()),
+    }
+    .unwrap_or_else(|| tl!("New Points layer").into());
     ui.label(i18n::fmt("Add to: {layer}", &[("layer", &target)]));
-    if app.session.active_layer.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.dataset.windowed) {
+    if !waiting && app.session.active_layer.and_then(|id| app.session.map().layer(id)).is_some_and(|l| l.dataset.windowed) {
         ui.label(tl!("The selected layer is read in place. Points will go into a new layer instead."));
     }
     if !app.session.map().editing.settings.enabled {
@@ -1357,21 +1414,36 @@ fn create_point_xy(app: &mut RustGisApp, ui: &mut egui::Ui) {
             (add, close)
         })
         .inner;
-    if add || enter {
+    if app.dialogs.point_focus {
+        app.dialogs.point_focus = false;
+        x.request_focus();
+    }
+    if !waiting && (add || enter) {
         let crs = app.dialogs.c.trim();
         let mut p = json!({"x":app.dialogs.a.trim(), "y":app.dialogs.b.trim(), "name":app.dialogs.text.trim()});
         if !crs.is_empty() {
             p["crs"] = json!(crs);
         }
-        match app.run("edit.addPoint", p) {
-            Ok(_) => {
-                app.dialogs.a.clear();
-                app.dialogs.b.clear();
-                app.dialogs.text.clear();
-                app.dialogs.error = None;
-                x.request_focus();
-            }
-            Err(e) => app.dialogs.error = Some(e),
+        let done = crate::Slot::default();
+        app.dialogs.point_read = Some(PointRead {
+            destination: app
+                .session
+                .active_layer
+                .and_then(|id| app.session.map().layer(id))
+                .filter(|l| rustgis_engine::cmd::edit::accepts_coordinate_point(l))
+                .map(|l| (l.id, l.instance_id(), l.name.clone())),
+            done: done.clone(),
+            opened: app.session.opened,
+            map: app.session.map().instance_id(),
+            fields: [app.dialogs.a.clone(), app.dialogs.b.clone(), app.dialogs.c.clone(), app.dialogs.text.clone()],
+        });
+        if let Err(error) = app.run_surface_edit_by_user("edit.addPoint", p, done) {
+            app.dialogs.error = Some(error);
+        }
+        follow_point(app);
+        if app.dialogs.point_focus {
+            app.dialogs.point_focus = false;
+            x.request_focus();
         }
     }
     if close {
@@ -3276,7 +3348,7 @@ fn coordinate_system(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> boo
             );
             let r = r.labelled_by(input_label.id);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, tl!("Search by name or code")));
-            enter_applies = taken && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            enter_applies = taken && ui.input(|i| i.key_pressed(egui::Key::Enter)) && enter_is_the_dialogs(ui);
             // Words being typed to search are no system yet: the selection stays until they are one.
             // A code or a definition (`3035`, `EPSG:3035`, `albers +lat_1=…`) is what was asked for,
             // its error shown and Apply off when it can't be drawn.
@@ -4552,6 +4624,56 @@ mod tests {
         assert_eq!(h.state().dialogs.open, None);
     }
 
+    /// Every opening of a dialog has its own number, the same dialog again included: the coordinate
+    /// systems window tells the drawings of a drop apart by it.
+    #[test]
+    fn each_opening_of_a_dialog_is_counted() {
+        let app = RustGisApp::with_sample();
+        let mut dialogs = Dialogs::default();
+        dialogs.open("addDxf", &app.session).unwrap();
+        let first = dialogs.opened;
+        dialogs.open("addDxf", &app.session).unwrap();
+        let second = dialogs.opened;
+        dialogs.open("projectProperties", &app.session).unwrap();
+        assert!(first < second && second < dialogs.opened, "{first} {second} {}", dialogs.opened);
+        assert!(dialogs.open("noSuchDialog", &app.session).is_err());
+        assert_eq!(dialogs.opened, second + 1, "a refused opening is not counted");
+        assert!(dialogs.open_on_table("addField", &app.session, 9999).is_err());
+        assert_eq!(dialogs.opened, second + 1, "nor one on a table that is not there");
+    }
+
+    /// **Use** in the coordinate systems window only fills the map dialog's box: Enter on the
+    /// focused button is its click, not the dialog's Apply.
+    #[test]
+    fn use_by_the_keyboard_in_the_window_does_not_apply_the_map_dialog() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.dialog", json!({"name": "coordinateSystem"})).unwrap();
+        let before = app.session.map().projection.code().to_string();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("Browse coordinate systems").click();
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search").type_text("3035");
+        h.run_steps(3);
+        h.get_by_label_contains("LAEA Europe").click();
+        h.run_steps(3);
+        h.get_by_label("Use EPSG:3035").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(h.state().session.map().projection.code(), before, "the map is not reprojected by Use");
+        assert_eq!(h.state().dialogs.open, Some("coordinateSystem"), "the dialog stays open");
+        assert!(h.state().dialogs.text.contains("3035"), "the box holds what was used: {}", h.state().dialogs.text);
+    }
+
     /// A bare number in a box is read as `Crs::parse` reads it: EPSG's, or ESRI's for one EPSG lacks.
     #[test]
     fn a_bare_number_is_typed_as_the_parser_reads_it() {
@@ -5145,7 +5267,7 @@ mod tests {
         h.state_mut().session.map_mut().layer_mut(id).unwrap().selection.clear();
         h.run_steps(2);
         assert!(h.query_by_label("Preview: 10 · 20 · 30").is_some(), "the first three rows");
-        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.features.clear();
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.features.truncate_rows(0);
         h.run_steps(2);
         assert!(h.query_by_label_contains("Preview:").is_none(), "no rows, no preview");
     }
@@ -5324,11 +5446,10 @@ mod tests {
         assert_ne!(tiled, map_stamp(&map));
     }
 
-    /// The web app's Export Features offers only formats it can write: no GeoPackage (SQLite) or
-    /// FlatGeobuf (whose writer needs a temporary file; choosing it aborted the app). The
-    /// dialog's own Format list is opened and read, as a user would.
+    /// The web app's Export Features offers FlatGeobuf and leaves GeoPackage to the desktop.
+    /// Open the dialog's Format list to check the choices users see.
     #[test]
-    fn the_web_export_dialog_offers_no_geopackage_or_flatgeobuf() {
+    fn the_web_export_dialog_offers_flatgeobuf_but_no_geopackage() {
         use egui_kittest::kittest::Queryable;
         for web in [true, false] {
             let mut app = RustGisApp::with_sample();
@@ -5350,11 +5471,11 @@ mod tests {
             h.run_steps(4);
             let offered = |label: &str| h.query_all_by_label(label).count() > 0;
             assert!(offered("GeoParquet") && offered("KML"), "web {web}: the Format list is open");
-            assert_eq!(offered("FlatGeobuf"), !web, "web {web}");
+            assert!(offered("FlatGeobuf"), "web {web}");
             assert_eq!(offered("GeoPackage"), !web, "web {web}");
         }
-        let web: Vec<&str> = export_formats(true).map(|(_, e)| *e).collect();
-        assert_eq!(web, ["geojson", "parquet", "shp", "csv", "kml", "kmz", "gpx"]);
+        let web: Vec<&str> = export_formats(true).map(|(_, e)| e).collect();
+        assert_eq!(web, ["geojson", "parquet", "shp", "fgb", "csv", "kml", "kmz", "gpx"]);
     }
 
     /// Export Table opened with no table named takes the last added; picking another renames a
@@ -5868,6 +5989,95 @@ mod tests {
         assert!(h.query_by_label("Remove").is_none(), "grouped features are removed in the Layers pane");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn coordinate_surface_read_keeps_input_until_actual_completion() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::raster::{ColorHint, Crs, FileRevision, GeoTransform, Raster, cogwrite};
+        let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+        let mut raster = Raster::new(
+            "DEM",
+            1,
+            1,
+            vec![vec![7144.75]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        std::fs::write(file.path(), cogwrite::write(&raster, 0).unwrap()).unwrap();
+        raster.set_embedded_source_revision(FileRevision::of(file.path()).unwrap());
+        for outcome in ["success", "constraint", "cancel"] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.run("layer.template", json!({"template":"points","name":"Survey"})).unwrap();
+            let target = app.session.active_layer.unwrap();
+            app.run("layer.template", json!({"template":"points","name":"Other"})).unwrap();
+            let other = app.session.active_layer.unwrap();
+            app.session.active_layer = Some(target);
+            if outcome == "constraint" {
+                app.run("data.attributeRule", json!({"layer":target,"name":"refuse","kind":"constraint","expression":"1 = 0"})).unwrap();
+            }
+            let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster.clone(), file.path().display().to_string());
+            layer.in_place = true;
+            app.session.map_mut().add_raster("DEM", layer);
+            app.run("edit.elevation", json!({"mode":"surface","surface":"DEM"})).unwrap();
+            app.run("edit.enable", json!({"on":true})).unwrap();
+            app.run("ui.dialog", json!({"name":"createPointXY"})).unwrap();
+            app.dialogs.a = "10.2".into();
+            app.dialogs.b = "45.8".into();
+            app.dialogs.text = "retained name".into();
+            app.reads_off_frame = true;
+            let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(vec2(900., 600.)).build_ui_state(
+                |ui, state: &mut (RustGisApp, bool)| {
+                    if state.1 {
+                        state.0.logic(ui.ctx());
+                        state.0.ui(ui);
+                    } else {
+                        create_point_xy(&mut state.0, ui);
+                        crate::readjob::status(&state.0, ui, &Tokens::get(ui.ctx()));
+                    }
+                },
+                (app, false),
+            );
+            h.get_by_label("Add Point").click();
+            h.run_steps(1);
+            assert_eq!(h.state().0.dialogs.a, "10.2", "a queued receipt must retain X");
+            assert_eq!(h.state().0.dialogs.b, "45.8");
+            assert_eq!(h.state().0.dialogs.text, "retained name");
+            h.state_mut().0.session.active_layer = Some(other);
+            h.run_steps(1);
+            assert!(h.query_by_label("Add to: Survey").is_some(), "a pending form keeps its admitted destination");
+            h.run_steps(2); // Settle the pending label/status layout before locating Cancel.
+            if outcome == "cancel" {
+                h.get_by_label("Cancel").click();
+                h.run_steps(1);
+            }
+            h.state_mut().1 = true;
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while h.state().0.background_busy() {
+                assert!(std::time::Instant::now() < end);
+                h.run_steps(1);
+                std::thread::yield_now();
+            }
+            h.run_steps(1);
+            assert!(h.query_by_label("Add to: Other").is_some(), "a completed form follows selection again");
+            assert!(h.state().0.session.map().layer(other).unwrap().dataset.features.is_empty());
+            if outcome == "success" {
+                assert!(h.state().0.dialogs.a.is_empty());
+                assert!(h.state().0.dialogs.b.is_empty());
+                assert!(h.state().0.dialogs.text.is_empty());
+                assert_eq!(h.state().0.session.map().layer(target).unwrap().dataset.features.len(), 1);
+            } else {
+                assert_eq!(h.state().0.dialogs.a, "10.2", "{outcome}: {:?}", h.state().0.session.notices);
+                assert_eq!(h.state().0.dialogs.b, "45.8");
+                assert_eq!(h.state().0.dialogs.text, "retained name");
+                assert!(h.state().0.session.map().layer(target).unwrap().dataset.features.is_empty());
+            }
+        }
+    }
+
     /// Drive the full app, including the shortcuts that own Escape and the dialog's Enter.
     #[test]
     fn coordinate_point_form_repeats_and_retains_invalid_input() {
@@ -6057,9 +6267,11 @@ mod tests {
         let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
         for (i, x) in [0.0, 1.0, 2.0].into_iter().enumerate() {
             ds.push(Some(Geometry::Point(Coord::new(x, 20.0))), vec![Value::Text("original".into())]);
-            if let Some(f) = ds.features.get_mut(i) {
-                f.id = (i + 1) as u64;
-            }
+            ds.features.edit_rows(|rows| {
+                if let Some(f) = rows.get_mut(i) {
+                    f.id = (i + 1) as u64;
+                }
+            });
         }
         let baseline = versions_of(ds.features.rows(), &Default::default(), &[(1, 1), (2, 1), (3, 1)].into_iter().collect());
         let id = app.session.map_mut().add_dataset(ds);

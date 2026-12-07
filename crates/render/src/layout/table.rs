@@ -90,12 +90,15 @@ impl TableCut {
 /// counted while the series index can't be read, as the page isn't drawn then. Each table's layer has its definition query read over it, once a call, besides the read
 /// that draws it: what an export or a report pays to say them (#3478).
 pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
+    // Where the page draws each table (#3925).
+    let layout = &*super::anchored_page(layout, maps);
     layout.elements.iter().filter_map(|e| cut_of(layout, e, maps, dpi)).collect()
 }
 
 /// [`tables_cut`] of the element `id` alone, reading no other table's layer: what a change to one
 /// table says.
 pub fn table_cut(layout: &Layout, id: u32, maps: &[Map], dpi: f64) -> Option<TableCut> {
+    let layout = &*super::anchored_page(layout, maps);
     cut_of(layout, layout.element(id)?, maps, dpi)
 }
 
@@ -148,8 +151,15 @@ fn listed(tables: &[&TableCut], said: impl Fn(&TableCut) -> String) -> String {
 /// What to say of the tables [`tables_cut`] found: one notice for those whose boxes leave rows or
 /// columns out, one for those whose sort field is gone, and one for those whose layer is read in
 /// place.
-pub fn table_notices(found: &[TableCut]) -> impl Iterator<Item = String> {
-    [table_cut_notice(found), table_sort_notice(found), table_in_place_notice(found)].into_iter().flatten()
+pub fn table_notices(found: &[TableCut]) -> impl Iterator<Item = rustgis_data::loss::Note> {
+    use rustgis_data::loss::{LossCode, Note};
+    [
+        table_cut_notice(found).map(|text| Note::loss(LossCode::ChangedCut, text)),
+        table_sort_notice(found).map(|text| Note::loss(LossCode::ChangedRepaired, text)),
+        table_in_place_notice(found).map(|text| Note::loss(LossCode::DroppedFeature, text)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// One notice for the tables whose layer is read in place, each with that layer. `None` when there

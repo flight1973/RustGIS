@@ -48,6 +48,22 @@ table is in use the arrow keys don't pan, turn or tilt the map or nudge a layout
 scroll the map or layout and they do again. While you type in a cell or in **Filter rows…**, the
 keys are the text box's. A shortcut you give an arrow key or Enter still runs its command.
 
+**Detach**, at the end of the table's toolbar, moves the table to a window of its own, for a
+second monitor: a system window on the desktop, a window inside the app in the browser. There it
+fills the window rather than a strip under the map, with the same layer or table, sorting, filter,
+current cell and selected rows. It is the same table, not a copy: a row selected in it is selected
+on the map at once, and the other way round. **Attach**, or closing the window, puts it back under
+the map, and `ui.table.window` does either (`{"detached": true}` or `{"detached": false}`; the other
+of the two without it). Closing the table (**×**) closes its window too, and the next table opened
+(++ctrl+t++) opens in a window again until it is attached. In the desktop window the shortcuts with
+Ctrl (⌘) work as in the app, acting on the table (++ctrl+a++ selects all its rows), the arrow keys
+and Enter move and open the current cell, and other keys stay in the window. A modal dialog, a
+question or the command search comes up in the main window, which comes forward; the table waits,
+greyed, and says why. Whether the table is in its window, and where the desktop window was and how
+large, are kept in your settings (not the project, as the monitors belong to the computer) and come
+back the next time the app starts; a window whose place is on a monitor no longer there opens over
+the main window. The touch interface has no table window.
+
 Right-click a row for **Zoom To**, **Remove from Selection**, **Copy** (the feature, as
 **Copy** in the ribbon does), **Copy Value** (the text of the cell clicked; a number is copied in
 full and a picture gives its stored data) and **Delete** (Undo brings the rows back; greyed while
@@ -67,8 +83,9 @@ per table until another project is opened, and are not saved in the project.
 
 **Rename Column…** in the same menu opens the column's name for typing: press Enter to show the
 column by the new name, or click elsewhere (including Close Table) to keep it. Escape cancels the
-rename. Only the name shown changes (the field's alias): expressions, symbology, labels and exported files still use the field's own name, which
-the header's tooltip gives. Clear the name and press Enter to show the field's name again. A
+rename. The new name is the field's alias, which appears in table headers and layout tables.
+Expressions, symbology, labels and data exports use the field's own name, which the header's
+tooltip gives. Clear the alias and press Enter to show the field's name again. A
 renamed column is saved with the project and kept when Reload Data reads the layer again, and
 Undo takes the rename back. Scripts and the Assistant rename a column with `edit.fieldAlias`.
 
@@ -2007,7 +2024,14 @@ window the shortcuts with Ctrl (⌘) work as in the app, keys without it stay in
 search comes up in the main window, which comes forward; the editor waits while one asks, and says
 so. The system is asked to draw attention to that window too, which is all it can do on Wayland,
 where a window can't raise itself. In the system window there is no room beside it, so the help of
-a command's parameters shows by the cursor, short, with **More**. The window isn't remembered the
+a command's parameters shows by the cursor, short, with **More**. Whether the editor is in its
+window, and where the desktop window was and how large, are kept in your settings, not the project,
+for the next time the app starts, as for [the attribute table](#the-attribute-table).
+
+**Collapse long lines**, beside Detach, shows each script line that doesn't fit one row, such as one
+with pasted GeoJSON, as its beginning and `…`. The line with the cursor or the selection shows whole
+while the box or its find bar has the focus, and so does the find bar's current match. Only the view
+changes: the script runs and saves as written. It is off until checked, and isn't remembered the
 next time the app starts.
 
 Ctrl+F (⌘+F on macOS) in the Script box opens a find bar over the box's top right, as a code editor
