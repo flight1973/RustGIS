@@ -566,10 +566,13 @@ fn a_wkts_own_shift_wins_over_its_wkid() {
     let (p, messages) = at(&page([number(1, 102033), message(5, &not_utf8)].concat()));
     assert!((p.x - albers.x).abs() < 1e-9 && (p.y - albers.y).abs() < 1e-9, "{p:?} {albers:?}");
     assert_eq!(
-        messages.texts().collect::<Vec<_>>(),
+        messages,
         [
-            by_code_note,
-            "coordinate system: the file's own shift to WGS 84 is set aside for ESRI:102033's, because ArcGIS keeps transformations apart from the system"
+            crate::loss::Note::loss(crate::loss::LossCode::ChangedEncoding, by_code_note),
+            crate::loss::Note::loss(
+                crate::loss::LossCode::ApproximatedTransformation,
+                "coordinate system: the file's own shift to WGS 84 is set aside for ESRI:102033's, because ArcGIS keeps transformations apart from the system"
+            )
         ]
     );
     // Without a shift, as ArcGIS writes it, nothing is said.
@@ -586,9 +589,10 @@ fn a_wkts_own_shift_wins_over_its_wkid() {
     assert!((p.x - ed50.x).abs() < 1e-9 && (p.y - ed50.y).abs() < 1e-9, "{p:?} {ed50:?}");
     assert_eq!(
         messages,
-        [
+        [crate::loss::Note::loss(
+            crate::loss::LossCode::ApproximatedTransformation,
             "coordinate system: the definition's NTv2 transformation to WGS 84 (SPED2ETV2.gsb) isn't applied; EPSG:23031's own shift to WGS 84 is used in its place, so positions may be off by the difference between the two"
-        ]
+        )]
     );
 }
 

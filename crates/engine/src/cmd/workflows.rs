@@ -755,7 +755,7 @@ pub(crate) fn raster_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
     s.next_pending = s.next_pending.wrapping_add(1);
     let id = s.next_pending;
     s.raster_runs.push((id, continuation.clone()));
-    Ok(RasterRun { id, name, work, map: s.map().instance_id(), continuation, capture_inputs: s.log.on() })
+    Ok(RasterRun { id, name, work, map: s.map().instance_id(), continuation, capture_inputs: s.capture_project_inputs() })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -880,7 +880,7 @@ fn environments(s: &mut Session, p: &Value) -> CmdResult {
         return Err("cellSize is degrees, above 0 and below 10, without a crs".into());
     }
     if let Some(note) = note {
-        s.notify(format!("Environments: its coordinate system: {note}"), false);
+        s.say(note.prefixed("Environments: its coordinate system"));
     }
     // Said (#2639): always when the system is cleared; on a change of system, unless this call
     // gives the new one its own cell size.
@@ -2414,7 +2414,8 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             let e = if why.is_empty() { e } else { format!("{e} ({} left out)", why.join(", ")) };
             // A size read in the layer's system's units, or one the environment holds that wasn't
             // used, can be why it failed.
-            let notes: Vec<&str> = [crs_note.as_deref(), cell_note.as_deref()].into_iter().flatten().collect();
+            let notes: Vec<&str> =
+                [crs_note.as_ref().map(rustgis_data::loss::Note::as_str), cell_note.as_deref()].into_iter().flatten().collect();
             let e = if notes.is_empty() { e } else { format!("{e} ({})", notes.join("; ")) };
             // Points the system can't hold can be why there are too few.
             match &beyond_note {
@@ -2448,7 +2449,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             }
             // It names the layer itself.
             if let Some(note) = crs_note {
-                s.notify(note, false);
+                s.say(note);
             }
             if let Some(note) = cell_note {
                 s.notify(note, false);
@@ -2555,6 +2556,8 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
             rustgis_map::rows::Rows::Subset(rows) => rows,
         };
         let report = network::within_report(&l.dataset, &rows, at, radius);
+        // A search cancelled inside the layer gave an empty report: never answer or select from it.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let (near, n) = (report.rows, report.bounded);
         invalid.push((l.name.clone(), report.invalid_latitudes, report.missing_coordinates));
         if n > 0 {

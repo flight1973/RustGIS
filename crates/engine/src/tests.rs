@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 use crate::{Project, Session, sample};
 
+#[path = "tests/drop_shadow.rs"]
+mod drop_shadow;
 #[path = "tests/raster_palette.rs"]
 mod raster_palette;
 
@@ -11,8 +13,12 @@ mod raster_palette;
 mod export_own_source;
 #[path = "tests/formats_out.rs"]
 mod formats_out;
+#[path = "tests/graphics_delete.rs"]
+mod graphics_delete;
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
+#[path = "tests/graphics_move.rs"]
+mod graphics_move;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/held_databases.rs"]
 mod held_databases;
@@ -79,6 +85,8 @@ mod label_shrink;
 mod label_stack;
 #[path = "tests/point_clusters.rs"]
 mod point_clusters;
+#[path = "tests/point_displacement.rs"]
+mod point_displacement;
 
 #[path = "tests/scan_gps.rs"]
 mod scan_gps;
@@ -136,6 +144,7 @@ mod scopes_and_redaction;
 #[path = "tests/engine_guards.rs"]
 mod engine_guards;
 mod scaled_in_place;
+mod scaled_tiles;
 #[path = "tests/tiled_files.rs"]
 mod tiled_files;
 
@@ -266,6 +275,8 @@ mod layout_publication_moves;
 
 #[path = "tests/layer_ids.rs"]
 mod layer_ids;
+#[path = "tests/zip_geotiff.rs"]
+mod zip_geotiff;
 
 #[path = "tests/layout_table.rs"]
 mod layout_table;
@@ -322,6 +333,8 @@ mod layout_legend_halo;
 /// The halo behind a layout grid's labels.
 #[path = "tests/layout_grid_halo.rs"]
 mod layout_grid_halo;
+#[path = "tests/layout_grid_step_y.rs"]
+mod layout_grid_step_y;
 
 /// A layout grid's labels outside its map frame (#3847).
 #[path = "tests/layout_grid_labels_outside.rs"]
@@ -373,15 +386,28 @@ fn world() -> Session {
     s
 }
 
+/// `name` in the temporary folder, in full: an agent's relative path is refused while the
+/// project isn't saved (#3390).
+fn temp_path(name: &str) -> String {
+    std::env::temp_dir().join(name).display().to_string()
+}
+
 /// Runs a test that owns process-wide state in a fresh instance of the test executable.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn isolate_process_test(name: &str) -> bool {
+    isolate_process_test_with(name, &[])
+}
+
+/// [`isolate_process_test`], the fresh instance started with `vars` set in its environment.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn isolate_process_test_with(name: &str, vars: &[(&str, &std::path::Path)]) -> bool {
     if std::env::var("RUSTGIS_ISOLATED_SCENARIO").as_deref() == Ok(name) {
         return false;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name])
         .env("RUSTGIS_ISOLATED_SCENARIO", name)
+        .envs(vars.iter().copied())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -8473,6 +8499,9 @@ fn missing_datum_grids_are_said_from_a_background_export_and_counted() {
     let said = grid(&s, mark);
     assert_eq!(said.len(), 1, "{:?}", s.notices);
     assert!(said[0].starts_with("EPSG:4267: "), "{said:?}");
+    // A loss, coded, so `--strict`, Python and MCP see it.
+    let coded = s.notices_since(mark).iter().filter(|n| n.text.contains("needs a grid")).map(|n| n.loss()).collect::<Vec<_>>();
+    assert_eq!(coded, [Some(rustgis_data::loss::LossCode::ApproximatedTransformation)]);
     std::fs::remove_dir_all(&dir).ok();
     // A layer in NAD27 longitude/latitude on a map in NAD27's UTM: both said at once, counted.
     let mut s = world();
@@ -8502,6 +8531,34 @@ fn missing_datum_grids_are_said_from_a_background_export_and_counted() {
     s.notice_landed_rasters();
     s.run("map.zoomIn", &json!({})).unwrap();
     assert!(grid(&s, mark).is_empty());
+}
+
+/// A missing datum grid a frame found inside its once-a-second wait is said before a caller that
+/// reports one command's losses (the AI Assistant, MCP) takes its mark, so it isn't counted as a
+/// loss of the next command, which didn't cause it.
+#[test]
+fn a_missing_grid_a_frame_found_is_not_the_next_commands_loss() {
+    let approximated = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation)).count()
+    };
+    let mut s = world();
+    let start = s.notice_mark();
+    // A map drawn in NAD27's UTM before any command, by a frame that came within a second of the
+    // last check: what it found waits.
+    s.project.maps[0].projection = rustgis_map::Projection::Custom("EPSG:26717".into());
+    assert!(crate::cmd::share::map_png(&mut s, Some(200.0), Some(150.0), None).unwrap().len() > 100);
+    s.grid_notes_checked = Some(web_time::Instant::now());
+    s.notice_landed_rasters();
+    // A caller reporting the next command's losses settles first, then takes its mark.
+    s.settle_notices();
+    let mark = s.notice_mark();
+    assert_eq!(approximated(&s, start), 1, "said before the mark: {:?}", s.notices);
+    s.run("map.zoomIn", &json!({})).unwrap();
+    assert_eq!(approximated(&s, mark), 0, "not the zoom's: {:?}", s.notices_since(mark));
+    // With nothing owed, settling says nothing.
+    let mark = s.notice_mark();
+    s.settle_notices();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
 }
 
 #[test]
@@ -21158,6 +21215,22 @@ fn a_coded_domain_refuses_codes_it_would_leave_out() {
 }
 
 #[test]
+fn contingent_values_refuse_more_combinations_than_they_hold() {
+    let mut s = world();
+    s.run("layer.template", &json!({"template": "routes", "name": "Roads"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "Roads", "name": "kind", "type": "long"})).unwrap();
+    let combos: Vec<Value> = (0..100_001).map(|i| json!([i, "paved"])).collect();
+    let p = json!({"layer": "Roads", "name": "Big", "fields": ["kind", "surface"], "combos": combos});
+    let err = s.run("data.contingentValues", &p).unwrap_err();
+    assert_eq!(err, "contingent values hold at most 100000 combinations, not 100001");
+    assert!(s.map().layer_by_name("Roads").unwrap().design.contingent.is_empty(), "nothing is kept, not the first 100000");
+    // At the limit, every combination is kept.
+    let combos: Vec<Value> = (0..100_000).map(|i| json!([i, "paved"])).collect();
+    s.run("data.contingentValues", &json!({"layer": "Roads", "name": "Big", "fields": ["kind", "surface"], "combos": combos})).unwrap();
+    assert_eq!(s.map().layer_by_name("Roads").unwrap().design.contingent[0].combos.len(), 100_000);
+}
+
+#[test]
 fn data_design_rules_hold_on_every_edit() {
     let mut s = world();
     s.run("layer.template", &json!({"template": "routes", "name": "Roads"})).unwrap();
@@ -26891,7 +26964,23 @@ fn session_plugins_ask_between_commands_and_hear_the_map() {
     let fc = json!({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [3, 4]}}]});
     s.log.set_on(true);
     s.run("plugin:eng-sess/k", &json!({"op": "host.addLayer", "params": {"name": "Later", "geojson": fc}})).unwrap();
+    assert!(s.map().layer_by_name("Later").is_none());
+    let recovered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let entries = recovered.clone();
+    s.on_journal = Some(Box::new(move |_, event| entries.lock().unwrap().push(event)));
+    let mut base = Session::new(s.project.clone());
+    let mut replay = crate::journal::Replay::new(s.state(), &base);
     poll_until(&mut s, &|s| s.map().layer_by_name("Later").is_some());
+    s.on_journal = None;
+    let edits = recovered.lock().unwrap();
+    let [crate::journal::Recorded::Entry { bytes, checkpoint: true, .. }] = edits.as_slice() else {
+        panic!("expected one recovery entry requesting a checkpoint");
+    };
+    let record: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(record["caller"], "Plugin");
+    assert!(record["parameters"].is_null());
+    assert_eq!(replay.step(&mut base, bytes).err().unwrap().reason, "you didn't run it directly");
+    assert!(base.map().layer_by_name("Later").is_none());
     assert_eq!(s.undo_label(), Some("Test eng-sess"), "its own step");
     assert!(
         s.log.entries().any(|e| e.command == "host.addLayer" && e.plugin.as_deref() == Some("eng-sess")),
@@ -38703,12 +38792,10 @@ fn unnamed_cloud_optimised_geotiffs_are_read_in_place() {
     assert!(e.contains("not a data format"), "{e}");
 }
 
-/// A cloud-optimised GeoTIFF read in place is a raster layer like a file's: its first look is what
-/// its PhotometricInterpretation says (RGB in colour, a palette by its table, grey (MinIsBlack, as
-/// most remote sensing images are) as its first band, but three grey bands as red, green and
-/// blue), every band there for the raster commands and the Symbology pane to combine and stretch.
+/// A cloud-optimised GeoTIFF read in place gets the same default as a local raster. It draws
+/// three or more data bands in RGB, a palette by its table and a single data band in grey.
 #[test]
-fn cog_layers_are_rasters_styled_as_their_photometric_interpretation_says() {
+fn cog_layers_are_rasters_with_the_same_defaults_as_local_files() {
     use rustgis_data::raster::cog::{Example, example_with};
     use rustgis_map::raster::{RasterRenderer, Stretch};
     let e = Example { size: 512, tile: 256, ..Example::default() };
@@ -38717,7 +38804,7 @@ fn cog_layers_are_rasters_styled_as_their_photometric_interpretation_says() {
         ("Pan", Example { bands: 1, ..e }, 1, None),
         ("PanAlpha", Example { bands: 2, alpha: true, ..e }, 2, None),
         ("Grey3", Example { bands: 3, ..e }, 3, Some(rgb.clone())),
-        ("Multispectral", Example { bands: 8, ..e }, 8, None),
+        ("Multispectral", Example { bands: 8, ..e }, 8, Some(rgb.clone())),
         ("Rgb", Example { bands: 3, photometric: 2, ..e }, 3, Some(rgb.clone())),
         ("Rgbn", Example { bands: 4, photometric: 2, ..e }, 4, Some(rgb.clone())),
         ("RgbaNir", Example { bands: 5, photometric: 2, alpha: true, planar: true, ..e }, 5, Some(rgb.clone())),
@@ -39729,7 +39816,7 @@ fn in_place_cog_metadata_losses_are_preserved_and_said_once() {
     for (file, expected) in [
         (clean, Vec::new()),
         (lossy, vec!["384 entries, short of the 768", "1 CLASS_ item(s)"]),
-        (outside, vec!["names or wavelengths for 1 band(s) it doesn't have"]),
+        (outside, vec!["names, RGB channels or wavelengths for 1 band(s) it doesn't have"]),
     ] {
         let (base, _) = serve_ranges(file);
         let mut s = Session::new(Project::default());
@@ -40312,7 +40399,7 @@ fn a_tile_layer_says_its_wavelengths_need_a_window() {
     let mut s = Session::new(Project::default());
     let mark = s.notice_mark();
     s.run("layer.addUrl", &json!({"url": format!("{base}/cube-2020.tif"), "cube": true})).unwrap();
-    let tail = "drawn in place without its band names, class names or wavelengths: a window (\"bbox\") reads them";
+    let tail = "drawn in place without its band names, class names, wavelengths or RGB interpretations: a window (\"bbox\") reads them";
     let said = |s: &Session| s.notices_since(mark).iter().filter(|n| n.text.ends_with(tail)).count();
     assert_eq!(said(&s), 1, "{:?}", s.notices_since(mark));
     // Said as it was added, so not again as the map draws.
@@ -43271,6 +43358,8 @@ fn layer_address_redaction_keeps_a_cogs_look() {
         ("cog:{z}/{x}/{y}@https://h.example/a.tif#dequantize=aef".into(), "cog:{z}/{x}/{y}@https://h.example/a.tif#dequantize=aef".into()),
         ("https://h.example/a.tif#range=0,1000&cube=1".into(), "https://h.example/a.tif#range=0,1000&cube=1".into()),
         ("https://h.example/a.tif#cube=s3cret".into(), "https://h.example/a.tif".into()),
+        ("https://h.example/a.tif#range=0,10&cube=1&scaled=1".into(), "https://h.example/a.tif#range=0,10&cube=1&scaled=1".into()),
+        ("https://h.example/a.tif#scaled=s3cret".into(), "https://h.example/a.tif".into()),
         // A look after another fragment: only the look stays.
         ("https://h.example/a.tif#sig=s3cret#range=0,1000".into(), "https://h.example/a.tif#range=0,1000".into()),
     ];
@@ -49824,10 +49913,12 @@ fn default_raster_style_applies_to_new_rasters() {
     assert_eq!(st.renderer, RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Viridis, invert: false });
     assert_eq!(st.stretch, Stretch::StandardDeviation { n: 2.5 });
     assert_eq!(st.resampling, Resampling::Bilinear);
-    // Colour images keep their colours.
+    // RGB keeps its channels and takes the default stretch and resampling.
     s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": two_class_b64()})).unwrap();
-    assert!(matches!(style(&s).renderer, RasterRenderer::Rgb { .. }), "{:?}", style(&s).renderer);
-    assert_eq!(style(&s).resampling, Resampling::Nearest);
+    let st = style(&s);
+    assert!(matches!(st.renderer, RasterRenderer::Rgb { .. }), "{:?}", st.renderer);
+    assert_eq!(st.stretch, Stretch::StandardDeviation { n: 2.5 });
+    assert_eq!(st.resampling, Resampling::Bilinear);
 
     // From a layer: its ramp, inversion, stretch and resampling.
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64(), "name": "dem2"})).unwrap();
@@ -58685,9 +58776,19 @@ fn a_cog_window_comes_in_as_a_raster() {
     let (two, _) = serve_ranges(example_with(&Example { size: 512, tile: 256, bands: 2, ..Example::default() }));
     let mark = s.notice_mark();
     s.run("layer.addUrl", &json!({"url": format!("{two}/two.tif"), "bbox": [10.0, 45.0, 10.5, 45.5], "name": "Two"})).unwrap();
-    // The project keeps one of them, and says so.
+    // A non-RGB window also saves all its data bands when the COG writer would omit one.
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|n| n == "Two: the project keeps 1 of its 2 bands: 1 band(s) are left out once it is reopened"), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("the COG writer cannot keep every band")), "{said:?}");
+    let mut translated = s.notices_since(mark).iter().filter_map(|n| {
+        n.translated(|key, args| {
+            if key == "the COG writer cannot keep every band of this window" {
+                "kept the extra bands in a strip file".into()
+            } else {
+                args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+            }
+        })
+    });
+    assert!(translated.any(|text| text.contains("kept the extra bands in a strip file")));
     let w2 = raster(&s, "Two");
     assert_eq!((w2.band_count(), w2.value(0, 10, 5), w2.value(1, 10, 5)), (2, Some(15.0), Some(25.0)));
     assert!(!matches!(w2.color, ColorHint::Palette(_)), "{:?}", w2.color);
@@ -58868,7 +58969,7 @@ fn a_cog_window_comes_in_as_a_raster() {
     let w = raster(&s, "Window");
     assert_eq!((w.width, w.value(0, 10, 5)), (256, Some(15.0)));
     let w2 = raster(&s, "Two");
-    assert_eq!((w2.band_count(), w2.value(0, 10, 5)), (1, Some(15.0)));
+    assert_eq!((w2.band_count(), w2.value(0, 10, 5), w2.value(1, 10, 5)), (2, Some(15.0), Some(25.0)));
     let cover = raster(&s, "Cover");
     assert!(matches!(cover.color, ColorHint::Palette(_)));
     assert_eq!(cover.bands[0].class_name(15.0), Some("Pasture"));
@@ -61855,7 +61956,9 @@ fn polygons_burned_onto_a_chosen_grid() {
     assert_eq!((v["width"].as_u64(), v["height"].as_u64(), v["corner"].clone()), (Some(10), Some(10), json!([0.0, 10.0])), "{v}");
     assert_eq!(v["classes"], json!([{"code": 1, "value": "Argissolo"}, {"code": 2, "value": "Latossolo"}]));
     assert_eq!((v["features"].as_u64(), v["skipped"].clone()), (Some(2), json!({"noValue": 1})));
-    assert!(s.notices_since(mark).iter().any(|n| n.text == "soils: features skipped: 1 with no value"), "lossy input is said");
+    let skipped = |n: &&crate::Notice| n.text == "soils: features skipped: 1 with no value";
+    assert!(s.notices_since(mark).iter().filter(skipped).all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature)), "coded");
+    assert!(s.notices_since(mark).iter().any(|n| skipped(&n)), "lossy input is said");
     // 60 cells of the holed square and 36 of the other, 15 of them in both.
     assert_eq!(v["cells"].as_u64(), Some(81));
     let r = out_raster(&s, &v);
@@ -61932,8 +62035,11 @@ fn polygons_burned_onto_a_chosen_grid() {
         r.value(0, p.0.floor() as i64, p.1.floor() as i64)
     };
     assert_eq!((cell(1.5, 1.5), cell(9.0, 9.0), cell(3.8, 3.8)), (Some(2.0), Some(1.0), None), "{on}");
-    // The same crs and cellSize as a projection line up with it, without the template.
+    // The same crs and cellSize as a projection line up with it, without the template; with
+    // nothing skipped, rounded or left out, nothing is said as a loss.
+    let mark = s.notice_mark();
     let same = s.run("raster.rasterize", &json!({"layer": "soils", "crs": 3857, "cellSize": 50_000, "name": "same"})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
     assert_eq!((same["corner"][0].as_f64().unwrap() / 50_000.0).fract(), 0.0, "{same}");
 
     // Written to a file, as bytes with 0 for no-data.
@@ -61965,13 +62071,13 @@ fn polygons_burned_onto_a_chosen_grid() {
     assert!(e.contains("no-data value"), "{e}");
     let mark = s.notice_mark();
     let v = s.run("raster.rasterize", &json!({"layer": "big", "field": "clay", "nodata": -1, "cellSize": 1, "name": "rounded"})).unwrap();
-    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let said: Vec<(String, Option<rustgis_data::loss::LossCode>)> =
+        s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
     assert_eq!((v["features"].as_u64(), v["skipped"].clone()), (Some(1), json!({"noCell": 1})), "{v}");
-    assert!(said.iter().any(|n| n == "big: 2 value(s) of clay rounded to the raster's 32-bit pixels"), "{said:?}");
-    assert!(
-        said.iter().any(|n| n == "big: features skipped: 1 that hold no cell centre (narrower than a cell, or off the grid)"),
-        "{said:?}"
-    );
+    let rounded = "big: 2 value(s) of clay rounded to the raster's 32-bit pixels";
+    assert!(said.iter().any(|(n, code)| n == rounded && *code == Some(rustgis_data::loss::LossCode::ChangedRounded)), "{said:?}");
+    let no_cell = "big: features skipped: 1 that hold no cell centre (narrower than a cell, or off the grid)";
+    assert!(said.iter().any(|(n, code)| n == no_cell && *code == Some(rustgis_data::loss::LossCode::DroppedFeature)), "{said:?}");
     // A template read from its overview: its grid is taken, and said.
     let mut over = Raster::new("over", 20, 20, vec![vec![1.0; 400]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
     over.overview = Some((80, 80));
@@ -63410,6 +63516,19 @@ fn ortho_mosaic_is_made_in_its_images_projected_system() {
     let (r, v, notices) = build(&mut s, "Fields");
     assert_eq!((r.crs, r.width, r.height), (utm, 10, 5), "{v}");
     assert!(v.get("messages").is_none() && notices.is_empty(), "{v} {notices:?}");
+    // Degrees asked for by a definition that names a grid it doesn't apply: said, coded; by the
+    // code, nothing.
+    let wgs84 = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]]"#;
+    let gridded = format!(
+        r#"BOUNDCRS[SOURCECRS[{wgs84}],TARGETCRS[{wgs84}],ABRIDGEDTRANSFORMATION["t",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","conus",ID["EPSG",8656]]]]"#
+    );
+    let coded = |s: &mut Session, crs: &str| {
+        let mark = s.notice_mark();
+        s.run("imagery.workspaceOptions", &json!({"name": "Fields", "crs": crs, "cellSize": 0.0005})).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation)).count()
+    };
+    assert_eq!(coded(&mut s, &gridded), 1);
+    assert_eq!(coded(&mut s, "EPSG:4326"), 0);
     // Degrees asked for: the degree cell size, nothing said.
     s.run("imagery.workspaceOptions", &json!({"name": "Fields", "crs": "EPSG:4326", "cellSize": 0.0005})).unwrap();
     let (r, v, notices) = build(&mut s, "Fields");
@@ -64595,6 +64714,29 @@ fn radius_commands_report_invalid_latitudes_and_missing_coordinates() {
             );
         }
     }
+}
+
+/// Cancel during the Neighborhood Explorer's search stops it before it selects from the empty report
+/// a cancelled search gives: the selection it would have replaced stays (#3241).
+#[test]
+fn neighborhood_cancelled_in_its_search_leaves_the_selection() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let mut s = Session::new(Project::default());
+    let mut data = Dataset::new("Input", GeometryType::Point, vec![]);
+    for x in 0..4 {
+        data.push(Some(Geometry::Point(Coord::new(f64::from(x) * 0.001, 0.0))), vec![]);
+    }
+    let id = s.map_mut().add_dataset(data);
+    s.run("select.rows", &json!({"layer": id, "rows": [3]})).unwrap();
+    let control = rustgis_analysis::control::Control::cancelled_once_started();
+    let p = json!({"lon": 0, "lat": 0, "radius": 10_000, "select": true});
+    let res = rustgis_analysis::run_under("Neighborhood Explorer", &control, || s.run("analysis.neighborhood", &p));
+    assert!(res.as_ref().is_err_and(|e| e.contains("cancelled")), "{res:?}");
+    assert!(control.looked() > 0);
+    assert_eq!(s.map().layer(id).unwrap().selection, [3], "a cancelled search replaced the selection");
+    // Not cancelled, it selects what it found.
+    s.run("analysis.neighborhood", &p).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().selection, [0, 1, 2, 3]);
 }
 
 #[test]
@@ -72064,4 +72206,407 @@ fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
         r["notes"].as_array().unwrap().iter().any(|n| n["layer"] == layer && n["text"].as_str().unwrap().contains("order-by"))
     };
     assert!(!ordered("houses") && !ordered("dem") && !ordered("tiles"), "raised, RustGIS paints by depth: {r}");
+}
+#[test]
+fn multiband_rasters_choose_an_rgb_default_when_added() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, RgbChannel, geotiff};
+    use rustgis_map::raster::{RasterRenderer, Stretch};
+
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.0, pixel_width: 0.01, pixel_height: -0.01 };
+    let tiff = |count, color, names: &[&str], waves: &[f64], interpretations: &[RgbChannel]| {
+        let pixels = (0..count).map(|b| (0..16).map(|i| (b * 100 + i) as f32).collect()).collect();
+        let mut r = Raster::new("scene", 4, 4, pixels, gt, Crs::LonLat, None, color, "UInt16").unwrap();
+        for (b, name) in r.bands.iter_mut().zip(names) {
+            b.name = (*name).into();
+        }
+        for (b, nm) in r.bands.iter_mut().zip(waves) {
+            b.wavelength = Some(*nm);
+        }
+        for (b, colour) in r.bands.iter_mut().zip(interpretations) {
+            b.rgb_channel = Some(*colour);
+        }
+        base64::engine::general_purpose::STANDARD.encode(geotiff::write_all(&r).unwrap())
+    };
+    let mut s = Session::new(Project::default());
+    let rgb = |red, green, blue| RasterRenderer::Rgb { red, green, blue };
+    for (name, data, expected, assumed) in [
+        ("Named", tiff(4, ColorHint::Gray, &["NIR", " blue ", "RED", "Green"], &[], &[]), rgb(2, 3, 1), false),
+        ("Wavelengths", tiff(5, ColorHint::Gray, &[], &[840.0, 470.0, 665.0, 554.0, 442.0], &[]), rgb(2, 3, 4), false),
+        (
+            "Interpretations",
+            tiff(4, ColorHint::Gray, &["B1", "B2", "B3"], &[], &[RgbChannel::Green, RgbChannel::Blue, RgbChannel::Red]),
+            rgb(2, 0, 1),
+            false,
+        ),
+        ("UnlabelledThree", tiff(3, ColorHint::Gray, &[], &[], &[]), rgb(0, 1, 2), false),
+        ("PhotometricRgb", tiff(4, ColorHint::Rgb { alpha: false }, &[], &[], &[]), rgb(0, 1, 2), false),
+        ("Unlabelled", tiff(4, ColorHint::Gray, &[], &[], &[]), rgb(0, 1, 2), true),
+        ("Numbered", tiff(4, ColorHint::Gray, &["B1", "B2", "B3", "B4"], &[], &[]), rgb(0, 1, 2), true),
+    ] {
+        let mark = s.notice_mark();
+        let result = s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": data, "name": name})).unwrap();
+        let style = &s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().style;
+        assert_eq!(style.renderer, expected, "{name}");
+        let RasterRenderer::Rgb { red, green, blue } = expected else { panic!("expected RGB for {name}") };
+        assert_eq!(result["rgb"], json!([red + 1, green + 1, blue + 1]), "{name}");
+        assert_eq!(style.stretch, Stretch::default(), "{name}");
+        let assumed_notes: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::AssumedBandColours)).collect();
+        if assumed {
+            assert_eq!(assumed_notes.len(), 1, "{name}");
+            assert!(assumed_notes[0].text.starts_with("1 raster layer(s)"));
+            assert_eq!(assumed_notes[0].loss(), Some(LossCode::AssumedBandColours));
+            assert!(!assumed_notes[0].error);
+        } else {
+            assert!(assumed_notes.is_empty(), "{name}: {assumed_notes:?}");
+        }
+    }
+    let alpha = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {
+        size: 64,
+        tile: 16,
+        bands: 4,
+        alpha: true,
+        ..Default::default()
+    });
+    let alpha = base64::engine::general_purpose::STANDARD.encode(alpha);
+    let mark = s.notice_mark();
+    let result = s.run("layer.addDataBytes", &json!({"fileName": "Alpha.tif", "data": alpha})).unwrap();
+    assert_eq!(result["rgb"], json!([1, 3, 4]), "the fallback skips band 2 alpha");
+    assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::AssumedBandColours)));
+    let mark = s.notice_mark();
+    let mut interpretations = Vec::new();
+    for (cmd, params) in [
+        (
+            "raster.process",
+            json!({"layer": "Interpretations", "operation": "clip", "extent": [10.0, 44.97, 10.03, 45.0], "name": "Clipped"}),
+        ),
+        ("raster.project", json!({"layer": "Interpretations", "crs": 4326, "name": "Projected"})),
+        ("raster.process", json!({"layer": "Interpretations", "operation": "resample", "factor": 2, "name": "Resampled"})),
+    ] {
+        s.run(cmd, &params).unwrap();
+        let layer = s.map().layer_by_name(params["name"].as_str().unwrap()).unwrap().raster.as_ref().unwrap();
+        assert!(matches!(layer.style.renderer, RasterRenderer::Stretch { band: 0, .. }), "{cmd}");
+        let data = layer.data.as_ref().unwrap();
+        interpretations.push(data.bands.iter().map(|b| b.rgb_channel).collect::<Vec<_>>());
+    }
+    let expected = vec![Some(RgbChannel::Green), Some(RgbChannel::Blue), Some(RgbChannel::Red), None];
+    assert_eq!(
+        interpretations,
+        [expected.clone(), expected.clone(), expected],
+        "clip, projection and resample must preserve RGB interpretations"
+    );
+    let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false };
+    s.run("layer.addDataBytes", &json!({"fileName": "Single.tif", "data": tiff(1, ColorHint::Gray, &[], &[], &[])})).unwrap();
+    assert_eq!(s.map().layer_by_name("Single").unwrap().raster.as_ref().unwrap().style.renderer, grey(0));
+    let palette = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {
+        size: 64,
+        tile: 16,
+        classes: true,
+        ..Default::default()
+    });
+    let palette = base64::engine::general_purpose::STANDARD.encode(palette);
+    s.run("layer.addDataBytes", &json!({"fileName": "Palette.tif", "data": palette})).unwrap();
+    assert_eq!(s.map().layer_by_name("Palette").unwrap().raster.as_ref().unwrap().style.renderer, RasterRenderer::Colormap);
+    let qml = r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="4"/></pipe></qgis>"#;
+    let result = s
+        .run(
+            "layer.addDataBytes",
+            &json!({
+                "fileName": "Styled.tif",
+                "data": tiff(4, ColorHint::Gray, &[], &[], &[]),
+                "qgisStyleText": qml
+            }),
+        )
+        .unwrap();
+    assert_eq!(result.get("rgb"), Some(&Value::Null));
+    let styled = &s.map().layer_by_name("Styled").unwrap().raster.as_ref().unwrap().style;
+    assert!(matches!(styled.renderer, RasterRenderer::Stretch { band: 3, .. }));
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::AssumedBandColours)));
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text": text})).unwrap();
+    assert_eq!(&reopened.map().layer_by_name("Styled").unwrap().raster.as_ref().unwrap().style, styled);
+    assert!(reopened.notices.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::AssumedBandColours)));
+}
+
+#[test]
+fn multiband_rasters_use_pam_colours_on_local_add() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::RasterRenderer;
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-rgb-sidecar-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("Sidecar.tif");
+    std::fs::write(&path, example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() })).unwrap();
+    std::fs::write(
+        dir.0.join("Sidecar.tif.aux.xml"),
+        r#"<PAMDataset>
+        <PAMRasterBand band="1"><Description>B1</Description><ColorInterp>Blue</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="3"><Description>red</Description></PAMRasterBand>
+        <PAMRasterBand band="4"><Description>Green</Description></PAMRasterBand>
+    </PAMDataset>"#,
+    )
+    .unwrap();
+    let mut s = Session::new(Project::default());
+    let result = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(result["rgb"], json!([3, 4, 1]));
+    let raster = s.map().layer_by_name("Sidecar").unwrap().raster.as_ref().unwrap();
+    assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 2, green: 3, blue: 0 });
+    assert_eq!(raster.data.as_ref().unwrap().bands[0].name, "B1");
+    assert!(
+        s.notices.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::AssumedBandColours) && !n.text.contains("ColorInterp"))
+    );
+}
+
+#[test]
+fn multiband_rasters_choose_and_report_rgb_when_the_overview_lands() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::RasterRenderer;
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "name": "Cloud"})).unwrap();
+    draw_until(&mut s, |s| s.map().layer_by_name("Cloud").unwrap().raster.as_ref().unwrap().data.is_some());
+    let raster = s.map().layer_by_name("Cloud").unwrap().raster.as_ref().unwrap();
+    assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+    s.notice_landed_rasters();
+    let notes: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].loss(), Some(LossCode::AssumedBandColours));
+}
+
+#[test]
+fn multiband_rasters_keep_an_explicit_address_mapping() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::RasterRenderer;
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 3, wavelengths: true, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif#bands=1,2,3"), "name": "Explicit"})).unwrap();
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "name": "Automatic"})).unwrap();
+    let renderer = |name| s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().style.renderer.clone();
+    assert_eq!(renderer("Explicit"), RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+    assert_eq!(renderer("Automatic"), RasterRenderer::Rgb { red: 2, green: 1, blue: 0 });
+}
+
+#[test]
+fn multiband_rasters_use_custom_rgb_defaults() {
+    use base64::Engine;
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::{RasterRenderer, Stretch};
+    let bytes = example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() });
+    let mut s = Session::new(Project::default());
+    s.run("raster.setDefaultStyle", &json!({"stretch":"minmax", "resampling":"bilinear"})).unwrap();
+    let expected = (Stretch::MinMax, rustgis_map::raster::Resampling::Bilinear);
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    s.run("layer.addDataBytes", &json!({"fileName":"Local.tif", "data":data})).unwrap();
+    let style = |s: &Session, name| s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().style.clone();
+    let local = style(&s, "Local");
+    assert!(matches!(local.renderer, RasterRenderer::Rgb { .. }));
+    assert_eq!((local.stretch, local.resampling), expected, "RGB selection respects the user's defaults");
+
+    let (base, _) = serve_ranges(bytes);
+    s.in_place_wait = false;
+    let added = s.run("layer.addUrl", &json!({"url":format!("{base}/scene.tif"), "name":"Pending"})).unwrap();
+    assert_eq!(added["reading"], true);
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    let pending = style(&reopened, "Pending");
+    assert!(matches!(pending.renderer, RasterRenderer::Rgb { .. }));
+    assert_eq!((pending.stretch, pending.resampling), expected, "the pending RGB default survives reopening");
+}
+
+#[test]
+fn cog_window_saves_and_reopens_all_rgb_bands() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    use rustgis_map::RasterRenderer;
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.125, pixel_height: -0.125 };
+    let bands = [10.25, 20.5, 30.75, 40.0].map(|v| vec![v; 64]).to_vec();
+    let raster = Raster::new("scene", 8, 8, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let (base, _) = serve_ranges(geotiff::write_all(&raster).unwrap());
+    let mut s = Session::new(Project::default());
+    let added = s.run("layer.addUrl", &json!({"url":format!("{base}/scene.tif"), "bbox":[10.0,45.5,10.5,46.0], "name":"Window"})).unwrap();
+    assert_eq!(added["rgb"], json!([1, 2, 3]));
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    let layer = reopened.map().layer_by_name("Window").unwrap().raster.as_ref().unwrap();
+    let read = layer.data.as_ref().unwrap();
+    assert_eq!(read.band_count(), 4, "the saved RGB window contains all the samples");
+    assert_eq!(layer.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+    assert_eq!((0..4).map(|b| read.value(b, 0, 0)).collect::<Vec<_>>(), [Some(10.25), Some(20.5), Some(30.75), Some(40.0)]);
+}
+
+#[test]
+fn pending_single_band_cog_uses_session_defaults() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::{Ramp, RasterRenderer, Resampling, Stretch};
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    s.run("raster.setDefaultStyle", &json!({"stretch":"minmax", "resampling":"bilinear", "ramp":"Viridis", "invert":true})).unwrap();
+    let added = s.run("layer.addUrl", &json!({"url":format!("{base}/scene.tif"), "name":"Pending DEM"})).unwrap();
+    assert_eq!(added["reading"], true);
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text":serde_json::to_string(&s.project).unwrap()})).unwrap();
+    let style = &reopened.map().layer_by_name("Pending DEM").unwrap().raster.as_ref().unwrap().style;
+    assert_eq!((style.stretch, style.resampling), (Stretch::MinMax, Resampling::Bilinear), "single-band COG retains session defaults");
+    assert_eq!(style.renderer, RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: true });
+}
+
+#[test]
+fn multiband_rasters_keep_pending_rgb_on_reopen() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::cog::{Example, example_with};
+    use rustgis_map::raster::RasterRenderer;
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    let added = s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "name": "Pending"})).unwrap();
+    assert_eq!(added["reading"], true);
+    assert_eq!(added.get("rgb"), Some(&Value::Null));
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text": text})).unwrap();
+    let raster = reopened.map().layer_by_name("Pending").unwrap().raster.as_ref().unwrap();
+    assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, "pending RGB must survive reopening");
+    let notes: Vec<_> = reopened.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).collect();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].text.starts_with("1 raster layer(s)"));
+
+    let saved = serde_json::to_string(&reopened.project).unwrap();
+    let mut restored = Session::new(Project::default());
+    restored.run("project.openText", &json!({"text": saved})).unwrap();
+    let raster = restored.map().layer_by_name("Pending").unwrap().raster.as_ref().unwrap();
+    assert_eq!(raster.style.renderer, RasterRenderer::Rgb { red: 0, green: 1, blue: 2 });
+    assert!(restored.notices.iter().all(|n| n.loss() != Some(LossCode::AssumedBandColours)));
+}
+
+#[test]
+fn multiband_rasters_report_partial_three_band_mapping() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.0, pixel_width: 0.01, pixel_height: -0.01 };
+    let mut raster = Raster::new("partial", 2, 2, vec![vec![12.0; 4]; 3], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    raster.bands[0].name = "Blue".into();
+    let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write_all(&raster).unwrap());
+    let mut s = Session::new(Project::default());
+    let result = s.run("layer.addDataBytes", &json!({"fileName": "partial.tif", "data": data})).unwrap();
+    assert_eq!(result["rgb"], json!([2, 3, 1]));
+    assert_eq!(
+        s.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).count(),
+        1,
+        "a partial three-band mapping is assumed",
+    );
+}
+
+#[test]
+fn multiband_rasters_count_assumptions_once_per_pass() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::cog::{Example, example_with};
+    let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 4, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = false;
+    for name in ["First", "Second"] {
+        s.run("layer.addUrl", &json!({"url": format!("{base}/{name}.tif"), "name": name})).unwrap();
+    }
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.openText", &json!({"text": text})).unwrap();
+    reopened.notice_landed_rasters();
+    let notes: Vec<_> = reopened.notices.iter().filter(|n| n.loss() == Some(LossCode::AssumedBandColours)).collect();
+    assert_eq!(notes.len(), 1, "one RGB assumption notice for both layers");
+    assert!(notes[0].text.contains("2 raster layer(s)"));
+    assert!(notes[0].translated(|template, _| template.into()).is_some_and(|text| text.contains("{n}")));
+}
+
+#[test]
+fn classified_multiband_file_keeps_unique_values() {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    use rustgis_map::raster::RasterRenderer;
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let raster = Raster::new("classes", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]; 4], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write_all(&raster).unwrap());
+    let mut s = Session::new(Project::default());
+    let result = s.run("layer.addDataBytes", &json!({"fileName":"classes.tif", "data":data})).unwrap();
+    let layer = s.map().layer_by_name("classes").unwrap().raster.as_ref().unwrap();
+    assert!(matches!(layer.style.renderer, RasterRenderer::UniqueValues { band: 0, .. }), "classified TIFF keeps its categories");
+    assert!(result["rgb"].is_null());
+    assert!(s.notices.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::AssumedBandColours)));
+}
+
+#[test]
+fn cog_tile_band_metadata_losses_are_counted() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    for wavelengths in [false, true] {
+        let (base, _) = serve_ranges(example_with(&Example { size: 64, tile: 16, bands: 3, wavelengths, ..Example::default() }));
+        let mut s = Session::new(Project::default());
+        for name in ["Cube A", "Cube B"] {
+            s.run("layer.addUrl", &json!({"url":format!("{base}/{}.tif", name.replace(' ', "-")), "name":name, "cube":true})).unwrap();
+        }
+        // Revisit two known headers in one pass without waiting on the network.
+        s.map_mut().tiles.iter_mut().for_each(|tile| tile.headers_said.clear());
+        let mark = s.notice_mark();
+        s.notice_landed_rasters();
+        let notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("drawn in place without its band names")).collect();
+        assert_eq!(notes.len(), usize::from(wavelengths), "one metadata notice for both tile layers");
+        if wavelengths {
+            assert!(notes[0].text.starts_with("2 rasters") && notes[0].text.contains("Cube A") && notes[0].text.contains("Cube B"));
+            assert_eq!(notes[0].loss().map(|code| code.spec().id), Some("dropped.tile-band-metadata"));
+        }
+    }
+}
+
+#[test]
+fn mosaics_keep_agreed_rgb_interpretations_and_report_differences() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, RgbChannel, geotiff};
+    use rustgis_map::raster::RasterLayer;
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let mut s = Session::new(Project::default());
+    for (name, channel) in [("First", Some(RgbChannel::Blue)), ("Matching", Some(RgbChannel::Blue)), ("Unlabelled", None)] {
+        let mut r = Raster::new(name, 2, 2, vec![vec![40.0; 4]; 3], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.bands[0].rgb_channel = channel;
+        let bytes = geotiff::write_all(&r).unwrap();
+        s.map_mut().add_raster(name, RasterLayer::from_bytes(r, format!("{name}.tif"), bytes));
+    }
+    for (other, expected) in [("Matching", Some(RgbChannel::Blue)), ("Unlabelled", None)] {
+        s.run("imagery.workspace", &json!({"name":other, "kind":"ortho", "images":["First",other], "cellSize":1})).unwrap();
+        for (command, params) in [
+            ("imagery.mosaic", json!({"name":other})),
+            ("raster.mosaic", json!({"inputs":["First",other], "name":format!("{other} tiles")})),
+        ] {
+            let mark = s.notice_mark();
+            let result = s.run(command, &params).unwrap();
+            let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
+            let r = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+            assert_eq!(r.bands[0].rgb_channel, expected, "{command} must keep only agreed RGB interpretations");
+            let losses: Vec<_> = s
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("RGB interpretation"))
+                .collect();
+            assert_eq!(losses.len(), usize::from(expected.is_none()), "{command}");
+            if let [loss] = losses.as_slice() {
+                let translated = loss
+                    .translated(|key, args| {
+                        if args.contains(&("count", "1")) {
+                            "one RGB role omitted".into()
+                        } else {
+                            args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+                        }
+                    })
+                    .unwrap();
+                assert!(translated.ends_with("one RGB role omitted"), "{command}: {translated}");
+            }
+        }
+    }
 }

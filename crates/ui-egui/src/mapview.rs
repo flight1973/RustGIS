@@ -1016,7 +1016,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         crate::modeldesigner::show(app, ui);
         return;
     }
-    if app.session.active_layout.is_some() {
+    // A layout in a window of its own leaves the view to the map.
+    if app.session.active_layout.is_some() && !crate::layoutview::detached(app) {
         crate::layoutview::show(app, ui);
         return;
     }
@@ -3330,41 +3331,55 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // Arrow keys pan; Shift+Left and Shift+Right turn the map, Shift+Up and Shift+Down tilt it
     // (as in MapLibre). With Alt or Mod held the arrows are shortcuts (Alt+Shift+arrows move the
     // active layer in the Layers pane's outline, #836), not map moves. With the attribute table
-    // in use they move its current cell, and the map stays: held keys are read here, so the
-    // table taking the key presses wouldn't stop them.
-    if !ui.ctx().egui_wants_keyboard_input() && crate::inuse::pane(app) != crate::inuse::Pane::Table {
+    // in use they move its current cell, and with a layout's window in use (in the browser) its
+    // element, and the map stays: held keys are read here, so the table or the layout taking the
+    // key presses wouldn't stop them. Each arrow is the pane's it went down in, as it is held.
+    let now = crate::inuse::pane(app);
+    let map_owns = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown]
+        .map(|key| !matches!(crate::inuse::held_in(app, key).unwrap_or(now), crate::inuse::Pane::Table | crate::inuse::Pane::Layout));
+    if !ui.ctx().egui_wants_keyboard_input() && map_owns.contains(&true) {
         let (mut dx, mut dy, mut turn, mut tilt) = (0.0, 0.0, 0.0, 0.0);
         ui.input(|i| {
+            // An arrow held down that is the map's.
+            let down = |key: egui::Key| {
+                let n = match key {
+                    egui::Key::ArrowLeft => 0,
+                    egui::Key::ArrowRight => 1,
+                    egui::Key::ArrowUp => 2,
+                    _ => 3,
+                };
+                i.key_down(key) && map_owns.get(n).copied().unwrap_or(false)
+            };
             if i.modifiers.alt || i.modifiers.command {
                 return;
             }
             // Ninety degrees a second, whatever the frame rate.
             let step = (f64::from(i.stable_dt) * 90.0).clamp(0.0, 15.0);
             if i.modifiers.shift && !planar_navigation {
-                if i.key_down(egui::Key::ArrowLeft) {
+                if down(egui::Key::ArrowLeft) {
                     turn -= step;
                 }
-                if i.key_down(egui::Key::ArrowRight) {
+                if down(egui::Key::ArrowRight) {
                     turn += step;
                 }
-                if i.key_down(egui::Key::ArrowUp) {
+                if down(egui::Key::ArrowUp) {
                     tilt += step / 2.0;
                 }
-                if i.key_down(egui::Key::ArrowDown) {
+                if down(egui::Key::ArrowDown) {
                     tilt -= step / 2.0;
                 }
                 return;
             }
-            if i.key_down(egui::Key::ArrowLeft) {
+            if down(egui::Key::ArrowLeft) {
                 dx += 12.0;
             }
-            if i.key_down(egui::Key::ArrowRight) {
+            if down(egui::Key::ArrowRight) {
                 dx -= 12.0;
             }
-            if i.key_down(egui::Key::ArrowUp) {
+            if down(egui::Key::ArrowUp) {
                 dy += 12.0;
             }
-            if i.key_down(egui::Key::ArrowDown) {
+            if down(egui::Key::ArrowDown) {
                 dy -= 12.0;
             }
         });
@@ -5214,7 +5229,9 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let room = (r.width() - 6.0 - 4.0 - NEW_TAB_W - 4.0).max(60.0);
     let p = &app.session.project;
     let model = model_tab_name(app);
-    let in_view = if app.mb.shown() { (2, 0) } else { app.session.active_layout.map_or((0, p.active_map), |i| (1, i)) };
+    // A layout in a window of its own isn't in view: the active map's tab is.
+    let layout = app.session.active_layout.filter(|_| !crate::layoutview::detached(app));
+    let in_view = if app.mb.shown() { (2, 0) } else { layout.map_or((0, p.active_map), |i| (1, i)) };
     // Where the tab in view starts in the row, and how wide it is: it moves when a tab before it
     // changes width, even when the row's total width doesn't (two names swapped across it).
     let tabs = p.maps.iter().enumerate().map(|(i, m)| ((0, i), &m.name));
@@ -5262,7 +5279,9 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// view scrolls into sight while `follow` says so. The map or layout whose close button was clicked, to confirm.
 fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, most: f32) -> Option<Deletion> {
     let names: Vec<String> = app.session.project.maps.iter().map(|m| m.name.clone()).collect();
-    let active = if app.session.active_layout.is_some() || app.mb.shown() { usize::MAX } else { app.session.project.active_map };
+    // The map's tab is the one in view while the layout is in a window of its own.
+    let layout_here = app.session.active_layout.is_some() && !crate::layoutview::detached(app);
+    let active = if layout_here || app.mb.shown() { usize::MAX } else { app.session.project.active_map };
     // A tab's close button asks to delete its map or layout.
     let mut close: Option<Deletion> = None;
     let mut map_tabs = Vec::with_capacity(names.len());
@@ -5298,7 +5317,10 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, mos
         }
         if resp.clicked() && !is {
             app.mb.active = false;
-            let _ = app.run("layout.close", Value::Null);
+            // A layout in its window stays open beside the map.
+            if layout_here {
+                let _ = app.run("layout.close", Value::Null);
+            }
             let _ = app.run("map.activate", json!({"name": n}));
             app.map.popup = None;
         }
@@ -5317,7 +5339,8 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, mos
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, n));
         let dragging = drag_tab(ui, &resp, true, n);
         layout_tabs.push(tr);
-        let is = app.session.active_layout == Some(i) && !app.mb.shown();
+        // In its window, the layout's tab brings the window forward when clicked.
+        let is = app.session.active_layout == Some(i) && !app.mb.shown() && layout_here;
         if is && follow {
             crate::ribbon::scroll_tab_into_view(ui, tr);
         }
@@ -7899,6 +7922,71 @@ mod tests {
         h.state_mut().ui.measurement_imperial = true;
         h.step();
         assert_eq!(crate::measure_units::parse_distance(&h.state().map.radius_text, true).unwrap(), Some(1000.0));
+    }
+
+    /// Steps frames until the read queue is idle, for a search that lands on the frame after its thread ends.
+    fn radius_search_settles(h: &mut egui_kittest::Harness<'_, RustGisApp>) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        h.step();
+        while crate::readjob::under_way(h.state()).is_some() {
+            assert!(std::time::Instant::now() < end, "the radius search never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the worker's completion is delivered by a real frame
+            h.step();
+        }
+    }
+
+    /// Select by Radius searches off the frame (#3241): by the drag and by the typed centre, Cancel keeps
+    /// the selection, a layer changed meanwhile refuses the result, and otherwise it lands.
+    #[test]
+    fn radius_selection_runs_off_the_frame_and_cancel_keeps_the_selection() {
+        for typed in [false, true] {
+            for outcome in ["land", "cancel", "stale"] {
+                let mut h = selection_harness();
+                h.state_mut().reads_off_frame = true;
+                h.state_mut().run("select.rows", json!({"layer": "Points", "rows": [3]})).unwrap();
+                h.state_mut().run("tool.set", json!({"tool": "selectRadius"})).unwrap();
+                let mark = h.state().session.notice_mark();
+                let label = format!("{typed} {outcome}");
+                if typed {
+                    h.state_mut().map.radius_text = "100 km".into();
+                    selection_click(&mut h, [0.5, 0.5]);
+                } else {
+                    let center = selection_screen(&h, [0.5, 0.5]);
+                    selection_pointer(&mut h, center, Some(true), egui::Modifiers::NONE);
+                    let end = selection_screen(&h, [1.5, 0.5]);
+                    selection_pointer(&mut h, end, None, egui::Modifiers::NONE);
+                    selection_pointer(&mut h, end, Some(false), egui::Modifiers::NONE);
+                }
+                // The search is under way, not done on the frame that asked for it.
+                assert!(crate::readjob::showing(h.state()), "{label}: no read under way");
+                assert_eq!(selection_rows(&h), vec![3], "{label}: selected on the frame");
+                let mut kept = vec![3];
+                match outcome {
+                    "cancel" => h.state().reads.cancel_for_tests(),
+                    "stale" => {
+                        let point = json!({"type": "Point", "coordinates": [0.5, 0.5]});
+                        h.state_mut().run("edit.addFeature", json!({"layer": "Points", "geometry": point})).unwrap();
+                        // The new feature is the selection now: the refused result leaves it.
+                        kept = selection_rows(&h);
+                    }
+                    _ => {}
+                }
+                radius_search_settles(&mut h);
+                let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+                let has = |text: &str| said.iter().any(|n| n.contains(text));
+                match outcome {
+                    "land" => assert_eq!(selection_rows(&h), vec![0], "{label}: {said:?}"),
+                    "cancel" => {
+                        assert_eq!(selection_rows(&h), kept, "{label}");
+                        assert!(has("Select by Radius was cancelled"), "{label}: {said:?}");
+                    }
+                    _ => {
+                        assert_eq!(selection_rows(&h), kept, "{label}");
+                        assert!(has("changed while Select by Radius searched"), "{label}: {said:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

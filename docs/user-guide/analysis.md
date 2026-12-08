@@ -15,7 +15,12 @@ distance and retained geographic prefilter; its outline and readout are approxim
 features near the outline may be excluded. The radius outline must stay between 85.05°S and
 85.05°N; a radius crossing that limit is refused. A feature reaching beyond 85.05°, where Web
 Mercator stops, is measured on the ground instead, so it may be selected outside the outline or
-left out inside it. The main Select button remains click/rectangle selection.
+left out inside it. On the desktop, Select by Radius measures the features on a thread of its own,
+with progress and **Cancel** in the status bar; Cancel leaves the selection as it was. A result is
+dropped, with a notice, if the project, the map or a searched layer's rows, query or display filters
+changed while it ran (zooming does not drop it, unless the zoom changes which layers or filters apply); Shift and Ctrl/Cmd apply to the selection as it is
+when the result lands. The browser searches in one step. The main Select button remains
+click/rectangle selection.
 All selection tools take only features that are drawn, in selectable layers: a definition query or
 a display filter hiding a feature keeps it out, and a click picks the feature drawn on top among the
 selectable layers. **Select By Attributes** takes a SQL clause and checks it as you type and shows how many rows
@@ -54,7 +59,7 @@ fills the window rather than a strip under the map, with the same layer or table
 current cell and selected rows. It is the same table, not a copy: a row selected in it is selected
 on the map at once, and the other way round. **Attach**, or closing the window, puts it back under
 the map, and `ui.table.window` does either (`{"detached": true}` or `{"detached": false}`; the other
-of the two without it). Closing the table (**×**) closes its window too, and the next table opened
+of the two without it; with no table open, it only puts the window back). Closing the table (**×**) closes its window too, and the next table opened
 (++ctrl+t++) opens in a window again until it is attached. In the desktop window the shortcuts with
 Ctrl (⌘) work as in the app, acting on the table (++ctrl+a++ selects all its rows), the arrow keys
 and Enter move and open the current cell, and other keys stay in the window. A modal dialog, a
@@ -695,7 +700,8 @@ same for its chosen rows. Spatial Join's Largest overlap refuses affected select
 join features before writing output. Ordinary polar caps and whole-world rectangles remain
 measurable. Measure Area explains the ambiguity and still shows the perimeter.
 Spatial Join's **Largest overlap** ranks overlaps by their area or length on the same ellipsoid.
-The same WGS 84 measure backs the attribute table's **Calculate Geometry** (`edit.calculateGeometry`), the
+The same WGS 84 measure backs the attribute table's **Calculate Geometry** (`edit.calculateGeometry`,
+unless it is given a projected `epsg`, where it is planar and differs: see [Editing](editing.md)), the
 [expressions](expressions.md#values)' `$area`, `$perimeter` and `$length`, the map's
 **Measure** tools on the Earth, and every network tool's edge and route lengths, so all of these
 read the same number for the same geometry, with one exception. A polygon ring with a full-turn
@@ -2292,8 +2298,10 @@ commands described here aren't on the tab or part of the extension, and run whet
     more than three bands (for example RGBI, whose fourth band is data). Other unlabelled
     whole-number data uses 0. A three-band RGB image without alpha or no-data gains an alpha
     band for its outside cells.
-  - Datums are shifted as everywhere in RustGIS, through each system's transformation to WGS 84
-    (a Helmert step for SAD69 or Córrego Alegre, a few metres from the IBGE's grid shifts).
+  - Datums are shifted through each system's transformation to WGS 84 (a Helmert step for SAD69
+    or Córrego Alegre, a few metres from the IBGE's grid shifts), not the transformation for the
+    pair that drawing and tools in a projected system use ([Coordinate Systems and
+    Accuracy](coordinates.md#transformations-between-systems)).
   - The result has to fit in memory (120 million values, cells times bands, or more on a computer
     with more memory; 32 million in the web app): a grid past that is refused, naming the limit. A raster read from its overview is
     projected at that resolution, and the result says so.

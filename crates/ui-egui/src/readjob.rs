@@ -409,7 +409,7 @@ fn not_run_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
     }
     not_run(app, asked.then.clone(), why.clone());
     if let Some(relay) = &asked.relay {
-        relay.begin_archive_landing(&app.session);
+        relay.begin_archive_landing(&mut app.session);
         finish_relay(app, relay, Err(why));
     }
 }
@@ -469,6 +469,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "table.statistics") => tl_raw!("Column Statistics"),
         (true, "data.similar") => tl_raw!("Find Similar"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "select.byRadius") => tl_raw!("Select by Radius"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),
@@ -638,18 +639,34 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
 /// own, with Cancel, for the web addresses its layers name. When it is done, [`land`] opens their
 /// logins here and starts the import itself, which takes the project as parsed ([`scanned`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn scan(app: &mut RustGisApp, asked: Asked, p: Value) -> Result<Value, String> {
+fn scan(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, String> {
     let name = called(asked.command, "");
     let control = Control::stoppable();
     let (ctl, slot) = (control.clone(), crate::Slot::default());
     let out = slot.clone();
-    let params = p;
-    let log_inputs = app.session.log.on();
+    // The file the command will read (#3390): a relative path is beside the saved project, else
+    // in the working folder, made full so a save during the scan doesn't move it. The read keeps
+    // it, so the scan is used by the read it was made for.
+    let resolved = match app.session.command_paths(asked.command, &p) {
+        std::borrow::Cow::Owned(resolved) => Some(resolved),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    let mut params = resolved.unwrap_or(p);
+    for key in ["path", "dir"] {
+        if let Some(text) = params.get(key).and_then(Value::as_str) {
+            let full = rustgis_engine::cmd::given_paths::from_working_folder(text);
+            if full != text {
+                params[key] = Value::String(full);
+            }
+        }
+    }
+    asked.params = params.clone();
+    let capture_inputs = app.session.capture_project_inputs();
     let diagnostics = app.session.diagnostics.capture();
     let spawn = || {
         std::thread::Builder::new().name(name.into()).spawn(move || {
             let _diagnostics = diagnostics.enter();
-            let scanned = reads::scan_import(&params, &ctl, log_inputs);
+            let scanned = reads::scan_import(&params, &ctl, capture_inputs);
             *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scanned);
         })
     };
@@ -723,7 +740,7 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
         }
     };
     if let Some(relay) = &asked.relay {
-        relay.begin_archive_landing(&app.session);
+        relay.begin_archive_landing(&mut app.session);
     }
     let before = app.session.sources.changes();
     let r = app.run_read(asked.command, p, read);
@@ -891,7 +908,7 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
 fn abandon_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
     not_run(app, asked.then.clone(), why.clone());
     if let Some(relay) = &asked.relay {
-        relay.begin_archive_landing(&app.session);
+        relay.begin_archive_landing(&mut app.session);
         relay.abandon_archive_read(&mut app.session, why);
     }
 }

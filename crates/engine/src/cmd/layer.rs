@@ -27,7 +27,7 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.addData", "Add Data", "Home › Add", add_data).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .read_ahead("Add Data", false, |_, p, _| Ok(with_style_beside_ahead(p, add_data_ahead(p)).into()))
-            .params(r#"{"path": string, "name"?: "string; for a PDF opened as its layers, the group's (its layers keep the PDF's names)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT) for Shapefile coordinates (overrides .prj), LAS or LAZ coordinates (overrides the file's CRS), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools); a dated series, a data cube's file and embeddings keep their stored values, and say so"}"#),
+            .params(r#"{"path": string, "name"?: "string; for a PDF opened as its layers, the group's (its layers keep the PDF's names)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT) for Shapefile coordinates (overrides .prj), LAS or LAZ coordinates (overrides the file's CRS), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs"}"#),
         C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
@@ -59,10 +59,10 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Load All Features", false, prepare_load_all)
             .params(r#"{"layer"?: name|id}"#),
         C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[west, south, east, north] in degrees | "view": a cloud-optimised GeoTIFF's window as a raster layer (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)"}"#,
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the archive is downloaded whole, the member read whole, its .aux.xml applied)", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[west, south, east, north] in degrees | "view": a cloud-optimised GeoTIFF's window as a raster layer (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
-            .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: text, "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330), "scaled"?: bool (as layer.addData)}"#),
+            .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: "as layer.addUrl", "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330), "scaled"?: bool (as layer.addData)}"#),
         C::new("layer.addEncodedPolyline", "Add Encoded Polyline", "Home › Add", add_encoded_polyline).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"polyline": "encoded polyline text" | [texts] (one line each), "precision"?: 5 (Google) | 6 (OSRM, Valhalla), "name"?: text}"#,
         ),
@@ -2197,14 +2197,77 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
 fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::Inputs::layers(std::iter::empty());
     let path = Path::new(s_req(p, "path")?);
-    if !cfg!(target_arch = "wasm32") && path.is_file() {
-        inputs.file_places = if delimited_or_workbook(path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) {
-            Some(vec![path.to_path_buf()])
-        } else {
-            super::whole::direct_file_places(path)
-        };
+    if !cfg!(target_arch = "wasm32") {
+        inputs.file_given = Some(path.to_path_buf());
+        if path.is_file() {
+            match read_file_places(path) {
+                Ok(places) => inputs.file_places = Some(places),
+                Err(unlisted) => inputs.unlisted = unlisted,
+            }
+        }
     }
     Ok(inputs)
+}
+
+/// The files a read of the file at `path` opens, when RustGIS can list them before it runs, or why not.
+fn read_file_places(path: &Path) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
+    if delimited_or_workbook(path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) {
+        Ok(vec![path.to_path_buf()])
+    } else if native_raster(path) {
+        raster_file_places(path, RASTER_FOLDER_LISTED)
+    } else {
+        super::whole::direct_file_places(path).ok_or(super::Unlisted::Unknown)
+    }
+}
+
+/// A raster RustGIS reads itself ([`rustgis_data::raster::READ_EXTENSIONS`]: not a PDF's page,
+/// nor a file read through GDAL).
+fn native_raster(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| rustgis_data::raster::READ_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// The most entries of a raster's folder [`raster_file_places`] looks through.
+const RASTER_FOLDER_LISTED: usize = 10_000;
+
+/// The files a native raster read opens: the raster and the files of its base name beside it, in
+/// whichever case the folder spells them (its `.aux.xml`, world file and `.prj`) (#3985). Only
+/// these are checked: a sidecar made after the last listing is opened by the reader unchecked,
+/// the window between admission and opening that #4005 tracks for every bound file. Sorted, so
+/// two listings of an unchanged folder are equal. The call asks for a folder of more than `max`
+/// entries ([`super::Unlisted::LargeFolder`]) or one that can't be listed.
+///
+/// It runs on the thread that resolves the command's inputs, once for each resolution of a call
+/// (its review, plan and admission), and is not kept between them: a folder's modification time
+/// can't tell whether an entry was added (FAT doesn't change it). The work is bounded by `max`: it
+/// reads at most that many names from one folder, never a file's contents, as the reader's own
+/// world-file lookup does.
+fn raster_file_places(path: &Path, max: usize) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
+    use super::Unlisted::{LargeFolder, Unknown};
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Each letter in lower case on its own, not by its neighbours (Rust's `to_lowercase` writes a
+    // final sigma differently), so a name differing only in case is always matched.
+    let folded = |name: &str| name.chars().flat_map(char::to_lowercase).collect::<String>();
+    let stem = folded(&format!("{}.", path.file_stem().ok_or(Unknown)?.to_string_lossy()));
+    let mut places = Vec::new();
+    for (listed, entry) in std::fs::read_dir(dir).map_err(|_| Unknown)?.enumerate() {
+        if listed >= max {
+            return Err(LargeFolder(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())));
+        }
+        let name = entry.map_err(|_| Unknown)?.file_name();
+        if folded(&name.to_string_lossy()).starts_with(&stem) {
+            places.push(dir.join(name));
+        }
+    }
+    // A raster listed under another spelling than the one given is still checked as given; one
+    // listed under its own name (`./dem.tif` for `dem.tif`) is there once.
+    if !places.iter().any(|p| p.file_name() == path.file_name()) {
+        places.push(path.to_path_buf());
+    }
+    // `read_dir`'s order isn't promised between calls, and the plan compares the lists.
+    places.sort();
+    Ok(places)
 }
 
 /// Add Data's files: its reader's ([`file_inputs`]), unlisted when it may read a QGIS style beside
@@ -2216,8 +2279,12 @@ fn add_data_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super
         // A QGIS style beside the file is read too (`add_data`), and the pictures it names may be
         // anywhere: the files read can't all be listed. Whether a style is there now isn't asked,
         // since one written after this answer and before the read would be read unlisted.
-        if b(p, "qgisStyle") != Some(false) && super::qgis::takes_style_beside(path) {
-            inputs.file_places = None;
+        // The files it reads without a style are kept with the reason: the refusal suggests
+        // `"qgisStyle": false` only when they could all be listed.
+        // A folder too large to list keeps its own reason: leaving the style unread wouldn't help.
+        let large = matches!(inputs.unlisted, super::Unlisted::LargeFolder(_));
+        if !large && b(p, "qgisStyle") != Some(false) && super::qgis::takes_style_beside(path) {
+            inputs.unlisted = super::Unlisted::Style { path: path.to_path_buf(), files: inputs.file_places.take() };
         }
     }
     Ok(inputs)
@@ -2332,6 +2399,7 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(answer) = result.as_object_mut() {
             answer.insert("qgisStyle".into(), style);
         }
+        super::raster::refresh_file_rgb(s, &mut result);
         Ok(result)
     }
 }
@@ -2407,7 +2475,7 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let (gdal, zarr) = (false, false);
     if zarr {
         scaled_ignored(s, p, "scaled was ignored because a Zarr store's scale and offset are always applied");
-    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal) {
+    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal || zip_member_layer(p, path).is_some()) {
         scaled_ignored(s, p, scaled_ignored_because(path));
     }
     if photo {
@@ -2598,6 +2666,14 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         }
         return add_reads(s, p, &full, reads, Vec::new(), None);
     }
+    // A GeoTIFF member of a zip, read ahead on the desktop ([`add_data_ahead`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(layer) = zip_member_layer(p, path)
+        && let Some(read) = super::reads::take::<ZipMemberRead>(s, &zip_member_key(path, layer))
+    {
+        let (full, member) = read?;
+        return super::raster::add_zip_member(s, p, &full, member, None);
+    }
     if rustgis_data::io::is_multi_layer_name(path) {
         // A file read ahead on the desktop ([`read_ahead_whole`]): add the prepared layers without
         // reading the file again on the UI thread.
@@ -2721,16 +2797,7 @@ fn is_city_model_path(path: &str) -> bool {
 /// Reading the compressed file and inflating one ZIP member cannot be interrupted mid-read.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_layers_file(p: &Value, path: &str) -> LayersRead {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
-    if let Some(e) = past_read_as_added(path, meta.len()) {
-        return Err(e);
-    }
-    let max = rustgis_data::io::max_bytes();
-    if meta.len() > max {
-        return Err(rustgis_data::io::file_size_error(path, max));
-    }
-    let bytes = rustgis_data::provenance::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
+    let (full, bytes) = read_archive(path)?;
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let reads = match crs {
         _ if full.to_ascii_lowercase().ends_with(".zip") => {
@@ -2744,6 +2811,48 @@ fn read_layers_file(p: &Value, path: &str) -> LayersRead {
         _ => rustgis_data::io::read_layers(&full, &bytes).map_err(|e| e.to_string())?,
     };
     Ok((full, reads))
+}
+
+/// The file at `path` read whole within the size every file of several layers is read in, with
+/// the full path it is read under.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_archive(path: &str) -> Result<(String, Vec<u8>), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if let Some(e) = past_read_as_added(path, meta.len()) {
+        return Err(e);
+    }
+    let max = rustgis_data::io::max_bytes();
+    if meta.len() > max {
+        return Err(rustgis_data::io::file_size_error(path, max));
+    }
+    let bytes = rustgis_data::provenance::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
+    Ok((full, bytes))
+}
+
+/// A GeoTIFF member of a zip read whole, with the full path of the zip: what Add Data's `"layer"`
+/// names when it ends in `.tif` or `.tiff`. Reading the zip and inflating the member cannot be
+/// interrupted mid-read.
+#[cfg(not(target_arch = "wasm32"))]
+type ZipMemberRead = Result<(String, rustgis_data::io::ZipGeoTiff), String>;
+
+/// The key Add Data's read of the GeoTIFF member `layer` of the zip at `path` is taken by.
+#[cfg(not(target_arch = "wasm32"))]
+fn zip_member_key(path: &str, layer: &str) -> String {
+    format!("zip-member:{path}:{layer}")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_zip_member_file(path: &str, layer: &str) -> ZipMemberRead {
+    let (full, bytes) = read_archive(path)?;
+    let member = rustgis_data::io::read_zip_geotiff(&full, &bytes, layer).map_err(|e| e.to_string())?;
+    Ok((full, member))
+}
+
+/// The GeoTIFF member of a zip that `"layer"` names, when it names one: `Some` for a name ending
+/// in `.tif` or `.tiff`.
+pub(crate) fn zip_member_layer<'a>(p: &'a Value, path: &str) -> Option<&'a str> {
+    ps(p, "layer").filter(|l| path.to_ascii_lowercase().ends_with(".zip") && rustgis_data::io::is_zip_geotiff_layer(l))
 }
 
 /// A DXF drawing read whole with its import options. Parsing checks Cancel between entities;
@@ -3273,6 +3382,10 @@ pub(crate) fn add_data_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     // A ZIP, a city model, a GML or a GPX file: its layers, read whole. A model named `.json` (not
     // `.city.json`) is a file of several layers only with options given, which Add Data reads as
     // it runs. A KML or KMZ (with its ground overlays) and a LandXML file are read as they are added.
+    if let Some(layer) = zip_member_layer(p, &path) {
+        let (key, layer) = (zip_member_key(&path, layer), layer.to_string());
+        return Some(ahead(NAME, key, move || read_zip_member_file(&path, &layer)));
+    }
     if read_ahead_whole(&path) && !large_osm(&path) {
         let (key, q) = (layers_key(&path), p.clone());
         return Some(ahead(NAME, key, move || read_layers_file(&q, &path)));
@@ -3341,6 +3454,11 @@ pub(crate) fn add_layers(
             Ok(_) => {}
             Err(e) => s.notify(format!("{file_name}: its ground overlays (pictures) couldn't be read, so none is added: {e}"), false),
         }
+    }
+    // A GeoTIFF member of a zip: a raster layer, not one of its vector layers.
+    if let Some(want) = zip_member_layer(p, file_name) {
+        let member = rustgis_data::io::read_zip_geotiff(file_name, bytes, want).map_err(|e| e.to_string())?;
+        return super::raster::add_zip_member(s, p, file_name, member, zoom);
     }
     // A DXF drawing: its coordinate system (it never says) and one of its own layers.
     let dxf = rustgis_data::dxf::is_dxf_name(file_name);
@@ -5295,6 +5413,9 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     for notice in crate::project::label_losses::layer_notices(text, &layer, true) {
         s.notify(notice, false);
     }
+    for (code, text) in crate::project::label_losses::effect_notices(std::iter::once(&layer)) {
+        s.notify_loss(code, text);
+    }
     for notice in crate::project::picture_notices([&layer], []) {
         s.notify_text(notice, false);
     }
@@ -5398,7 +5519,7 @@ fn read_sheet(p: &Value, file_name: &str, bytes: &[u8]) -> Result<(rustgis_data:
     if let (Some(text), Some(crs)) = (ps(p, "crs"), opts.crs)
         && let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs)
     {
-        report.messages.push(format!("crs: {note}"));
+        report.messages.push(note.prefixed("crs"));
     }
     Ok((dataset, report))
 }
@@ -5565,7 +5686,7 @@ pub(crate) fn read_delimited_bytes(
     if let (Some(text), Some(crs)) = (ps(p, "crs"), opts.crs)
         && let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs)
     {
-        report.messages.push(format!("crs: {note}"));
+        report.messages.push(note.prefixed("crs"));
     }
     Ok((ds, report))
 }
@@ -6520,7 +6641,7 @@ fn read_grib_rows_until(asked: &WindowAsked, rows: &RowsAsked, stop: &std::sync:
     let mut layer = rustgis_map::RasterLayer::from_written(r, format!("{stem}.tif"), bytes);
     // Where the cells came from, saved with them: the address, the range and the box.
     layer.rows = Some(rustgis_map::RowsOf { url: url.to_string(), bytes: [range.0, range.1], bbox });
-    Ok(CogWindow { name, layer, notes: vec![note], answer: None })
+    Ok(CogWindow { name, layer, notes: vec![note.into()], answer: None })
 }
 
 /// Whether a Shapefile's part other than its `.dbf` can be done without: it isn't there (404 or
@@ -6888,13 +7009,14 @@ pub(crate) fn add_cog_with(s: &mut Session, p: &Value, url: &str, strict: bool, 
     if !dated && !look.aef && !look.cube {
         return add_in_place(s, name, file, &look, strict, b(p, "zoom"), probed, anonymous, scaled(p));
     }
-    // A tile layer's tiles are drawn as stored, its stretch and range in stored units: said
-    // when its band scales aren't applied ([`cog_tile_losses`]).
-    scaled_ignored(
-        s,
-        p,
-        "scaled was ignored because a dated series, a data cube's file and embeddings are drawn with their values as stored",
-    );
+    // A tile layer's values are drawn as stored unless `"scaled": true` asks for physical units
+    // (#3955), its stretch and a range it is given then in those units; said either way
+    // ([`cog_tile_losses`]). Embeddings are dequantised from their stored values.
+    if look.aef {
+        scaled_ignored(s, p, "scaled was ignored because embeddings are dequantised from their stored values");
+    } else if let Some(scaled) = b(p, "scaled") {
+        look.scaled = scaled;
+    }
     let url = crate::render::rustgis_tiles::cog::with_look(url, &look);
     let mut q = json!({"url": url, "kind": "cog", "name": name, "top": true});
     // A dated address's span and steps (see map.addTiles).
@@ -6969,9 +7091,7 @@ pub(crate) fn add_cog_with(s: &mut Session, p: &Value, url: &str, strict: bool, 
                 t.headers_said.push(file);
             }
         }
-        for line in cog_tile_losses(&info) {
-            s.say(line.prefixed(&shown));
-        }
+        super::raster::say_losses(s, cog_tile_losses(&info, &look).into_iter().map(|line| (shown.clone(), line)).collect());
     } else if probed || why.is_some() || r.get("dated").is_some() {
         // Added, but its (first date's) file couldn't be read: the view stays where it was.
         r["warning"] = json!(match why {
@@ -7009,21 +7129,30 @@ pub(crate) fn cog_tile_where(t: &rustgis_map::tiles::TileLayer, address: &str) -
 /// What a cloud-optimised GeoTIFF drawn as a tile layer leaves out of its header, a line each:
 /// drawn in place, its tiles are drawn as values (a palette image's by its colour table), so what
 /// the header holds beside them (band and class names, wavelengths) comes only with a window. Said
-/// as the layer is added, or once its header lands ([`Session::notice_landed_rasters`]).
-pub(crate) fn cog_tile_losses(info: &crate::render::rustgis_tiles::cog::Info) -> Vec<rustgis_data::loss::Note> {
+/// as the layer is added, or once its header lands ([`Session::notice_landed_rasters`]). Drawn in
+/// physical units (its `look`'s `scaled`), what scales it applies and leaves as stored.
+pub(crate) fn cog_tile_losses(
+    info: &crate::render::rustgis_tiles::cog::Info,
+    look: &crate::render::rustgis_tiles::cog::Look,
+) -> Vec<rustgis_data::loss::Note> {
     let l = &info.layout;
-    let named = l
-        .described
-        .as_ref()
-        .is_some_and(|d| d.bands.iter().any(|b| b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some()));
     let mut said: Vec<rustgis_data::loss::Note> = l.lost.to_vec();
+    said.extend(l.pam_colour_loss.clone());
     said.extend(l.described.iter().flat_map(|d| d.lost.iter().map(|x| x.clone().prefixed(rustgis_data::raster::pam::GDAL_METADATA))));
-    // Its tiles are drawn as stored: a band scale its header or its sidecar gives isn't applied.
-    said.extend(rustgis_data::raster::cog::scales_not_applied(l));
-    if named {
-        said.push(rustgis_data::loss::Note::plain(
-            "drawn in place without its band names, class names or wavelengths: a window (\"bbox\") reads them",
+    // Drawn as stored, a band scale its header or its sidecar gives isn't applied.
+    if look.scaled && !look.aef {
+        said.extend(rustgis_data::raster::cog::scales_applied(l));
+    } else {
+        said.extend(rustgis_data::raster::cog::scales_not_applied(l));
+    }
+    if l.has_tile_band_metadata() {
+        said.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedTileBandMetadata,
+            "drawn in place without its band names, class names, wavelengths or RGB interpretations: a window (\"bbox\") reads them",
         ));
+    }
+    if let Some(described) = &l.described {
+        said.extend(described.unapplied_colours(&l.color, l.palette.is_some(), l.bands, rustgis_data::raster::pam::GDAL_METADATA));
     }
     said
 }
@@ -7079,7 +7208,7 @@ fn add_in_place(
     };
     let layer = layer.with_look(super::tiles::address_look(look));
     let landed = layer.data.is_some();
-    let mut r = super::raster::add_raster_after(s, name, layer, zoom)?;
+    let mut r = super::raster::add_file_raster(s, name, layer, zoom, None)?;
     if anonymous
         && let Some(id) = s.active_layer
         && let Some(l) = s.map_mut().layer_mut(id)
@@ -7312,7 +7441,7 @@ pub struct CogWindow {
     name: String,
     layer: rustgis_map::RasterLayer,
     /// What to say of it, once the layer has its name.
-    notes: Vec<String>,
+    notes: Vec<crate::notice_text::NoticeText>,
     /// What the command answers of the read (`"window"`): a cloud-optimised GeoTIFF's columns,
     /// rows, level and cell size; none for a GRIB record's rows, which the notes say.
     answer: Option<Value>,
@@ -7692,9 +7821,7 @@ pub(crate) fn finish_window(
     // What the header holds but isn't read (a colour table, names): said when the layer is added.
     r.lost.extend(layout.lost.iter().cloned());
     r.lost.extend(palette_lost);
-    if let Some(described) = &layout.described {
-        r.apply_pam(described, rustgis_data::raster::pam::GDAL_METADATA);
-    }
+    layout.apply_band_metadata(&mut r);
     // In physical units unless asked otherwise: here, off the frame, where the window is read.
     rustgis_map::raster::physical_units(&mut r, asked.scaled);
     let size = level_size * f64::from(step);
@@ -7780,24 +7907,28 @@ pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<Co
     let named = |e: String| crate::sources::message_with_address(shown, &e);
     let WindowRaster { raster: r, read, finer, edges, columns, rows, level, cell_size } = read;
     let name = asked.name.clone().unwrap_or_else(|| cog_name(shown));
-    // Kept in the project as a GeoTIFF of the window: a cloud-optimised one, which keeps a colour
-    // table; one it can't write (a palette with no index left for no-data) is kept plain, and said so.
-    // Neither writes more bands than colour (or grey and alpha) takes: the others are said.
-    let left_out = rustgis_data::raster::cogwrite::bands_written(&r, 0).map_or(0, |b| r.bands.len().saturating_sub(b.len()));
-    let band_count = r.bands.len();
-    let mut plain = None;
-    let bytes = match rustgis_data::raster::cogwrite::write(&r, 0) {
-        Ok(bytes) => bytes,
+    // A COG is preferred when its writer keeps all the bands. A plain GeoTIFF can carry
+    // extra bands as stored, including any the user will select after the project reopens.
+    use crate::notice_text::NoticeText;
+    use rustgis_data::raster::{cogwrite, geotiff};
+    let cog = match cogwrite::bands_written(&r, 0) {
+        Ok(bands) if bands.len() == r.band_count() => cogwrite::write(&r, 0).map_err(|why| why.to_string().into()),
+        Ok(_) => Err(NoticeText::term("the COG writer cannot keep every band of this window")),
+        Err(why) => Err(why.to_string().into()),
+    };
+    let (bytes, plain) = match cog {
+        Ok(bytes) => (bytes, None),
         Err(why) => {
-            let bytes = rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| named(e.to_string()))?;
-            plain = Some(if matches!(r.color, rustgis_data::raster::ColorHint::Palette(_)) {
-                format!(
-                    "saved in the project as a plain GeoTIFF without its colour table ({why}): drawn in its colours now, it opens grey once the project is reopened"
+            let bytes = geotiff::write_all(&r).map_err(|e| named(e.to_string()))?;
+            let note = if matches!(r.color, rustgis_data::raster::ColorHint::Palette(_)) {
+                NoticeText::format(
+                    "saved in the project as a plain GeoTIFF without its colour table ({why}): drawn in its colours now, it opens grey once the project is reopened",
+                    [("why", why)],
                 )
             } else {
-                format!("saved in the project as a plain GeoTIFF, not a cloud-optimised one ({why})")
-            });
-            bytes
+                NoticeText::format("saved in the project as a plain GeoTIFF, not a cloud-optimised one ({why})", [("why", why)])
+            };
+            (bytes, Some(note))
         }
     };
     let layer = if plain.is_some() {
@@ -7805,14 +7936,10 @@ pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<Co
     } else {
         rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)
     };
-    let mut notes = vec![read];
+    let mut notes = vec![read.into()];
     notes.extend(plain);
-    notes.extend(finer);
-    if left_out > 0 {
-        let kept = band_count - left_out;
-        notes.push(format!("the project keeps {kept} of its {band_count} bands: {left_out} band(s) are left out once it is reopened"));
-    }
-    notes.extend(edges);
+    notes.extend(finer.map(NoticeText::from));
+    notes.extend(edges.into_iter().map(NoticeText::from));
     let answer = json!({"columns": columns, "rows": rows, "level": level, "cellSize": cell_size});
     Ok(CogWindow { name, layer, notes, answer: Some(answer) })
 }
@@ -8015,10 +8142,13 @@ impl WindowRaster {
 /// (`layer.addUrl`, or `layer.addDownload` when the app read it off the frame).
 fn add_window(s: &mut Session, p: &Value, read: CogWindow) -> CmdResult {
     let CogWindow { name, layer, notes, answer } = read;
-    let mut out = super::raster::add_raster_after(s, &name, layer, b(p, "zoom"))?;
+    let mut out = super::raster::add_file_raster(s, &name, layer, b(p, "zoom"), None)?;
     let added = s.active_layer.and_then(|id| s.map().layer(id)).map(|l| l.name.clone()).unwrap_or(name);
     for note in notes {
-        s.notify(format!("{added}: {note}"), false);
+        s.notify_text(
+            crate::notice_text::NoticeText::format("{name}: {message}", [("name", added.clone().into()), ("message", note)]),
+            false,
+        );
     }
     if let Some(answer) = answer {
         out["window"] = answer;
@@ -9834,6 +9964,59 @@ mod tests {
     use crate::Session;
     use serde_json::json;
 
+    /// A native raster's files are it and the files of its base name beside it, each once, in any
+    /// case; a folder past the limit leaves them unlisted, so the call asks (#3985).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rasters_files_are_it_and_its_sidecars() {
+        let dir = std::env::temp_dir().join(format!("rustgis-raster-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tif = dir.join("dem.tif");
+        for name in ["dem.tif", "DEM.TFW", "Dem.tif.aux.xml", "dem2.tif", "other.prj"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        // Sorted by name, not in the folder's order (NTFS lists `dem.tif` before `Dem.tif.aux.xml`).
+        let expected = [dir.join("DEM.TFW"), dir.join("Dem.tif.aux.xml"), dir.join("dem.tif")];
+        assert_eq!(super::raster_file_places(&tif, 10).unwrap(), expected);
+        // Five entries: past a limit of four, nothing is listed, and the folder is the reason.
+        assert_eq!(super::raster_file_places(&tif, 4), Err(crate::cmd::Unlisted::LargeFolder(dir.clone())));
+        // A folder that can't be read keeps the generic reason.
+        assert_eq!(super::raster_file_places(&dir.join("absent").join("dem.tif"), 10), Err(crate::cmd::Unlisted::Unknown));
+        assert!(super::native_raster(&tif) && !super::native_raster(&dir.join("map.pdf")));
+        // A final capital sigma lowers the same in the raster's name and its sidecar's.
+        let greek = dir.join("ΟΣ.png");
+        std::fs::write(&greek, "x").unwrap();
+        std::fs::write(dir.join("ΟΣ.pgw"), "x").unwrap();
+        assert!(super::raster_file_places(&greek, 10).unwrap().contains(&dir.join("ΟΣ.pgw")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A raster named with no folder (`dem.tif`) is listed once, though the folder gives it as
+    /// `./dem.tif`. Run in its own process, which changes the working folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_raster_with_no_folder_is_listed_once() {
+        if crate::tests::isolate_process_test("cmd::layer::tests::a_raster_with_no_folder_is_listed_once") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustgis-raster-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dem.tif"), "x").unwrap();
+        std::fs::write(dir.join("dem.tfw"), "x").unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let mut names: Vec<_> = super::raster_file_places(std::path::Path::new("dem.tif"), 10)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dem.tfw", "dem.tif"]);
+        std::env::set_current_dir(std::env::temp_dir()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A style beside a file reads more than the file's own files (the style and the pictures it
     /// names), and one may be written after the add is approved, so Add Data lists its files only
     /// with the style turned off, whether or not a style is there.
@@ -9855,6 +10038,28 @@ mod tests {
         assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
         std::fs::remove_file(dir.join("sites.qml")).unwrap();
         assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A raster in a folder too large to list keeps that reason over the QGIS style's: leaving the
+    /// style unread wouldn't let its files be listed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_large_folder_is_add_datas_reason_over_a_style() {
+        use crate::cmd::InputSource;
+        let dir = std::env::temp_dir().join(format!("rustgis-large-folder-style-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tif = dir.join("dem.tif");
+        std::fs::write(&tif, "x").unwrap();
+        std::fs::write(dir.join("dem.qml"), "<qgis/>").unwrap();
+        // Folders, not files: the entries count, and folders are quicker to make.
+        for i in 0..super::RASTER_FOLDER_LISTED {
+            std::fs::create_dir(dir.join(format!("d{i}"))).unwrap();
+        }
+        let s = Session::new(crate::Project::default());
+        let inputs = super::add_data_inputs(&s.input_context(), &json!({"path": tif})).unwrap();
+        assert_eq!(inputs.unlisted, crate::cmd::Unlisted::LargeFolder(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

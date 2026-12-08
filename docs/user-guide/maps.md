@@ -83,8 +83,8 @@ files, and exported maps are drawn turned and tilted. A tilted map keeps the sca
 of the view: nearer ground is larger, farther ground smaller and drawn coarser, fading into fog
 and, past about 72 degrees, a sky above the horizon. Labels stay upright, and those too far away
 to read are left out. Point markers stand upright, facing you, as MapLibre's circles do, smaller
-with distance and fading into the fog, image markers too (aggregated, masked, blended or diagrammed
-point layers, and layers of more than 50,000 points, keep their markers on the ground). Extruded
+with distance and fading into the fog, image markers too (aggregated, masked, blended, shadowed or
+diagrammed point layers, and layers of more than 50,000 points, keep their markers on the ground). Extruded
 layers (Style › Extrusion) stand up in perspective on a tilted map, as in MapLibre: walls lit by the
 way they face and darker toward their foot, roofs at their height, with the labels of extruded
 features on their roofs. While a tilted map moves, the picture drawn last is laid over the ground
@@ -936,11 +936,11 @@ the Shapefile, DXF and CSV imports, the measured grid, **Settings › Start-up �
 environment search as you type. A box finds a system by its code (`3035`, `EPSG:3035`,
 `esri:102033`), by words of its name (`lv95`, `utm 32n wgs`), by its projection method (`albers`,
 `oblique mercator`) or by its area of use (`switzerland`), and lists the matches under the box: the
-systems you used last first (the ten last applied, kept between sessions), the map's own
-projections by name where the box sets the map (`robinson`), then the EPSG and ESRI systems. Among
-equal matches, names whose words begin with the words typed come first (`lambert 93` finds
-Lambert-93 before ISN93 / Lambert 1993), then WGS 84 and ETRS89 systems, and a plain system before
-its axis-order variants.
+favourites first (see below), the ones you used last (the ten last applied, kept between
+sessions), the map's own projections by name where the box sets the map (`robinson`), then the EPSG
+and ESRI systems. Among equal matches, names whose words begin with the words typed come first
+(`lambert 93` finds Lambert-93 before ISN93 / Lambert 1993), then WGS 84 and ETRS89 systems, and a
+plain system before its axis-order variants.
 
 ↑/↓ move through the list, Enter or a click takes a system, and Escape closes the list. In a
 dialog, taking a system fills the box, and Apply or OK confirms the dialog; Enter on a code typed in
@@ -951,12 +951,31 @@ System** applies it.
 The globe button beside a box in a dialog or in the analysis environment opens the **Coordinate
 Systems** window, titled with what it sets (such as *Coordinate system of the project*). It searches
 the catalog by name, code, method or place, and lists every system when the search is empty.
-Choosing a system shows its name, code and type, and **Use** puts it in the box (it does not apply
-the dialog; press Apply or OK as usual). A box that takes only projected systems lists no geographic
-ones, and **Use** is off for a system it can't take. The window lists the catalog only: the map's
-own projections (such as Robinson or Equal Earth) stay in the Coordinate System dialog's box. The
-window closes with the dialog it serves. The boxes inside the graticule and start-up menus have no
-globe button yet.
+The list can be narrowed by type (geographic or projected), by registry (EPSG or ESRI) and by
+whether the system's area of use covers the center of the map; that last choice is off when the map
+has no center in longitude and latitude (such as a map of another planet). Each time the window
+opens it lists every system again. Choosing a system shows its card: name, code, type, projection
+method, area of use and the rectangle of that area in degrees (the registry's rectangle, not the
+border of a country or region). Under the card, that rectangle is drawn on a globe over the
+countries of the map's worldview (its simplified countries, whatever detail the map draws; with
+only its original detail in memory, just the ocean and the rectangle): drag it to turn it, hold Ctrl
+and scroll over it (or pinch) to zoom, and **Center on the area** brings it back to the area. The
+rectangle's edges follow meridians and parallels, so a long edge bends as it does on the ground, and
+an area too small to see is marked with a ring. **Flat** shows the world as longitude and latitude
+instead, with an area that crosses the 180° meridian drawn as two rectangles. **Use** puts the
+system in the box (it does not apply the dialog; press Apply or OK as usual). A box that takes only
+projected systems lists no geographic ones and offers no geographic filter, and **Use** is off for a
+system it can't take. The window lists the catalog only: the map's own projections (such as Robinson
+or Equal Earth) stay in the Coordinate System dialog's box. The window closes with the dialog it
+serves. The boxes inside the graticule and
+start-up menus have no globe button yet.
+
+A star beside each system, and the **Add to Favourites** button on its card, keep it as a favourite
+between sessions. Favourites come first in the window's list, then the systems used lately, and in
+every coordinate system box's list under **Favourites**; **Favourites only** narrows the window's
+list to them. A star doesn't move its row until the next search or filter, so the row doesn't move
+from under the pointer (with **Favourites only** on, taking a star off drops the row). **Clear
+recent** forgets the recently used systems in every box (favourites stay).
 
 Enter in an empty box leaves it empty (no system, or the map's own for the measured grid) unless ↑
 or ↓ chose a row. A box for the map, the measured grid or the analysis environment lists projected
