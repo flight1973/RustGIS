@@ -1320,6 +1320,7 @@
           "layout-text-size",
           "layout-legend-fit",
           "layout-legend-class-labels",
+          "layout-legend-hidden-classes",
           "layout-legend-counts",
           "layout-legend-subtitle",
           "layout-legend-patch-size",
@@ -1352,6 +1353,7 @@
           "layer-glow",
           "layer-credit",
           "unique-keep-order",
+          "classes-switched-off",
           "tile-resampling",
           "layout-page-color",
           "layout-day-first-date",
@@ -1379,7 +1381,9 @@
           "raster-scaled",
           "point-clusters",
           "layout-element-anchor",
-          "point-displacement"
+          "point-displacement",
+          "displacement-centre-outline",
+          "shared-item-remote"
         ],
         "type": "string"
       },
@@ -1511,6 +1515,7 @@
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
+    "layout-legend-hidden-classes",
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
@@ -1543,6 +1548,7 @@
     "layer-glow",
     "layer-credit",
     "unique-keep-order",
+    "classes-switched-off",
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -1570,7 +1576,9 @@
     "raster-scaled",
     "point-clusters",
     "layout-element-anchor",
-    "point-displacement"
+    "point-displacement",
+    "displacement-centre-outline",
+    "shared-item-remote"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

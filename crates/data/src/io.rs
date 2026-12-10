@@ -216,6 +216,24 @@ pub struct LayerRead {
     pub dataset: Dataset,
     pub report: ReadReport,
     pub styles: Vec<(String, crate::kml::Style)>,
+    /// A city model's layers carry the model's path (in a zip, the member's), which tells two models
+    /// of one file name apart: Add Data puts each model's layers in a group (#4135).
+    pub group: Option<String>,
+}
+
+/// The name of the group a city model's layers go in: its file's, without `.city.json` or its
+/// extension, and without the folders of a zip member.
+pub fn city_model_group_name(file_name: &str) -> String {
+    // The host's own path grammar: a backslash is a separator on Windows only; a zip member's separator is `/`.
+    let leaf = Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or(file_name);
+    let stem = if crate::cityjson::is_cityjson_name(leaf) {
+        leaf.get(..leaf.len() - ".city.json".len())
+    } else {
+        // `Delft.city.gml` is Delft's model, as `Delft.city.json` is.
+        leaf.rsplit_once('.').map(|(s, _)| s.strip_suffix(".city").filter(|c| !c.is_empty()).unwrap_or(s))
+    };
+    // A file named only by its extension keeps it as the name.
+    stem.filter(|s| !s.is_empty()).unwrap_or(leaf).to_string()
 }
 
 /// Whether a file holds several layers ([`read_layers`] reads them all): a zip, KML, KMZ, GPX or
@@ -352,8 +370,10 @@ fn check_size(path: &Path) -> Result<()> {
     check_size_with(path, file_size_error)
 }
 
-/// Refuses an oversized file with advice supplied by its reader.
+/// Refuses an oversized file with advice supplied by its reader, and one the run's guard forbids
+/// before its size is looked at ([`crate::open_guard::check`]).
 fn check_size_with(path: &Path, message: impl FnOnce(&str, u64) -> String) -> Result<()> {
+    crate::open_guard::check(path)?;
     let len = std::fs::metadata(path)?.len();
     let max = max_bytes();
     if len > max {
@@ -1312,10 +1332,22 @@ fn write_path_as(
         notes
     };
     let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
-    let mut written = match writer {
-        PathWriter::Special(write) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
+    // A text file goes to its staged file as it is made (CSV, GeoJSON, KML, GPX), never held
+    // whole: only a KMZ's document is zipped once made.
+    let streamed = write_spec(&ext).and_then(|write| match write.bytes {
+        ByteWriter::Text(text) if !text.zip_document => Some(text),
+        _ => None,
+    });
+    let mut written = match (writer, streamed) {
+        (PathWriter::Special(write), _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
         _ if crs != Crs::LonLat && !holds_a_system(&ext) => {
             return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
+        }
+        (_, Some(text)) => {
+            crate::progress::begin(ds.features.len());
+            let input = TextInput { ds, walk: Walk::held(ds), tally: &Cell::default(), name_field: name_field(ds), crs };
+            let left_out = write_atomic_with(path, |file| text.write(input, file))?;
+            PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
         }
         _ => {
             let (bytes, left_out) = projected_bytes(ds, &ext, crs)?;
@@ -2038,7 +2070,10 @@ fn atomic_write_at<T, E: From<std::io::Error>>(
     path: std::path::PathBuf,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
-    let (staged, value) = stage_at(path, 8 << 10, write)?;
+    // Owner-only while written: [`StagedWrite::commit`] gives it the destination's mode.
+    let (staged, mut out) = open_staged_with(path, 8 << 10, true)?;
+    let value = write(&mut out)?;
+    sync_staged(out)?;
     staged.commit()?;
     Ok(value)
 }
@@ -2057,11 +2092,33 @@ fn stage_at<T, E: From<std::io::Error>>(
 }
 
 fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
+    open_staged_with(path, buffer, false)
+}
+
+/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`]) makes a
+/// file replacing another owner-only (0600) while it is written, as a long write leaves time for
+/// the destination's mode to be narrowed meanwhile, and `commit` gives it the mode it has then.
+fn open_staged_with(
+    path: std::path::PathBuf,
+    buffer: usize,
+    private: bool,
+) -> std::io::Result<(StagedWrite, std::io::BufWriter<std::fs::File>)> {
     #[cfg(unix)]
     let destination_permissions = destination_permissions(&path)?;
     let tmp = temp_beside(&path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(not(unix))]
+    let _ = private;
+    #[cfg(unix)]
+    let private = private && destination_permissions.is_some();
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     // Opened before the guard, so a name already taken is never removed.
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let file = options.open(&tmp)?;
     let staged = StagedWrite {
         path,
         tmp: Some(tmp),
@@ -2074,7 +2131,8 @@ fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(Stag
     // (0600) never becomes readable by others. On Windows a new file inherits its folder's access
     // rules, and copying a read-only flag would only make the rename fail.
     #[cfg(unix)]
-    if let Some(permissions) = &staged.destination_permissions
+    if !private
+        && let Some(permissions) = &staged.destination_permissions
         && file.metadata()?.permissions() != *permissions
     {
         // Mounts that cannot chmod need no syscall when the mode already matches.
@@ -2120,6 +2178,13 @@ impl StagedWrite {
         &self.path
     }
 
+    /// The synced output after its writer closed. On Windows this is when its last-write
+    /// time is available. The destination has not been replaced yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_output(&self) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(self.tmp.as_ref().ok_or(std::io::ErrorKind::NotFound)?)
+    }
+
     /// Installs the staged file, checking Cancel just before the rename. The previous file
     /// remains in place if installation fails.
     pub fn commit(mut self) -> std::io::Result<()> {
@@ -2127,6 +2192,15 @@ impl StagedWrite {
             return Err(std::io::Error::other(DataError::Cancelled));
         }
         if let Some(tmp) = &self.tmp {
+            // A file written as it goes takes a while: a mode the destination was given meanwhile
+            // is the one installed, not the one copied at staging. Mounts that can't chmod need no
+            // call when the staged file already has it.
+            #[cfg(unix)]
+            if let Some(mode) = destination_permissions(&self.path)?.or_else(|| self.destination_permissions.clone())
+                && std::fs::metadata(tmp)?.permissions() != mode
+            {
+                std::fs::set_permissions(tmp, mode)?;
+            }
             std::fs::rename(tmp, &self.path)?;
             self.tmp = None;
             (self.reserved, self.folder) = (None, None);
@@ -2488,7 +2562,8 @@ pub(crate) fn is_epsg_or_crs84_name(name: &str) -> bool {
 pub(crate) fn places_lonlat_extent(g: &Geometry, t: &crate::raster::Transformer) -> Option<rustgis_geom::Extent> {
     let mut ok = true;
     let mut e = rustgis_geom::Extent::EMPTY;
-    g.for_each_coord(|c: Coord| match t.to_lonlat(c).filter(|l| l.is_finite()) {
+    // A check, none kept: not a missing grid's loss ([`crate::raster::Transformer::to_lonlat_unnoted`]).
+    g.for_each_coord(|c: Coord| match t.to_lonlat_unnoted(c).filter(|l| l.is_finite()) {
         Some(l) => e.expand(l),
         None => ok = false,
     });
@@ -6571,7 +6646,7 @@ fn read_zip_layers_budget(
                 report.messages.extend(advisory.prefixed(&name));
                 dataset.source = Some(format!("{file_name}/{n}"));
                 read_shp_stems.insert(base);
-                out.push(LayerRead { dataset, report, styles: Vec::new() });
+                out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
@@ -6593,7 +6668,7 @@ fn read_zip_layers_budget(
         match crate::mapinfo::read_bytes(&mif, mid.as_deref(), &name) {
             Ok((mut dataset, report)) => {
                 dataset.source = Some(format!("{file_name}/{n}"));
-                out.push(LayerRead { dataset, report, styles: Vec::new() });
+                out.push(LayerRead { dataset, report, styles: Vec::new(), group: None });
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
@@ -6644,7 +6719,7 @@ fn read_zip_layers_budget(
         }
         let leaf = n.rsplit('/').next().unwrap_or(&n);
         let plain = |reads: Vec<(Dataset, ReadReport)>| {
-            reads.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new() }).collect::<Vec<_>>()
+            reads.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new(), group: None }).collect::<Vec<_>>()
         };
         let mut table = false;
         // The ground overlays of a KML member, said once the member is read.
@@ -6667,7 +6742,12 @@ fn read_zip_layers_budget(
                 plain(vec![(ds, report)])
             })
         } else if is_city_model(leaf, &b) {
-            read_city_member(leaf, &b, crs).map(plain)
+            let group = n.clone();
+            read_city_member(leaf, &b, crs).map(|reads| {
+                let mut reads = plain(reads);
+                reads.iter_mut().for_each(|r| r.group = Some(group.clone()));
+                reads
+            })
         } else if is_delimited_name(leaf) {
             table = true;
             read_delimited_bytes_budget(leaf, &b, &member, budget).map(|r| plain(vec![r]))
@@ -8667,7 +8747,8 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             // they are held; for a projected one the degree count isn't read
             // (`coordinates_note_in`).
             let losses = if crs == Crs::LonLat {
-                let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+                // Counts of what is written, not the writing: not a missing grid's loss.
+                let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
                 match csv_losses_in_lonlat(ds, &to)? {
                     (losses, 0) => losses,
                     // A place that can't be given there (written without its geometry, and said
@@ -8729,7 +8810,8 @@ pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option
     if export_loss_kind(ext) != Losses::Csv {
         return export_losses_notes(ds, ext, name_field, target);
     }
-    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    // Counts of what is written, not the writing: not a missing grid's loss.
+    let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
     let (losses, _) = csv_losses_in_lonlat(ds, &to)?;
     let mut notes = csv_notes(&losses, &ds.fields, target, Crs::LonLat);
     notes.extend(text_losses_written(ds, ext, name_field)?.notes(&ds.fields, target));
@@ -8741,8 +8823,9 @@ pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option
 /// puts them: a run of features' geometry converted at a time (no copy of the layer), one with a place
 /// that can't be given there without its geometry, as it is written.
 fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Result<TextLosses> {
+    // Counts of what is written, not the writing: not a missing grid's loss.
     let to = if matches!(export_loss_kind(ext), Losses::Kml | Losses::Gpx) {
-        Some(ds.lonlat_conversion().map_err(DataError::of_conversion)?)
+        Some(ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?)
     } else {
         None
     };
@@ -8908,7 +8991,8 @@ impl XmlLosses {
 /// system whose place can't be given there.
 /// One pass over the features, looking at Cancel between them.
 fn written_with_geometry(ds: &Dataset) -> Result<Vec<bool>> {
-    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    // A check of each, none kept: not a missing grid's loss.
+    let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
     let to = (!to.is_identity()).then_some(to);
     ds.features
         .rows()
@@ -9521,6 +9605,46 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         assert!(open_lock_file(&path, false, 0o600).is_ok());
         assert!(open_lock_file(&path, true, 0o600).is_ok());
+    }
+
+    /// A mode the destination is given while a file is written to replace it is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_changed_during_a_write_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_with(&path, |out| {
+            let staged = std::fs::read_dir(dir.path())?.flatten().find(|e| e.file_name() != "out.csv").map(|e| e.path());
+            let staged = staged.ok_or_else(|| std::io::Error::other("no staged file"))?;
+            assert_eq!(std::fs::metadata(staged)?.permissions().mode() & 0o777, 0o600, "owner-only while written");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            out.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// A text file written to a path is made as it goes, byte for byte the file the buffered
+    /// writer gives a download, with the same features left out.
+    #[test]
+    fn a_text_file_written_to_a_path_is_the_buffered_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fields = vec![Field::new("name", FieldType::Text), Field::new("n", FieldType::Double)];
+        let mut ds = Dataset::new("places", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(Coord::new(-93.27, 44.98))), vec![Value::Text("a, \"quoted\" one".into()), Value::Float(1.5)]);
+        ds.push(None, vec![Value::Text("no place".into()), Value::Null]);
+        ds.push(Some(Geometry::Point(Coord::new(2.35, 48.86))), vec![Value::Text("ü".into()), Value::Float(-0.0)]);
+        for ext in ["csv", "geojson", "kml", "gpx"] {
+            let path = dir.path().join(format!("places.{ext}"));
+            let left_out = write_path(&ds, &path).unwrap();
+            let (bytes, buffered_left_out) = projected_bytes(&ds, ext, Crs::LonLat).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{ext}");
+            assert_eq!(left_out, buffered_left_out, "{ext}");
+        }
     }
 
     /// CSV and WKT CSV share header protection, including collisions with an existing guarded name.

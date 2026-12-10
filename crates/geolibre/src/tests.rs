@@ -37,9 +37,9 @@ impl Inputs for Fixture {
     }
     fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
         match layer {
-            "dem" => Some(RasterInput { raster: &self.dem, path: None, embedded: None }),
-            "scan" => Some(RasterInput { raster: &self.scan, path: None, embedded: None }),
-            "embedded" => Some(RasterInput { raster: &self.dem, path: None, embedded: Some(("dem.tif", &self.tiff)) }),
+            "dem" => Some(RasterInput { raster: &self.dem, path: None, embedded: None, header_only: false }),
+            "scan" => Some(RasterInput { raster: &self.scan, path: None, embedded: None, header_only: false }),
+            "embedded" => Some(RasterInput { raster: &self.dem, path: None, embedded: Some(("dem.tif", &self.tiff)), header_only: false }),
             _ => None,
         }
     }
@@ -436,8 +436,8 @@ impl Inputs for TwoLayers {
     }
     fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
         match layer {
-            "A" => Some(RasterInput { raster: &self.a, path: None, embedded: None }),
-            "B" => Some(RasterInput { raster: &self.b, path: None, embedded: None }),
+            "A" => Some(RasterInput { raster: &self.a, path: None, embedded: None, header_only: false }),
+            "B" => Some(RasterInput { raster: &self.b, path: None, embedded: None, header_only: false }),
             _ => None,
         }
     }
@@ -446,6 +446,47 @@ impl Inputs for TwoLayers {
 /// The value in the first cell of each staged input, in the order the runner gets them.
 fn staged_values(job: &Job) -> Vec<f32> {
     job.files.iter().map(|(name, bytes)| rustgis_data::raster::read_bytes(name, bytes).unwrap().bands[0].data[0]).collect()
+}
+
+/// A preview grid whose source file vanished before staging is refused rather than serialized as
+/// a 1×1 NaN placeholder TIFF.
+#[test]
+fn staging_refuses_a_missing_preview_source_instead_of_writing_its_placeholder() {
+    struct VanishedPreview {
+        grid: Raster,
+    }
+    impl Inputs for VanishedPreview {
+        fn dataset(&self, _: &str) -> Option<&Dataset> {
+            None
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+        fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
+            (layer == "preview").then_some(RasterInput {
+                raster: &self.grid,
+                path: Some("/no/such/vanished-preview.tif"),
+                embedded: None,
+                header_only: true,
+            })
+        }
+    }
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let grid = Raster::new("grid", 1, 1, vec![vec![f32::NAN]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let inputs = VanishedPreview { grid };
+    let tf = Crs::LonLat.transformer().unwrap();
+    let mut job = Job {
+        tool: "slope".into(),
+        name: "Slope".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: Vec::new(),
+        crs: Crs::LonLat,
+        notes: Vec::new(),
+    };
+    let error = stage(&inputs, "preview", Data::Raster, &tf, &mut job).unwrap_err();
+    assert!(error.contains("no longer there"), "{error}");
+    assert!(job.files.is_empty(), "placeholder must not be staged as a TIFF");
 }
 
 #[test]
@@ -1052,6 +1093,62 @@ fn a_vector_written_into_a_tif_comes_back_as_a_vector() {
     let junk = finish(&job, &[("output.tif".into(), b"not a picture".to_vec())], &[], None);
     assert!(matches!(junk.output, Output::Layers(ref l) if l.is_empty()));
     assert!(junk.messages.iter().any(|m| m.starts_with("Flowpaths:")), "{:?}", junk.messages);
+}
+
+/// A vector output with no features is neither added as a standalone table, which the next
+/// command that wants a layer can't find (#4091: Polygonize giving `{"tables": ["PR"]}` without a
+/// word), nor as a layer whose geometry type would be a guess: it is left out, and said. An empty
+/// table output (`.csv`) is still a table, and a GeoJSON output whose features have no geometry
+/// still comes back as one.
+#[test]
+fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
+    let job = Job {
+        tool: "polygonize".into(),
+        name: "Polygonize".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("output.geojson".into(), "PR".into())],
+        crs: Crs::from_epsg(31983).unwrap(),
+        notes: Vec::new(),
+    };
+    let said = ["Polygonize: the output 'PR' has no features, so no layer is added"];
+    let empty = br#"{"type":"FeatureCollection","features":[]}"#;
+    let r = finish(&job, &[("output.geojson".into(), empty.to_vec())], &[], None);
+    assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
+    assert_eq!(r.messages, said);
+    assert!(r.losses.is_empty(), "{:?}", r.losses);
+    // The same when the tool writes it into the `.tif` it was given (#2762).
+    let tif = Job { outputs: vec![("output.tif".into(), "PR".into())], ..job.clone() };
+    let r = finish(&tif, &[("output.tif".into(), empty.to_vec())], &[], None);
+    assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
+    assert_eq!(r.messages, said);
+    // And in a `.json`, as GeoJSON.
+    let json = Job { outputs: vec![("output.json".into(), "PR".into())], ..job.clone() };
+    let r = finish(&json, &[("output.json".into(), empty.to_vec())], &[], None);
+    assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
+    assert_eq!(r.messages, said);
+    // Features the reader left out (their geometry can't be read) are a loss, said as such, and
+    // the output then has none that could be read.
+    let unreadable =
+        br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":"x"}}]}"#;
+    let r = finish(&job, &[("output.geojson".into(), unreadable.to_vec())], &[], None);
+    assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
+    assert_eq!(r.messages, ["Polygonize: the output 'PR' has no features that could be read, so no layer is added"]);
+    assert!(r.losses.iter().any(|l| l.text.starts_with("PR: 1 features had unreadable geometry")), "{:?}", r.losses);
+    // Features without a geometry are still a table, said by nothing new.
+    let rows = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":null}]}"#;
+    let r = finish(&job, &[("output.geojson".into(), rows.to_vec())], &[], None);
+    assert!(matches!(r.output, Output::Layers(ref l) if matches!(l.first(), Some(OutputLayer::Table(_)))), "{:?}", r.output);
+    assert!(r.messages.iter().all(|m| !m.contains("has no features")), "{:?}", r.messages);
+    // An empty table output is a table with no rows.
+    let csv = Job { outputs: vec![("output.csv".into(), "PR".into())], ..job.clone() };
+    let r = finish(&csv, &[("output.csv".into(), b"n,name\n".to_vec())], &[], None);
+    assert!(
+        matches!(r.output, Output::Layers(ref l) if matches!(l.first(), Some(OutputLayer::Table(t)) if t.features.is_empty())),
+        "{:?}",
+        r.output
+    );
+    assert!(r.messages.iter().all(|m| !m.contains("has no features")), "{:?}", r.messages);
 }
 
 /// Features that lie outside the working coordinate system are passed without geometry, which is

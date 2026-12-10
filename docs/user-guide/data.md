@@ -28,6 +28,7 @@ Formats](data-formats.md).
 | ASCII grid (`.asc`, with an optional `.prj`) | Yes | No |
 | GRIB editions 1 and 2, simple packing and GRIB2's complex packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (desktop, command line and Python, by path) | No |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
@@ -972,6 +973,22 @@ rustgis-cli run --cmd 'layer.addData={"path":"stores.csv"}' --cmd 'layer.geocode
 The addresses are sent to the geocoder's server, so the [AI Assistant](assistant.md) asks before
 it geocodes, and plugins need the network permission.
 
+## Read an area from a web file
+
+In **Home › Add › Add Data › From URL…**, enter the address of an indexed FlatGeobuf or a
+GeoParquet with a bbox covering. To load an ordinary vector layer for analysis or editing,
+fill in **Area** with four comma-separated coordinates in the file's coordinate system.
+RustGIS fetches byte ranges from the server and keeps whole features whose bounds touch the box.
+Use a smaller box if the read exceeds its feature or memory limit. If the server cannot serve
+byte ranges or the file lacks a spatial index or covering, RustGIS tries a bounded whole
+download and then reads the box. The notice tells you when it downloaded the whole file.
+
+The CLI, Python and command tools take the same coordinates in `layer.addUrl` as
+`"bbox": [minX, minY, maxX, maxY]`. With a vector box, `"where": "kind = 2"` uses the
+same expression language as Definition Query and filters rows before the feature limit.
+Leave out the box to open the file for drawing by view. In the desktop app, a task, notebook or script
+step can't wait for an area read: add the area on its own first, then run the steps.
+
 ## S3 buckets
 
 An `s3://bucket/key` address works wherever data is added by its address: **Home › Add › Add Data ›
@@ -1796,10 +1813,25 @@ In the browser, ETag is visible only if the server exposes it with
 `Access-Control-Expose-Headers`; a hidden header is treated as absent. Use a versioned or
 immutable object address when the server cannot expose a validator.
 
-On the desktop, a tiled GeoTIFF on this computer too large to hold, with overviews, is read in
-place too: the map draws the part in view at the level it needs. Commands that make a raster from
-it read the file again as they run. **Clip** by an extent reads only the part under the extent,
-at the file's full resolution when that part fits. **Indices**, **Raster Functions** (band math,
+On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The map draws tiles
+from the part in view while the overview loads in the background. Cancel in the status bar stops
+the overview read. The map can still draw source tiles within its cache budget.
+
+In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
+`"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
+Add Data dialog, the Assistant, MCP clients attached to the app and plugins. The command line,
+Python and standalone MCP wait and return the completed size. Identify reports a pending
+overview when it can locate the point in the raster. Run Identify again once the overview is
+ready to get the full-resolution values. After Cancel or an overview read failure, use
+**Reload Data** on a linked local raster—or add the remote address again for a remote COG—before
+running Identify or a spectral query on that layer. Reloading a linked local raster waits for its
+overview to finish before drawing the layer again.
+
+Commands that make a raster from a GeoTIFF read in place require the layer's overview to be ready
+before they reread the file as they run: wait for a pending overview to finish, or after Cancel or
+an overview read failure reload a linked local raster (or add a remote COG address again) first.
+**Clip** by an extent reads only the part under the extent, at the file's full resolution
+when that part fits. **Indices**, **Raster Functions** (band math,
 NDVI, remap, threshold, slope, aspect and hillshade, those over a cell's neighbours reading each
 block with the cells around it), the **Function Editor** with those steps, and **Classification
 Tools** (each class's mean summed from the rows of the file under the training polygons, as

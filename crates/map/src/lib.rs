@@ -271,8 +271,8 @@ pub struct Layer {
     /// What No Fill hid, while it is on: Restore Fill puts back what wasn't changed since.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_hidden_fills")]
     pub hidden_fills: Option<HiddenFills>,
-    /// Draws the stacked strokes in levels (symbol levels): every feature's strokes of one
-    /// [`LineStroke::level`] before any of the next, so road casings join under the cores
+    /// Draws the layer in levels (symbol levels): every feature's strokes, or every point's marks,
+    /// of one [`LineStroke::level`] before any of the next, so road casings join under the cores
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
@@ -2247,7 +2247,7 @@ impl Layer {
     /// Extent in longitude/latitude.
     pub fn extent(&self) -> Extent {
         match (&self.raster, &self.source) {
-            (Some(r), _) => r.data.as_ref().map(|d| d.extent()).unwrap_or(Extent::EMPTY),
+            (Some(r), _) => r.drawing_grid().map(|d| d.extent()).unwrap_or(Extent::EMPTY),
             // A streamed layer's whole extent, not just the part read.
             (None, Some(s)) => s.info().map(|i| i.extent).filter(|e| !e.is_empty()).unwrap_or_else(|| self.dataset.lonlat_extent()),
             (None, None) => self.extent_cache.get(&self.dataset, self.geometry_rev),
@@ -4019,7 +4019,7 @@ impl Map {
             return true;
         }
         let min_pad = if e.width() > 0.0 || e.height() > 0.0 { 1e-6 } else { 0.02 };
-        let m = flat.extent(&e.padded(0.06, min_pad));
+        let m = flat.unnoted().extent(&e.padded(0.06, min_pad));
         if m.is_empty() {
             return false;
         }
@@ -4041,12 +4041,12 @@ impl Map {
     /// Switches projection, keeping the centre and the ground scale.
     /// Bookmarks move with it, so they still show the same place.
     pub fn set_projection(&mut self, p: Projection) {
-        let old = self.flat();
+        let old = self.flat().unnoted();
         let ground_of = |c: &Camera| (old.inverse(c.center).unwrap_or(Coord::new(0.0, 0.0)), c.res * old.ground_per_unit(c.center));
         let camera = ground_of(&self.camera);
         let marks: Vec<_> = self.bookmarks.iter().map(|b| ground_of(&b.camera)).collect();
         self.projection = p;
-        let flat = self.flat();
+        let flat = self.flat().unnoted();
         let place = |cam: &mut Camera, (center, ground): (Coord, f64)| {
             // A centre the new projection can't show moves to its origin.
             cam.center = flat.forward_checked(center).or_else(|| flat.forward(Coord::new(0.0, 0.0))).unwrap_or(Coord::new(0.0, 0.0));
@@ -4350,11 +4350,17 @@ fn drawn_groups(
     };
     let mut grouping = effects::ClusterGrouping::new(distance * res);
     let mut went: Vec<(usize, usize)> = Vec::new();
+    // A point whose class is switched off isn't grouped, as the renderer leaves it.
+    let styler = l.styler(Some(scale));
     for (row, g) in l.projected_cache().iter().enumerate() {
         if rows.get(row) != Some(&true) {
             continue;
         }
-        if let Some(k) = g.as_ref().and_then(|g| effects::cluster_point(g)).and_then(|c| grouping.add(c.x, c.y)) {
+        let Some(c) = g.as_ref().and_then(|g| effects::cluster_point(g)) else { continue };
+        if styler.switched_off(row) {
+            continue;
+        }
+        if let Some(k) = grouping.add(c.x, c.y) {
             went.push((row, k));
         }
     }
@@ -4381,7 +4387,6 @@ fn drawn_groups(
             let (_, _, gap, _) = d.drawn();
             // The globe's sizes are relative to its centre of view: any view size does.
             let sphere = globe.map(|f| (f, globe::Globe::new(camera, 1000.0, 1000.0)));
-            let styler = l.styler(Some(scale));
             // Where the query is, in page pixels: on the globe on its screen, else on the camera's
             // ground. None: anywhere (a place the globe doesn't show).
             let page = |c: Coord| match &sphere {
@@ -5621,6 +5626,8 @@ mod tests {
             other_fills: Vec::new(),
             expression: None,
             keep_order: false,
+            off: Default::default(),
+            other_off: false,
         };
         let back: Layer = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         let Renderer::Unique { class_strokes, other_strokes, .. } = &back.renderer else { panic!("unique renderer expected") };
@@ -5636,6 +5643,7 @@ mod tests {
             class_labels: Default::default(),
             class_strokes: [(0, wild)].into_iter().collect(),
             class_fills: Default::default(),
+            off: Default::default(),
         };
         let back: Layer = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         let Renderer::Graduated { class_strokes, .. } = &back.renderer else { panic!("graduated renderer expected") };
@@ -6830,6 +6838,8 @@ mod tests {
             other_fills: Vec::new(),
             expression: None,
             keep_order: false,
+            off: Default::default(),
+            other_off: false,
         };
         let labels = |l: &Layer, scale| l.shown_legend(scale).map(|v| v.into_iter().map(|e| e.label).collect::<Vec<_>>());
         assert_eq!(labels(l, 1e6), Some(vec!["1".to_string(), "2".to_string()]), "no 9, no <all other values>");

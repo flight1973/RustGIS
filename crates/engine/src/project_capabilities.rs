@@ -72,6 +72,9 @@ impl Project {
         if self.saved_open_layout().is_some() {
             required.push(super::PROJECT_OPEN_LAYOUT);
         }
+        if self.shared.iter().any(|item| item.remote.is_some()) {
+            required.push(super::SHARED_ITEM_REMOTE);
+        }
         for name in style_capabilities(&self.styles) {
             if !required.contains(&name) {
                 required.push(name);
@@ -181,6 +184,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| s.renderer.any_picture(svg_picture)), "svg-markers"),
         // And its class order (#3319): an older reader would apply the style with the classes sorted.
         (styles.iter().any(|s| keeps_class_order(&s.renderer)), UNIQUE_KEEP_ORDER),
+        // And its classes switched off: an older reader would apply the style with them grouped.
+        (styles.iter().any(|s| s.renderer.has_off()), super::CLASSES_OFF),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -517,6 +522,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-text-size", command_uses_text_size),
     ("layout-legend-fit", command_uses_legend_fit),
     ("layout-legend-class-labels", command_uses_legend_class_labels),
+    ("layout-legend-hidden-classes", command_uses_legend_hidden_classes),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
@@ -541,6 +547,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::HEAT_MAP, command_draws_heat_map),
     (super::POINT_CLUSTERS, command_draws_clusters),
     (super::POINT_DISPLACEMENT, command_displaces),
+    (super::DISPLACEMENT_CENTRE_OUTLINE, command_outlines_centre),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
     ("label-stack", command_stacks_labels),
@@ -1124,6 +1131,26 @@ fn command_uses_legend_class_labels(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a legend with its own text for a class.
 fn legend_labels_classes(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_labels_classes()
+}
+
+/// A layout command that leaves a class out of a legend (#3735): an older reader ignores
+/// `hiddenClasses`, and a legend saved with them, listing every class. `null`, an empty list and
+/// an empty object only list them again.
+fn command_uses_legend_hidden_classes(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params
+            .get("hiddenClasses")
+            .and_then(Value::as_object)
+            .is_some_and(|layers| layers.values().filter_map(Value::as_array).any(|classes| !classes.is_empty())),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"hidden_classes\""], legend_hides_classes),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_hidden_classes)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend that leaves a class out.
+fn legend_hides_classes(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_hides_classes()
 }
 
 /// A layout command that gives a legend its own order of layers (#3279): an older reader ignores
@@ -2681,6 +2708,18 @@ fn command_displaces(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.aggregation` that sets a displacement's centre outline (#882 piece 8c): an older
+/// reader ignores the key, drawing it dark grey.
+fn command_outlines_centre(id: &str, params: &Value) -> bool {
+    match id {
+        // Null too, which takes the outline away; and true, which puts it back where it was taken
+        // away, while an older reader, not knowing the key, would leave it away.
+        "layer.aggregation" => params.get("centerOutline").is_some(),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_outlines_centre)),
+        _ => false,
+    }
+}
+
 /// Whether a line layer's widths come from a field (#3684), which an older reader would keep
 /// unused. A mapping kept unused here too (a layer of graphics) draws alike in both.
 fn sizes_lines(layer: &Layer) -> bool {
@@ -2703,6 +2742,16 @@ fn clusters(layer: &Layer) -> bool {
 /// as [`clusters`] is.
 fn displaced(layer: &Layer) -> bool {
     layer.aggregation.as_ref().is_some_and(|a| a.displacement.is_some())
+}
+
+/// Whether a layer's displacement outlines its centre otherwise than dark grey, or not at all
+/// (#882 piece 8c), kept as `displaced` keeps it.
+fn outlines_centre(layer: &Layer) -> bool {
+    layer
+        .aggregation
+        .as_ref()
+        .and_then(|a| a.displacement.as_ref())
+        .is_some_and(|d| d.centre_outline != rustgis_map::effects::Displacement::default().centre_outline)
 }
 
 fn has_lidar_crs_override(layer: &Layer) -> bool {
@@ -2728,6 +2777,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (heat_map(layer), super::HEAT_MAP),
         (clusters(layer), super::POINT_CLUSTERS),
         (displaced(layer), super::POINT_DISPLACEMENT),
+        (outlines_centre(layer), super::DISPLACEMENT_CENTRE_OUTLINE),
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
@@ -2742,6 +2792,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.credit.is_some(), "layer-credit"),
         (raster_scaled(layer), "raster-scaled"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
+        (layer.renderer.has_off(), super::CLASSES_OFF),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -2779,6 +2830,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
+    let mut classes_off = false;
+    let mut centre_outline = false;
     let (mut shadow, mut glow) = (false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
@@ -2853,6 +2906,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         heat |= map.layers.iter().any(heat_map);
         clustered |= map.layers.iter().any(clusters);
         displacing |= map.layers.iter().any(displaced);
+        centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
@@ -2864,6 +2918,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
+        classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -2896,6 +2951,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (heat, super::HEAT_MAP),
         (clustered, super::POINT_CLUSTERS),
         (displacing, super::POINT_DISPLACEMENT),
+        (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
@@ -2906,6 +2962,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (credit, "layer-credit"),
         (scaled, "raster-scaled"),
         (class_order, UNIQUE_KEEP_ORDER),
+        (classes_off, super::CLASSES_OFF),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -2941,6 +2998,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
 fn project_needs_wkt(project: &Project) -> bool {
     let Project {
         first_layer: _,
+        removed_shared_keys: _,
         read_notices: _,
         styles_unread: _,
         halos_unread: _,
@@ -3085,6 +3143,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.anchor.is_some()), "layout-element-anchor"),
         (elements().any(legends_fitting), "layout-legend-fit"),
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
+        (elements().any(legend_hides_classes), "layout-legend-hidden-classes"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
@@ -4370,6 +4429,7 @@ mod tests {
             (&["layout-text-size"], "layout.update", json!({"element": 1, "textSize": 12})),
             (&["layout-legend-fit"], "layout.update", json!({"element": 1, "fit": "adjustSize"})),
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
+            (&["layout-legend-hidden-classes"], "layout.update", json!({"element": 1, "hiddenClasses": {"a": ["x"]}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
@@ -4394,6 +4454,11 @@ mod tests {
             (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
             (&[crate::project::POINT_CLUSTERS], "layer.aggregation", json!({"shape": "cluster"})),
             (&[crate::project::POINT_DISPLACEMENT], "layer.aggregation", json!({"shape": "displacement"})),
+            (
+                &[crate::project::POINT_DISPLACEMENT, crate::project::DISPLACEMENT_CENTRE_OUTLINE],
+                "layer.aggregation",
+                json!({"shape": "displacement", "centerOutline": false}),
+            ),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),

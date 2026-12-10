@@ -148,7 +148,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB or point-cloud (LAS and LAZ) files, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -201,6 +201,31 @@ may be left out, or a fallback shape may be used for a character marker.
 
 **What to do:** Make a font that covers those characters available to RustGIS and draw or export again.
 For Japanese, Chinese or Korean, try Noto Sans CJK.
+
+### `dropped.effect` { #dropped.effect }
+
+A layer's drop shadow or outer glow was left out of a drawing, in whole or in part, because there
+wasn't memory for it, because a tilted view's extrusions cast none of it, or because a shadow's
+offset moved it mostly outside the layer's legend rows.
+
+**Where you see it:** drawing a map on screen, or anything that draws one (a map export, a layout,
+report or presentation, a preview, an animation or a shared item), with a layer that has a drop
+shadow or an outer glow, when:
+
+- there isn't memory for the pictures the effect is cast with, so the layer is drawn without it;
+- a heat map's heat just past the map's edge reaches the effect's pad and there isn't memory for
+  its grid there, so that heat casts none;
+- the view is tilted and the layer's polygons are extruded: the extrusions stood up cast none of
+  it, while the flat map under them draws it. This is said for such a layer whether or not its
+  extrusions are in view;
+- a layout's legend has rows of the layer, and there isn't memory for the pictures a row casts the
+  effect with under its swatch, so the row draws its swatch without it;
+- a layout's legend has rows of the layer, and the shadow's offset moves the swatch's shape more
+  than half out of its row, so the row shows only part of the shadow or none.
+
+**What to do:** Export a smaller map or page, or draw a smaller view, which may leave memory for
+it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded
+layer. In a legend, a taller legend patch or a smaller shadow offset may show it.
 
 ### `dropped.off-page` { #dropped.off-page }
 
@@ -288,6 +313,14 @@ Something that refers to an item that isn't there, such as a layout element or m
 
 **What to do:** Correct the file so it holds the item referred to, or add what was left out again.
 
+### `dropped.symbol-layers` { #dropped.symbol-layers }
+
+Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones.
+
+**Where you see it:** importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it.
+
 ### `dropped.preset-setting` { #dropped.preset-setting }
 
 A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.
@@ -295,6 +328,20 @@ A relief preset held settings this version doesn't apply from a preset (a newer 
 **Where you see it:** applying a Shaded Relief preset (`raster.reliefPreset`), or removing one (`raster.saveReliefPreset` `"remove"`).
 
 **What to do:** Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.
+
+### `dropped.legend-setting` { #dropped.legend-setting }
+
+A legend dropped what it held for a layer, such as its label, its class labels or the classes it
+leaves out, because the layer was renamed to a name another layer already has, and a legend holds
+them by layer name.
+
+**Where you see it:** renaming a layer (`layer.rename`, or `map.setTiles` giving a web layer a
+new name) to the name of another layer on the same map, when a legend gives the renamed layer its
+own label or class labels, or leaves some of its classes out. The legend then treats the renamed
+layer as it treats the other layer of that name.
+
+**What to do:** Rename the layer to a name no other layer has, then set the label, class labels or
+hidden classes on the legend again.
 
 ## Changed
 
@@ -376,6 +423,14 @@ A number or time was rounded to what the format or the field holds.
 
 **What to do:** Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field).
 
+### `changed.grid-step` { #changed.grid-step }
+
+A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).
+
+**Where you see it:** drawing or exporting a layout whose map frame has a graticule with a fine **Interval** (`step`, or `stepY`) over a large extent.
+
+**What to do:** Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.
+
 ### `changed.position` { #changed.position }
 
 Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.
@@ -446,6 +501,14 @@ Some points of a clustered or displaced layer were drawn alone at their own plac
 
 **What to do:** Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped.
 
+### `approximated.levels` { #approximated.levels }
+
+Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, levels of polygon fills not kept, a lone marker drawn at level 0), so where features overlap, one feature's lower marks may cover another's upper ones.
+
+**Where you see it:** drawing a map or exporting it with **Draw strokes in levels** or **Draw marks in levels** on (`layer.strokeLevels`), for a layer read in place from its file, displaced points with marks, or more features than memory lets wait; and importing a QGIS project or style with symbol levels (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest.
+
 ### `approximated.resolution` { #approximated.resolution }
 
 A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).
@@ -486,7 +549,7 @@ data.
 
 The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).
 
-**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores and point-cloud files.
+**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores, GrADS grids and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 

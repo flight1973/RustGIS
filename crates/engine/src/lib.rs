@@ -1079,6 +1079,16 @@ pub struct Session {
     /// The coordinate systems a background export used on its worker thread, as (definition,
     /// label), for [`Session::say_grid_notes`].
     pub(crate) crs_used_elsewhere: Vec<(String, String)>,
+    /// The coordinate systems a background tool's run converted through on its worker thread,
+    /// taken by the command that applies it (`gp.finish`, a script's run taken ahead), for
+    /// [`Session::note_grid_conversions`] after it, as (definition, label).
+    pub(crate) crs_converted_elsewhere: Vec<(String, String)>,
+    /// The systems a command converted through that a missing grid placed and that weren't said
+    /// yet, for [`Session::say_grid_notes`] to say in full without asking again
+    /// ([`Session::note_grid_conversions`]).
+    grid_approximated: Vec<(String, String)>,
+    /// The systems said before that the command converted through again, for the same notice.
+    grid_again: Vec<String>,
     /// When the frame path last looked for missing datum grids ([`Session::say_grid_notes`]).
     grid_notes_checked: Option<web_time::Instant>,
     /// Whether a frame skipped those checks since they last ran, so what it found may wait to be
@@ -1207,6 +1217,11 @@ pub struct Session {
     runs: u64,
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,
+    /// Enabled by the native recovery owner while autosave is on.
+    #[cfg(not(target_arch = "wasm32"))]
+    capture_recovery_file: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_file: Option<journal::SavedBase>,
     #[cfg(not(target_arch = "wasm32"))]
     journal_group: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1290,6 +1305,8 @@ pub struct Session {
     /// Set by [`Session::run_leaving_downloads`]: `layer.addUrl` leaves what it would wait for
     /// to the front end ([`Session::request_url`]), as in the browser.
     leave_downloads: bool,
+    /// This session is attached to an app that completes vector area downloads off the frame.
+    pub vector_area_off_frame: bool,
     /// Set by [`Session::receiving`]: the files the commands run now open were downloaded from an
     /// address reached at this reach, which what they name is held within
     /// ([`Session::file_reach`]).
@@ -1322,6 +1339,9 @@ pub struct Session {
     pub(crate) rerun_requests: Vec<u64>,
     /// How many times the plugin command running now has been run again for its fetches.
     pub(crate) retry_tries: u32,
+    /// The run of the plugin command running again, as its first run was numbered
+    /// (`Calls::in_run`): the POSTs it sent answer it again (#3885). 0 for a first run.
+    pub(crate) retry_run: u64,
     /// Set for [`Session::guarded`] by a command whose failure is no news (a plugin command
     /// undone to run again once its fetches land): no error notice.
     pub(crate) quiet_failure: bool,
@@ -1419,6 +1439,11 @@ pub(crate) struct PendingRun {
     /// When the run started, in milliseconds since 1970.
     pub started: u64,
     pub millis: u64,
+    /// The coordinate systems its worker thread converted through, for the loss of the command
+    /// that applies it ([`Session::note_grid_conversions`]).
+    pub(crate) crs_converted: Vec<(String, String)>,
+    /// The systems its worker thread asked for, as an export's (`Wrote::crs_used`).
+    pub(crate) crs_used: Vec<(String, String)>,
 }
 
 /// Empties the windows of a project's streamed layers (they are read again from their sources).
@@ -1710,6 +1735,9 @@ impl Session {
             crs_notes_said: Vec::new(),
             grid_pairs: Vec::new(),
             crs_used_elsewhere: Vec::new(),
+            crs_converted_elsewhere: Vec::new(),
+            grid_approximated: Vec::new(),
+            grid_again: Vec::new(),
             grid_notes_checked: None,
             frame_notes_owed: false,
             unplaced_checked: Default::default(),
@@ -1771,6 +1799,10 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             on_journal: None,
             #[cfg(not(target_arch = "wasm32"))]
+            capture_recovery_file: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            recovery_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
             journal_group: 0,
             #[cfg(not(target_arch = "wasm32"))]
             journal_replay: None,
@@ -1808,6 +1840,7 @@ impl Session {
             request_only: false,
             shared_steps: StepTally::default(),
             leave_downloads: false,
+            vector_area_off_frame: false,
             received: None,
             saved_secrets_opted_in: false,
             plugin_retries: Vec::new(),
@@ -1820,6 +1853,7 @@ impl Session {
             rerun_said: Vec::new(),
             rerun_requests: Vec::new(),
             retry_tries: 0,
+            retry_run: 0,
             quiet_failure: false,
             #[cfg(not(target_arch = "wasm32"))]
             sql_results: Vec::new(),
@@ -1917,9 +1951,8 @@ impl Session {
         self.downloaded_reach.push((id, reach));
     }
 
-    /// Hands over a download read already (an ArcGIS layer's protocol buffer pages, joined, see
-    /// [`ogc::Step::Decoded`](rustgis_data::ogc::Step::Decoded)), for `layer.addDownload {"id"}`
-    /// as [`Session::download_landed`] does.
+    /// Hands over a decoded vector area or a service layer's joined feature pages for
+    /// `layer.addDownload {"id"}`, as [`Session::download_landed`] does for bytes.
     pub fn download_landed_read(&mut self, id: u64, dataset: rustgis_data::Dataset, report: rustgis_data::ReadReport) -> bool {
         let landed = self.landed(id);
         if landed {
@@ -2011,7 +2044,8 @@ impl Session {
     /// Runs a command as [`Session::run`] does, except that the downloads `layer.addUrl` would
     /// wait for (on the desktop) are left to the front end, as in the browser: the app runs the
     /// commands of plugins this way, so a plugin adding data by address doesn't freeze it. The
-    /// command line, scripts and the assistant run commands that wait, and see what was added.
+    /// Headless callers can let commands wait and see what was added. An attached app also
+    /// defers vector area reads made directly on its session, including by the assistant.
     pub fn run_leaving_downloads(&mut self, id: &str, params: &serde_json::Value) -> CmdResult {
         self.with_deferred_downloads(|s| s.run(id, params))
     }
@@ -2324,7 +2358,12 @@ impl Session {
             let files_before: Vec<String> = self.mbtiles_files().map(str::to_string).collect();
             let history_before = self.history_position();
             let kept_before = self.undo.len() + self.redo.len();
+            // What frames drew since the last command isn't this command's conversion.
+            let _ = rustgis_data::raster::crs::take_converted();
+            self.crs_converted_elsewhere.clear();
             let res = self.with_unread_bools(source, run);
+            let mut converted = rustgis_data::raster::crs::take_approximated();
+            converted.append(&mut self.crs_converted_elsewhere);
             self.beyond_said = None;
             // Whichever command took its last layer away (removed, undone, the project closed):
             // the file can now be moved or replaced, so what was read of it is forgotten too.
@@ -2349,7 +2388,11 @@ impl Session {
             }
             // What the session holds now, for the limits that plan for what is left (#2431).
             self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
-            // And the coordinate systems that needed a missing datum grid, after every command.
+            // And the coordinate systems that needed a missing datum grid, after every command:
+            // those said before again when its data went through them, not when it only drew.
+            if self.converts_data(id) {
+                self.note_grid_conversions(&converted);
+            }
             self.say_grid_notes();
             self.say_unplaced();
             self.say_public_only_full();
@@ -2976,6 +3019,8 @@ impl Session {
                 let committed = std::mem::replace(&mut self.project, snap);
                 self.keep_read_notes(&committed);
                 let sync_changed = self.keep_synced(&committed);
+                // Not into another project's: one opened during the command keeps its own items.
+                let remote_kept = self.opened == opened && self.keep_shared_remote(&committed);
                 (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = trust;
                 self.active_layout = open_layout;
                 self.active_layer = open_layer;
@@ -3037,6 +3082,9 @@ impl Session {
                 if sync_changed {
                     self.mark_unsaved();
                     self.warn("Source-file records were kept: rolling back a command does not undo its file writes");
+                }
+                if remote_kept {
+                    self.mark_unsaved();
                 }
                 if recorded_failure || sync_changed {
                     if self.depth == 0 && self.project.gp_history.len() > 500 {
@@ -3398,10 +3446,12 @@ impl Session {
             self.notify_text(message, true);
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut preview_notices = Vec::new();
         let mut assumed_rgb = 0u32;
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
+                rl.poll_preview_hold();
                 if let Some(e) = rl.error_unsaid() {
                     failed.push((l.name.clone(), e));
                 }
@@ -3409,9 +3459,17 @@ impl Session {
                 if !dropped_here.is_empty() {
                     dropped.push((l.name.clone(), dropped_here));
                 }
+                assumed_rgb = assumed_rgb.saturating_add(u32::from(rl.assumed_rgb_unsaid()));
+                if rl.take_landed_preview() {
+                    preview_notices.extend(cmd::raster::take_read_notices(&l.name, rl, None));
+                    continue;
+                }
+                // Its overview failed or was cancelled: what reading its header lost, said once.
+                if let Some(grid) = rl.take_dropped_preview() {
+                    lost.extend(grid.lost.iter().cloned().map(|what| (l.name.clone(), what)));
+                }
                 let (in_place, tiled) = (rl.reads_in_place(), rl.tiled);
                 lost.extend(rl.lost_unsaid().into_iter().map(|what| (l.name.clone(), what)));
-                assumed_rgb = assumed_rgb.saturating_add(u32::from(rl.assumed_rgb_unsaid()));
                 let Some(d) = rl.pixels_unsaid() else { continue };
                 if let Some(what) = in_place.then(|| in_place_overview(&d, tiled)).flatten() {
                     held.push((l.name.clone(), what));
@@ -3467,6 +3525,9 @@ impl Session {
         }
         // What a header left out, as adding the layer says it (one notice a kind, with counts).
         cmd::raster::say_losses(self, lost);
+        for notice in preview_notices {
+            self.say_read(notice);
+        }
         self.notify_counted(
             Some(rustgis_data::loss::LossCode::AssumedBandColours),
             "{n} raster layer(s) use an assumed RGB mapping. See the band choices in Symbology.",
@@ -3681,6 +3742,39 @@ impl Session {
         }
     }
 
+    /// Whether command `id` makes or changes data, whose coordinates a conversion places: one
+    /// that changes the project or writes or reads files (an export, a package), or a plugin's.
+    /// Not the app's own (`ui.*`), nor one that only shows the map (a zoom draws through the same
+    /// conversions). A conversion that only places the camera (the map's projection, a map
+    /// link's) or checks is left unnoted where it is made.
+    pub(crate) fn converts_data(&self, id: &str) -> bool {
+        if id.starts_with("ui.") {
+            return false;
+        }
+        id.starts_with(rustgis_plugins::PREFIX)
+            || self.registry.get(id).is_some_and(|spec| {
+                spec.changes_project() || spec.effects.contains(policy::Effect::Files) || spec.effects.contains(policy::Effect::Replaces)
+            })
+    }
+
+    /// Notes, for the [`Self::say_grid_notes`] that follows, the systems a command's data went
+    /// through that a missing datum grid placed (`converted`, as
+    /// [`rustgis_data::raster::crs::take_approximated`] gives them, decided where they were
+    /// converted): those not said yet are said in full, without asking again whether they need a
+    /// grid (one may have arrived since), and those said before are counted in the same notice,
+    /// so a command's own notices (Python's, MCP's, `--strict`) hold its loss, once.
+    pub(crate) fn note_grid_conversions(&mut self, converted: &[(String, String)]) {
+        for (def, label) in converted {
+            if self.crs_notes_said.contains(def) {
+                if !self.grid_again.contains(def) {
+                    self.grid_again.push(def.clone());
+                }
+            } else if !self.grid_approximated.iter().any(|(d, _)| d == def) {
+                self.grid_approximated.push((def.clone(), label.clone()));
+            }
+        }
+    }
+
     /// Says, once per system, that a coordinate system this project uses (a map's projection, a
     /// layer's or a raster's) or a command used (an export's target, on its worker thread too)
     /// needed a datum grid RustGIS doesn't have, so a less accurate transformation placed it:
@@ -3691,6 +3785,23 @@ impl Session {
         // system, a grid's, a calculation's), and on a background export's.
         let mut used = take_used();
         used.append(&mut self.crs_used_elsewhere);
+        // Those a command's data went through that a missing grid placed then
+        // ([`Self::note_grid_conversions`]): said without asking again.
+        let approximated = std::mem::take(&mut self.grid_approximated);
+        let again = std::mem::take(&mut self.grid_again).len();
+        // Each form a key of its own, to be translated whole.
+        let (also, short) = if again == 1 {
+            (
+                "{notice}; {count} coordinate system said before placed this data too",
+                "{count} coordinate system placed this data by a less accurate datum transformation, for want of a grid, as said before",
+            )
+        } else {
+            (
+                "{notice}; {count} coordinate systems said before placed this data too",
+                "{count} coordinate systems placed this data by a less accurate datum transformation, for want of a grid, as said before",
+            )
+        };
+        used.extend(approximated.iter().cloned());
         // Each system once: this runs after every frame.
         let mut codes: Vec<&str> = Vec::new();
         let mut systems: Vec<rustgis_data::raster::Crs> = Vec::new();
@@ -3701,7 +3812,8 @@ impl Session {
                 codes.push(code);
             }
             for layer in &map.layers {
-                let raster = layer.raster.as_ref().and_then(|r| r.data.as_ref()).map(|r| r.crs);
+                // A preview's grid too: its overview may still be on its way.
+                let raster = layer.raster.as_ref().and_then(|r| r.drawing_grid()).map(|r| r.crs);
                 for crs in layer.dataset.crs.into_iter().chain(raster) {
                     if !systems.contains(&crs) {
                         systems.push(crs);
@@ -3719,7 +3831,10 @@ impl Session {
         // By definition: two typed systems share a label ("Custom PROJ").
         let mut found: Vec<(String, String)> = Vec::new();
         for (def, label) in used {
-            if !found.iter().any(|(d, _)| *d == def) && !self.crs_notes_said.contains(&def) && needs_a_missing_grid(&def) {
+            if !found.iter().any(|(d, _)| *d == def)
+                && !self.crs_notes_said.contains(&def)
+                && (approximated.iter().any(|(d, _)| *d == def) || needs_a_missing_grid(&def))
+            {
                 found.push((def, label));
             }
         }
@@ -3778,11 +3893,18 @@ impl Session {
                 String::new()
             };
             // A few named, each cut, and the rest counted: the notice stays short however many.
-            self.notify_loss(
-                rustgis_data::loss::LossCode::ApproximatedTransformation,
-                format!("{}{tail}", grid_notes_text(labels.len(), &names_said(&labels))).into(),
-            );
+            // Those said before that the command went through again are counted in it: one
+            // notice of the loss per command.
+            let full: notice_text::NoticeText = format!("{}{tail}", grid_notes_text(labels.len(), &names_said(&labels))).into();
+            let text = match again {
+                0 => full,
+                _ => notice_text::NoticeText::format(also, [("notice", full), ("count", again.to_string().into())]),
+            };
+            self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
             self.crs_notes_said.extend(found.into_iter().map(|(def, _)| def));
+        } else if again > 0 {
+            let text = notice_text::NoticeText::format(short, [("count", again.to_string().into())]);
+            self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
         }
         let (failed, shown) = rustgis_data::raster::crs::rebuild_failures_since(&mut self.rebuild_failures_seen);
         if failed > 0 {
@@ -3853,7 +3975,7 @@ impl Session {
                 add(rustgis_map::projection::transformer_key(&def, &label), crs);
             }
             for layer in &map.layers {
-                let raster = layer.raster.as_ref().and_then(|r| r.data.as_ref()).map(|r| r.crs);
+                let raster = layer.raster.as_ref().and_then(|r| r.drawing_grid()).map(|r| r.crs);
                 for crs in layer.dataset.crs.into_iter().chain(raster) {
                     if let Some((def, _)) = definition_and_label(crs) {
                         add(def, crs);
@@ -4549,6 +4671,10 @@ impl Session {
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
+        // Only within one project: a step that opened another (a task's) swaps whole projects.
+        if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
+            self.mark_unsaved();
+        }
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.redo.push((
             cur,
@@ -4591,6 +4717,10 @@ impl Session {
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
+        // Only within one project: a step that opened another (a task's) swaps whole projects.
+        if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
+            self.mark_unsaved();
+        }
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.undo.push((
             cur,
@@ -4663,6 +4793,36 @@ impl Session {
             }
         }
         changed
+    }
+
+    /// The highest shared item id the project or a step of its Undo and Redo holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn highest_shared_id(&self) -> u32 {
+        self.undo.iter().chain(&self.redo).flat_map(|step| &step.0.shared).chain(&self.project.shared).map(|i| i.id).max().unwrap_or(0)
+    }
+
+    /// After undo, redo or a failed command's rollback swaps the project: the shared items
+    /// published to a server stay as they are in `before`, as restoring the project doesn't change
+    /// the server, and each holds the key its next publish updates by. One `share.removeItem`
+    /// took out comes back when the restored project is from before the removal, and goes when
+    /// it is from after. Returns whether the restored project took a different list, which then
+    /// needs saving.
+    fn keep_shared_remote(&mut self, before: &Project) -> bool {
+        let removed =
+            |p: &Project, i: &cmd::sharing::SharedItem| i.remote.as_ref().is_some_and(|r| p.removed_shared_keys.contains(&r.dataset_key));
+        let mut live: Vec<_> = before.shared.iter().filter(|i| i.remote.is_some() && !removed(&self.project, i)).cloned().collect();
+        let back: Vec<_> =
+            self.project.shared.iter().filter(|i| removed(before, i) && !live.iter().any(|l| l.id == i.id)).cloned().collect();
+        live.extend(back);
+        live.sort_by_key(|i| i.id);
+        if self.project.shared.iter().filter(|i| i.remote.is_some()).eq(live.iter()) {
+            return false;
+        }
+        self.project.shared.retain(|i| i.remote.is_none() && !live.iter().any(|l| l.id == i.id));
+        self.project.shared.extend(live);
+        self.project.shared.sort_by_key(|i| i.id);
+        cmd::sharing::keep_within_limit(&mut self.project.shared);
+        true
     }
 
     /// After undo or redo swaps the project: the tile layer picked in the Layers pane stays the one
@@ -4779,12 +4939,14 @@ impl Session {
 
     /// Moves every other map to the active map's centre and scale (View › Link Views).
     pub fn sync_linked_views(&mut self) {
-        let (c, scale, active) = (self.map().center_lonlat(), self.scale(), self.project.active_map);
+        let active_map = self.map();
+        let c = active_map.flat().unnoted().inverse(active_map.camera.center).unwrap_or(rustgis_geom::Coord::new(0.0, 0.0));
+        let (scale, active) = (self.scale(), self.project.active_map);
         for (i, m) in self.project.maps.iter_mut().enumerate() {
             if i == active || m.projection.is_globe() {
                 continue;
             }
-            if let Some(mc) = m.to_map(c) {
+            if let Some(mc) = m.flat().unnoted().forward_checked(c) {
                 m.camera.center = mc;
                 m.set_scale(scale);
             }
