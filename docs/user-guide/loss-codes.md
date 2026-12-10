@@ -250,7 +250,7 @@ The PDF renderer could not draw some content, a mask or an annotation, so it was
 
 ### `dropped.placement` { #dropped.placement }
 
-A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict), so the page opens without them.
+A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.
 
 **What to do:** Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport.
 

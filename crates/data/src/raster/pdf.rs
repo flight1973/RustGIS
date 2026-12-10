@@ -429,9 +429,9 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
             {
                 out.lost.push(format!(
                     "PDF layer '{}' is opened as its name reads now; '{}', which RustGIS 0.9.0 read as '{}', may be the one a project saved by 0.9.0 meant",
-                    shown_name(&a.name),
-                    shown_name(&b.name),
-                    shown_name(o)
+                    crate::loss::shown(&a.name),
+                    crate::loss::shown(&b.name),
+                    crate::loss::shown(o)
                 ));
             }
             vec![now.or(then).ok_or_else(|| DataError::Format(format!("no PDF layer '{o}' on page {number}")))?]
@@ -467,7 +467,7 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
             let (name, raster) = (r.name.clone(), if place { place_by_viewport(r, page, scale, share) } else { r });
             out.layers.push(PdfLayer { name, visible, subdataset: format!("{number}{LAYER_MARK}{key}"), raster });
         } else if !key.is_empty() {
-            empty.push(format!("'{}'", shown_name(key)));
+            empty.push(format!("'{}'", crate::loss::shown(key)));
         }
     };
     // What `hayro` warns of: each layer's drawing has what the drawing under it has too (that of
@@ -1341,12 +1341,6 @@ fn name_text(bytes: &[u8]) -> String {
     text
 }
 
-/// A layer's name as a notice shows it: its control characters (C0, DEL and C1), which could
-/// drive a terminal, written as `\u{..}` escapes; every other character as it is.
-fn shown_name(name: &str) -> String {
-    name.chars().map(|c| if c.is_control() { c.escape_unicode().to_string() } else { c.to_string() }).collect()
-}
-
 /// Whether `hayro` loads `font`, whose program is in the file, in a stand-in: it can't read the
 /// program, and asks for a font it carries instead. Loaded as `hayro` loads it, again (the
 /// search runs only when `hayro` asked for a font it carries; [`FontSearch::rejected`] bounds
@@ -1746,6 +1740,13 @@ fn place_by_viewport(mut r: Raster, page: &Page<'_>, scale: f64, max: usize) -> 
                     placed.lost.push(format!("{unusable} of its map frames have coordinates that can't be used ({why}, the first)"));
                 }
                 placed.lost.extend(v.note);
+                // Its OGC frames may place an inset the viewports don't: said, not read.
+                if frames {
+                    placed.lost.push(crate::loss::Note::loss(
+                        crate::loss::LossCode::DroppedPlacement,
+                        "its map frames in a form RustGIS doesn't read (OGC /LGIDict) are left out: it is placed by its ISO viewport",
+                    ));
+                }
                 if off > 1.0 {
                     placed.lost.push(format!("its map frame's corners don't lie on one flat grid: placed to within {off:.0} pixels"));
                 }
@@ -2011,9 +2012,18 @@ mod tests {
             let r = read_bytes("lgi", tiny_pdf("0 0 72 36", none), None, true).unwrap();
             assert!(!r.georeferenced && r.lost.is_empty(), "{none}: {:?}", r.lost);
         }
-        // An ISO viewport beside it places the page, and nothing is said of the other.
+        // An ISO viewport beside it places the page; the other's frames, which may place
+        // something else, are said as left out.
         let both = format!("/LGIDict {lgi} {}", geo("/Type /GEOGCS /EPSG 4326"));
         let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &both), None, true).unwrap();
+        assert!(r.georeferenced, "{:?}", r.lost);
+        assert_eq!(
+            r.lost.texts().collect::<Vec<_>>(),
+            ["its map frames in a form RustGIS doesn't read (OGC /LGIDict) are left out: it is placed by its ISO viewport"]
+        );
+        assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedPlacement));
+        // The viewport alone: nothing said.
+        let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &geo("/Type /GEOGCS /EPSG 4326")), None, true).unwrap();
         assert!(r.georeferenced && r.lost.is_empty(), "{:?}", r.lost);
         // One that can't be used (it gives no system): both are said.
         let both = format!("/LGIDict {lgi} {}", geo("/Type /GEOGCS"));
@@ -3047,8 +3057,8 @@ mod tests {
     /// A layer's name in a notice can't carry a terminal's control characters.
     #[test]
     fn a_layer_name_shown_in_a_notice_escapes_its_controls() {
-        assert_eq!(shown_name("Roads #2 Água"), "Roads #2 Água");
-        assert_eq!(shown_name("A\u{1B}[31mB\u{7}\u{9B}"), "A\\u{1b}[31mB\\u{7}\\u{9b}");
+        assert_eq!(crate::loss::shown("Roads #2 Água"), "Roads #2 Água");
+        assert_eq!(crate::loss::shown("A\u{1B}[31mB\u{7}\u{9B}"), "A\\u{1b}[31mB\\u{7}\\u{9b}");
     }
 
     #[test]

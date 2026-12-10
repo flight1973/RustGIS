@@ -398,6 +398,22 @@ fn a_table_name_that_cant_be_read_is_said() {
     let note = report.messages.iter().find(|m| m.as_str() == said);
     assert_eq!(note.map(|n| n.loss), Some(Some(crate::loss::LossCode::ChangedEncoding)), "{:?}", report.messages);
     assert!(!layers[1].1.messages.iter().any(|m| m.contains("couldn't be read")), "{:?}", layers[1].1.messages);
+    // A control character in the name: kept in the layer's name, escaped in the notice.
+    let catalog = &mut files[0].1;
+    catalog[at] = 0x1B;
+    catalog[at + 1] = 0xFF;
+    let layers = read_files(&files).unwrap();
+    let (ds, report) = &layers[0];
+    assert_eq!(ds.name, "\u{1B}\u{FFFD}ab");
+    let said = "\\u{1b}\u{FFFD}ab: 1 character of its name couldn't be read: replaced or left out";
+    assert!(report.messages.iter().any(|m| m.as_str() == said), "{:?}", report.messages);
+    assert!(!report.messages.iter().any(|m| m.contains("\u{1B}")), "{:?}", report.messages);
+}
+
+/// With no WKT left, nothing says a WKT might have placed the layer.
+#[test]
+fn no_wkt_left_places_nothing_otherwise() {
+    assert_eq!(placed_beside(Some(4326), None), "");
 }
 
 /// A text value with bytes that aren't its encoding (UTF-8 in this table) is read with them

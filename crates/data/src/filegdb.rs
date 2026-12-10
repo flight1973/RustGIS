@@ -123,7 +123,8 @@ fn encoding(table: &str, what: &str, n: usize) -> crate::loss::Note {
     crate::loss::Note::loss(
         crate::loss::LossCode::ChangedEncoding,
         format!(
-            "{table}: {} of {what} couldn't be read: replaced or left out",
+            "{}: {} of {what} couldn't be read: replaced or left out",
+            crate::loss::shown(table),
             if n == 1 { "1 character".to_string() } else { format!("{n} characters") }
         ),
     )
@@ -315,6 +316,8 @@ fn code_crs(code: Option<u32>) -> Option<(Option<Crs>, Option<Transformer>)> {
 /// the WKT might have placed it otherwise; where the WKT places it, nothing.
 pub(crate) fn placed_beside(code: Option<u32>, wkt: Option<&str>) -> &'static str {
     match (placed_by_code(code, wkt), wkt.is_some_and(crate::raster::wkt::parses)) {
+        // No WKT left to have placed it otherwise.
+        (true, false) if wkt.is_none() => "",
         (true, true) => "; the layer is placed by its code, and the WKT read only for what the code doesn't apply",
         (true, false) => {
             "; with them the WKT can't be read, so the layer is placed by its code, and the WKT might have placed it otherwise"
@@ -376,6 +379,8 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
 /// coordinate system says, and how multipatches are drawn. Every other note is the table's own,
 /// said by its name.
 fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Option<(Dataset, ReadReport, Vec<crate::loss::Note>)>> {
+    // The layer keeps its name as read; the notices show it with its control characters escaped.
+    let (layer_name, name) = (name, &crate::loss::shown(name));
     let table = Table::parse(t)?;
     let rows = row_offsets(x)?;
     let mut report = ReadReport::default();
@@ -470,7 +475,7 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
     if rows.is_empty() && fields.is_empty() {
         return Ok(None);
     }
-    let mut ds = Dataset::new(name, layer_type, fields);
+    let mut ds = Dataset::new(layer_name, layer_type, fields);
     // A multipatch's heights are kept as fields and noted below; its measures aren't.
     let zm = table.geometry.is_some() && (table.has_m || (table.has_z && table.shape != Shape::Multipatch));
     ds.crs = crs;

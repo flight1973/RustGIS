@@ -404,7 +404,7 @@ loss_codes! {
     DroppedPlacement => (
         "dropped.placement",
         Dropped,
-        "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict), so the page opens without them.",
+        "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.",
         "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
     ),
     ApproximatedPdfFont => (
@@ -546,6 +546,13 @@ impl Note {
     pub fn ends_with(&self, pattern: &str) -> bool {
         self.text.ends_with(pattern)
     }
+}
+
+/// A name read from a file (a layer's, a table's) as a notice shows it: its control characters
+/// (C0, DEL and C1), which could drive a terminal, written as `\u{..}` escapes; every other
+/// character as it is.
+pub(crate) fn shown(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { c.escape_unicode().to_string() } else { c.to_string() }).collect()
 }
 
 impl From<String> for Note {
