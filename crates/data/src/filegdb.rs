@@ -710,7 +710,7 @@ impl<'a> Cur<'a> {
 }
 
 /// UTF-8 text, and how many runs of bytes that aren't UTF-8 were each replaced (U+FFFD).
-fn utf8_text(b: &[u8]) -> (String, usize) {
+pub(crate) fn utf8_text(b: &[u8]) -> (String, usize) {
     let (mut text, mut bad) = (String::with_capacity(b.len()), 0);
     for chunk in b.utf8_chunks() {
         text.push_str(chunk.valid());

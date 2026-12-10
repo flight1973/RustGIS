@@ -476,9 +476,17 @@ fn a_wkt_that_isnt_utf8_is_said() {
     let (_, report) = read(&bytes, "t").unwrap();
     assert_eq!(
         report.messages.first().map(|m| m.as_str()),
-        Some("the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD")
+        Some("the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD")
     );
     assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::ChangedEncoding));
+    // Two runs of bytes that can't be read: counted.
+    let two = b"GEOGCS[\"GCS_WGS_1984\xff\",DATUM[\"D_WGS_1984\xfe\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]";
+    let bytes = answer(&[message(8, &message(5, two)), transform(false, 1.0, 0.0, 0.0), feature(&[geometry(&[], &[1, 2])])]);
+    let (_, report) = read(&bytes, "t").unwrap();
+    assert_eq!(
+        report.messages.first().map(|m| m.as_str()),
+        Some("the coordinate system's WKT isn't valid UTF-8: 2 characters replaced with U+FFFD")
+    );
     // On a page with no geometry, nothing is placed in the system: said, without a code.
     let rows = answer(&[message(8, &message(5, wkt)), transform(false, 1.0, 0.0, 0.0), feature(&[])]);
     let (_, report) = read(&rows, "t").unwrap();
@@ -495,7 +503,7 @@ fn a_wkt_that_isnt_utf8_is_said() {
     let (_, report) = read(&with_code(wkt), "t").unwrap();
     assert_eq!(
         report.messages.texts().collect::<Vec<_>>(),
-        ["the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD; \
+        ["the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
              the layer is placed by its code, and the WKT read only for what the code doesn't apply"]
     );
     // The same WKT in UTF-8: nothing to say.
@@ -536,7 +544,7 @@ fn a_wkts_own_shift_wins_over_its_wkid() {
     assert!(messages.iter().any(|m| m.contains("isn't valid UTF-8")), "{messages:?}");
     // The same byte in the code's own WKT gives no other shift: the code is read, and what the WKT
     // lost is said with that, as the WKT is still read for what the code doesn't apply.
-    let by_code_note = "the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD; \
+    let by_code_note = "the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
                         the layer is placed by its code, and the WKT read only for what the code doesn't apply";
     let not_utf8 = [b"PROJCS[\"\xff", bng.strip_prefix("PROJCS[\"").unwrap().as_bytes()].concat();
     let (p, messages) = at(&page([number(1, 27700), message(5, &not_utf8)].concat()));
@@ -548,7 +556,7 @@ fn a_wkts_own_shift_wins_over_its_wkid() {
     assert!(messages.is_empty(), "{messages:?}");
     // A byte that breaks the WKT: the code is read, and it's said that the WKT, unread, might have
     // placed it otherwise.
-    let broken_note = "the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD; \
+    let broken_note = "the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
                        with them the WKT can't be read, so the layer is placed by its code, and the WKT might have placed it otherwise";
     let broken = [b"PROJCS\xff\"", other.strip_prefix("PROJCS[\"").unwrap().as_bytes()].concat();
     assert!(!crate::raster::wkt::parses(&String::from_utf8_lossy(&broken)));

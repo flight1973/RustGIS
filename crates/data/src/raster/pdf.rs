@@ -428,8 +428,10 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
                 && a.id != b.id
             {
                 out.lost.push(format!(
-                    "PDF layer '{}' is opened as its name reads now; '{}', which RustGIS 0.9.0 read as '{o}', may be the one a project saved by 0.9.0 meant",
-                    a.name, b.name
+                    "PDF layer '{}' is opened as its name reads now; '{}', which RustGIS 0.9.0 read as '{}', may be the one a project saved by 0.9.0 meant",
+                    shown_name(&a.name),
+                    shown_name(&b.name),
+                    shown_name(o)
                 ));
             }
             vec![now.or(then).ok_or_else(|| DataError::Format(format!("no PDF layer '{o}' on page {number}")))?]
@@ -465,7 +467,7 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
             let (name, raster) = (r.name.clone(), if place { place_by_viewport(r, page, scale, share) } else { r });
             out.layers.push(PdfLayer { name, visible, subdataset: format!("{number}{LAYER_MARK}{key}"), raster });
         } else if !key.is_empty() {
-            empty.push(format!("'{key}'"));
+            empty.push(format!("'{}'", shown_name(&key)));
         }
     };
     // What `hayro` warns of: each layer's drawing has what the drawing under it has too (that of
@@ -1337,6 +1339,12 @@ fn name_text(bytes: &[u8]) -> String {
         text.push_str(&hex(chunk.invalid()));
     }
     text
+}
+
+/// A layer's name as a notice shows it: its control characters (C0, DEL and C1), which could
+/// drive a terminal, written as `\u{..}` escapes; every other character as it is.
+fn shown_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { c.escape_unicode().to_string() } else { c.to_string() }).collect()
 }
 
 /// Whether `hayro` loads `font`, whose program is in the file, in a stand-in: it can't read the
@@ -3034,6 +3042,13 @@ mod tests {
         assert_eq!(all.layers[0].name.chars().count(), MAX_NAME + 1);
         let said = format!("1 PDF layer names are cut to {MAX_NAME} characters");
         assert!(all.lost.says(&said), "{:?}", all.lost);
+    }
+
+    /// A layer's name in a notice can't carry a terminal's control characters.
+    #[test]
+    fn a_layer_name_shown_in_a_notice_escapes_its_controls() {
+        assert_eq!(shown_name("Roads #2 Água"), "Roads #2 Água");
+        assert_eq!(shown_name("A\u{1B}[31mB\u{7}\u{9B}"), "A\\u{1b}[31mB\\u{7}\\u{9b}");
     }
 
     #[test]
