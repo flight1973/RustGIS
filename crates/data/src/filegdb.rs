@@ -490,6 +490,8 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
     let mut no_footprint = 0usize;
     // Shapes decoded, a multipatch's too (its M values go even when it has no footprint).
     let mut decoded = 0usize;
+    // Multipatches drawn as a footprint or the outline of their points.
+    let mut drawn_flat = 0usize;
     let mut bad_geometries = 0usize;
     let mut unread_dates = Vec::new();
     let mut rounded_dates = Vec::new();
@@ -534,6 +536,7 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
                     wall_hulls += usize::from(patch.hull == Some(Hull::NoFaces));
                     unmerged += usize::from(patch.hull == Some(Hull::Unmerged));
                     no_footprint += usize::from(patch.footprint.is_none() && patch.has_points);
+                    drawn_flat += usize::from(patch.footprint.is_some());
                     geometry = patch.footprint;
                 }
                 Ok(Decoded::Empty) => {}
@@ -583,9 +586,9 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
         report.messages.extend(dropped);
     }
     if patches {
-        // A loss only when a multipatch was read: for a table without one it only says how.
+        // A loss only when a multipatch was drawn flat: for a table without one it only says how.
         let text = "3D multipatches are drawn as their footprints, with their lowest and highest Z in z_min and z_max, and the difference in height";
-        let how = if decoded > 0 {
+        let how = if drawn_flat > 0 {
             crate::loss::Note::loss(crate::loss::LossCode::ApproximatedMultipatch, text.to_string())
         } else {
             crate::loss::Note::from(text)

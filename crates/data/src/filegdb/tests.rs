@@ -528,6 +528,11 @@ fn a_multipatch_is_its_footprint_with_its_heights() {
     let layers = read_files(&files).unwrap();
     let how = layers[0].1.messages.iter().find(|m| m.contains("footprints")).map(|m| m.loss);
     assert_eq!(how, Some(None), "{:?}", layers[0].1);
+    // Nor does one whose only multipatch has no points.
+    let files = geodatabase(vec![("Buildings", table(9 | 0x8000_0000, &fields, &[vec![V::Blob(multipatch(&[])), V::Text(Some("none"))]]))]);
+    let layers = read_files(&files).unwrap();
+    let how = layers[0].1.messages.iter().find(|m| m.contains("footprints")).map(|m| m.loss);
+    assert_eq!(how, Some(None), "{:?}", layers[0].1);
 }
 
 /// A multipatch whose points outline no area (too few, or a wall standing in a straight line) is
