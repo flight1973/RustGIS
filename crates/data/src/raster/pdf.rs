@@ -386,9 +386,10 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
         return Ok(out);
     }
     out.lost.extend(more_pages(number, count));
-    match unreadable {
-        0 => {}
-        n => out.lost.push(crate::loss::Note::loss(
+    // Opening the content in no layer uses no layer's name.
+    match (unreadable, only) {
+        (0, _) | (_, Some("")) => {}
+        (n, _) => out.lost.push(crate::loss::Note::loss(
             crate::loss::LossCode::ChangedEncoding,
             format!("{} of its PDF layer names couldn't be read: replaced or left out", characters(n)),
         )),
@@ -1071,9 +1072,12 @@ impl<'a> FontSearch<'a> {
                 TypedInstruction::SetGraphicsState(g) => {
                     let state = res.states.get::<Dict<'a>>(g.0);
                     // A graphics state may choose the font itself (`/Font [font size]`), as `Tf` does.
-                    if let Some(font) =
-                        state.as_ref().and_then(|s| s.get::<Array<'a>>(b"Font".as_slice())).and_then(|a| a.iter::<Dict<'a>>().next())
-                    {
+                    if let Some(font) = state.as_ref().and_then(|s| s.get::<Array<'a>>(b"Font".as_slice())).and_then(|a| {
+                        // The font, then its size: `hayro` takes neither without a number for the size.
+                        let mut entries = a.flex_iter();
+                        let font = entries.next::<Dict<'a>>()?;
+                        entries.next::<f64>().map(|_| font)
+                    }) {
                         if !self.spend() {
                             return;
                         }
@@ -1133,8 +1137,11 @@ impl<'a> FontSearch<'a> {
     /// them `hayro` loads isn't known here), as `hayro` decodes it again on each load: a program
     /// is decoded here the first time to learn that, once its stored size is within what is
     /// left, and its size kept for later loads ([`FontSearch::program_sizes`]), so many fonts
-    /// sharing one program each spend it. At most [`FONT_SEARCH_PROGRAMS`] loads. Past those, or
-    /// the bytes left, the search stops and the font isn't loaded.
+    /// sharing one program each spend it, and the first decode spends it once more. At most
+    /// [`FONT_SEARCH_PROGRAMS`] loads. Past those, or the bytes left, the search stops and the
+    /// font isn't loaded. The budget is checked after each decode, not before: a program whose
+    /// stored size is within it can still decode to more, unbounded as the content streams are
+    /// (#2482).
     fn rejected(&mut self, font: &Dict<'a>, programs: &[Stream<'a>]) -> bool {
         let key = font_inputs(font, programs);
         if let Some(rejected) = self.programs.get(&key) {
@@ -1168,6 +1175,8 @@ impl<'a> FontSearch<'a> {
                     }
                     let size = program.decoded_data().map_or(stored, |data| data.len());
                     self.program_sizes.insert(span(program.dict()), size);
+                    // This decode spends too, besides the load's own below.
+                    cost = cost.saturating_add(size);
                     size
                 }
             };
@@ -1688,7 +1697,11 @@ fn place_by_viewport(mut r: Raster, page: &Page<'_>, scale: f64, max: usize) -> 
     // page is left without coordinates. Its map frames are an entry of the page object only
     // (OGC 08-139r3, PDF Geo-registration Encoding Best Practice 2.2, § 6, Table 1), not of the
     // document catalog.
-    let lgidict = page.raw().contains_key(b"LGIDict".as_slice()).then(|| {
+    // A dictionary, or an array of them; anything else (`null`, say) gives no map frames.
+    let raw = page.raw();
+    let frames = raw.get::<Dict>(b"LGIDict".as_slice()).is_some()
+        || raw.get::<Array>(b"LGIDict".as_slice()).is_some_and(|a| a.iter::<Dict>().next().is_some());
+    let lgidict = frames.then(|| {
         crate::loss::Note::loss(
             crate::loss::LossCode::DroppedPlacement,
             format!("its coordinates are in a form RustGIS doesn't read (OGC /LGIDict): {unplaced}"),
@@ -1984,6 +1997,11 @@ mod tests {
             // Opened as a scan, nothing is said.
             let r = read_bytes("lgi", tiny_pdf("0 0 72 36", &extra), None, false).unwrap();
             assert!(r.lost.is_empty(), "{:?}", r.lost);
+        }
+        // An entry that gives no map frames (`null`, an empty array): nothing said.
+        for none in ["/LGIDict null", "/LGIDict []", "/LGIDict [null]"] {
+            let r = read_bytes("lgi", tiny_pdf("0 0 72 36", none), None, true).unwrap();
+            assert!(!r.georeferenced && r.lost.is_empty(), "{none}: {:?}", r.lost);
         }
         // An ISO viewport beside it places the page, and nothing is said of the other.
         let both = format!("/LGIDict {lgi} {}", geo("/Type /GEOGCS /EPSG 4326"));
@@ -2313,9 +2331,9 @@ mod tests {
             (found.names.len(), found.stopped, found.programs.len())
         };
         assert_eq!(loads(many(true), 2 * program.len() + 4096), (0, false, 1));
-        // Forty fonts each with a copy of it: each is a load of its own, spent from the budget,
-        // which stops the search after two.
-        let (named, stopped, loaded) = loads(many(false), 2 * program.len() + 4096);
+        // Forty fonts each with a copy of it: each is a load of its own, spent from the budget
+        // with the decode that learns its size, which stops the search after two.
+        let (named, stopped, loaded) = loads(many(false), 4 * program.len() + 4096);
         assert!(named == 0 && stopped && loaded == 2, "{loaded}");
         // Less than the program itself: stopped before loading it.
         assert_eq!(loads(many(true), program.len() / 2), (0, true, 0));
@@ -2422,9 +2440,10 @@ mod tests {
         let pdf = pdf_of("0 0 72 36", &format!("/Resources << /Font << {names}>> >>"), content.as_bytes(), &objects);
         let pdf = Pdf::new(pdf).unwrap();
         let pages = pdf.pages();
-        let budget = 8 * INFLATED;
+        let budget = 9 * INFLATED;
         let found = substituted_fonts(pages.first().unwrap(), budget, 1_000_000).unwrap();
-        // Eight loads of 4 MiB spend the 32 MiB; the ninth stops the search.
+        // The decode that learns its size and eight loads of 4 MiB spend the 36 MiB; the ninth
+        // load stops the search.
         assert_eq!((found.programs.len(), found.bytes_left, found.stopped), (8, 0, true));
         // The program decoded once here, to learn its size.
         assert_eq!(found.program_sizes.values().copied().collect::<Vec<_>>(), [INFLATED]);
@@ -2575,6 +2594,15 @@ mod tests {
         };
         assert_eq!(read_bytes("x", by_state(arial.clone()), None, true).unwrap().lost.texts().collect::<Vec<_>>(), [notice]);
         assert!(read_bytes("x", by_state(helvetica.clone()), None, true).unwrap().lost.is_empty());
+        // A size that isn't a number: `hayro` takes no font from it, so none is named.
+        let bad_size = pdf_of(
+            "0 0 72 36",
+            "/Resources << /ExtGState << /GS0 << /Font [5 0 R /Big] >> >> >>",
+            b"/GS0 gs BT 5 10 Td (Hi) Tj ET",
+            &[arial.clone()],
+        );
+        let lost = read_bytes("x", bad_size, None, true).unwrap().lost;
+        assert!(!lost.texts().any(|t| t.contains("Arial")), "{lost:?}");
         // Form X has no resources and chooses F1: the page's F1 is Helvetica, form Y's is Arial.
         let x = stream("/Type /XObject /Subtype /Form /BBox [0 0 72 36]", b"BT /F1 12 Tf 5 10 Td (Hi) Tj ET");
         let y = stream(
@@ -3022,6 +3050,9 @@ mod tests {
         let all = read_layers("m", build(&objects).into(), None, true).unwrap();
         assert_eq!(all.layers[0].name, "A\u{FFFD}");
         assert_eq!(said(&all, "1 character"), Some(Some(crate::loss::LossCode::ChangedEncoding)), "{:?}", all.lost);
+        // The content in no layer, opened alone, uses no layer's name: nothing said of them.
+        let outside = read_bytes("m", build(&objects), Some(&format!("1{LAYER_MARK}")), true).unwrap();
+        assert!(!outside.lost.texts().any(|t| t.contains("layer names")), "{:?}", outside.lost);
         // A collection's label in /Order with one: counted with the names.
         let objects = layered_objects(SQUARES, "<< /Order [[<FEFF0042D800> 5 0 R]] >>");
         let all = read_layers("m", build(&objects).into(), None, true).unwrap();

@@ -505,6 +505,13 @@ fn a_multipatch_is_its_footprint_with_its_heights() {
     assert!(report.messages.iter().any(|m| m.contains("footprints")), "{report:?}");
     assert!(report.messages.iter().any(|m| m.contains("1 multipatches with no faces")), "{report:?}");
     assert!(!report.messages.iter().any(|m| m.contains("no footprint")), "every multipatch has one: {report:?}");
+    let how = report.messages.iter().find(|m| m.contains("footprints")).map(|m| m.loss);
+    assert_eq!(how, Some(Some(crate::loss::LossCode::ApproximatedMultipatch)), "{report:?}");
+    // A multipatch table with no rows approximates nothing: how they are drawn is said without a code.
+    let files = geodatabase(vec![("Buildings", table(9 | 0x8000_0000, &fields, &[]))]);
+    let layers = read_files(&files).unwrap();
+    let how = layers[0].1.messages.iter().find(|m| m.contains("footprints")).map(|m| m.loss);
+    assert_eq!(how, Some(None), "{:?}", layers[0].1);
 }
 
 /// A multipatch whose points outline no area (too few, or a wall standing in a straight line) is

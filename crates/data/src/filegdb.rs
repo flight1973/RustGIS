@@ -578,10 +578,13 @@ fn read_table_sharing(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Resu
         report.messages.extend(dropped);
     }
     if patches {
-        let how = crate::loss::Note::loss(
-            crate::loss::LossCode::ApproximatedMultipatch,
-            "3D multipatches are drawn as their footprints, with their lowest and highest Z in z_min and z_max, and the difference in height".to_string(),
-        );
+        // A loss only when a multipatch was read: for a table without one it only says how.
+        let text = "3D multipatches are drawn as their footprints, with their lowest and highest Z in z_min and z_max, and the difference in height";
+        let how = if decoded > 0 {
+            crate::loss::Note::loss(crate::loss::LossCode::ApproximatedMultipatch, text.to_string())
+        } else {
+            crate::loss::Note::from(text)
+        };
         sharing.push(how.clone());
         report.messages.push(how);
     }

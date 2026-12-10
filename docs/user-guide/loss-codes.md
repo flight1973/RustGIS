@@ -244,7 +244,7 @@ before any export, without a code.
 
 ### `dropped.pdf-appearance` { #dropped.pdf-appearance }
 
-The PDF renderer could not draw some content or a mask.
+The PDF renderer could not draw some content, a mask or an annotation, so it was left blank or left out.
 
 **What to do:** Check the affected page against the original PDF.
 
@@ -475,11 +475,11 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 
 ### `approximated.multipatch` { #approximated.multipatch }
 
-A multipatch was drawn as the outline of its points instead of its faces, because its faces could not be merged or none of them was seen from above.
+A multipatch was drawn flat instead of as its 3D faces: as its footprint, with its lowest and highest Z in fields, or as the outline of its points where its faces could not be merged or none of them was seen from above.
 
 **Where you see it:** reading File Geodatabase data with 3D multipatch features.
 
-**What to do:** Keep the source file where the 3D faces matter: RustGIS draws such a multipatch as the outline of its points.
+**What to do:** Keep the source file where the 3D faces matter: RustGIS draws a multipatch as its footprint or the outline of its points.
 
 ### `approximated.overview` { #approximated.overview }
 
@@ -527,7 +527,7 @@ A web style draws part of a layer's symbology differently from the map, such as 
 
 ### `approximated.pdf-font` { #approximated.pdf-font }
 
-PDF text is drawn with a substitute font.
+PDF text may be drawn with a substitute font, or not drawn, because a font the page chooses can't be read or isn't in the file.
 
 **What to do:** Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it.
 
