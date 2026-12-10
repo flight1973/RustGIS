@@ -467,7 +467,7 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
             let (name, raster) = (r.name.clone(), if place { place_by_viewport(r, page, scale, share) } else { r });
             out.layers.push(PdfLayer { name, visible, subdataset: format!("{number}{LAYER_MARK}{key}"), raster });
         } else if !key.is_empty() {
-            empty.push(format!("'{}'", shown_name(&key)));
+            empty.push(format!("'{}'", shown_name(key)));
         }
     };
     // What `hayro` warns of: each layer's drawing has what the drawing under it has too (that of
