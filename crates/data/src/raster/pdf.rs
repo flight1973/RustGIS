@@ -1600,20 +1600,18 @@ fn characters(n: usize) -> String {
 }
 
 /// A PDF text string's text (ISO 32000-2 § 7.9.2.2), and how many characters couldn't be read
-/// (each the replacement character, U+FFFD, or left out). UTF-16 after a byte-order mark (FE FF,
-/// big-endian, as RustGIS writes one; or FF FE), UTF-8 after its own (EF BB BF), either with its
-/// language escapes taken out ([`without_language_escapes`]). Without a mark, UTF-8 where the
-/// bytes are that (as some writers use, though the standard says PDFDocEncoding), its characters
-/// below U+0080 read as PDFDocEncoding; else PDFDocEncoding ([`pdf_doc_char`]). Either way a byte
-/// PDFDocEncoding defines no character for is replaced. NULs at its end, as some writers end a
+/// (each the replacement character, U+FFFD, or left out). UTF-16 big-endian after its byte-order
+/// mark (FE FF), UTF-8 after its own (EF BB BF), either with its language escapes taken out
+/// ([`without_language_escapes`]); the standard defines no other mark, so FF FE is PDFDocEncoding's
+/// ÿþ. Without a mark, UTF-8 where the bytes are that (as some writers use, though the standard
+/// says PDFDocEncoding), its characters below U+0080 read as PDFDocEncoding; else PDFDocEncoding
+/// ([`pdf_doc_char`]). Either way a byte PDFDocEncoding defines no character for is replaced. NULs at its end, as some writers end a
 /// string the way C does, aren't text: they are left out, and not counted.
 fn text_string(b: &[u8]) -> (String, usize) {
-    let marked = [&[0xFE, 0xFF][..], &[0xFF, 0xFE], &[0xEF, 0xBB, 0xBF]].iter().any(|m| b.starts_with(m));
+    let marked = [&[0xFE, 0xFF][..], &[0xEF, 0xBB, 0xBF]].iter().any(|m| b.starts_with(m));
     let b = if marked { b } else { b.get(..b.iter().rposition(|&c| c != 0).map_or(0, |at| at + 1)).unwrap_or_default() };
     let (text, bad) = if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
         crate::io::utf16_text(rest, true)
-    } else if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
-        crate::io::utf16_text(rest, false)
     } else if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         let (mut text, mut bad) = (String::new(), 0);
         for chunk in rest.utf8_chunks() {
@@ -2034,7 +2032,9 @@ mod tests {
         assert_eq!(text_string(b"G\0O"), ("G\u{FFFD}O".into(), 1));
         // Text strings in their other forms, and what each couldn't read.
         let read = |b: &[u8]| text_string(b);
-        assert_eq!(read(&[0xFF, 0xFE, b'G', 0, 0xB0, 0]), ("G°".into(), 0));
+        // ISO 32000-2 § 7.9.2.2 marks UTF-16 only with FE FF: FF FE is PDFDocEncoding's ÿþ.
+        assert_eq!(read(&[0xFF, 0xFE, b'G']), ("ÿþG".into(), 0));
+        assert_eq!(read(&[0xFE, 0xFF, 0, b'G', 0, 0xB0]), ("G°".into(), 0));
         assert_eq!(read(&[0xEF, 0xBB, 0xBF, b'G', 0xC2, 0xB0]), ("G°".into(), 0));
         assert_eq!(read(&[b'G', 0xC2, 0xB0]), ("G°".into(), 0));
         assert_eq!(read(&[b'G', 0xB0]), ("G°".into(), 0));
