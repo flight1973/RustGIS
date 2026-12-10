@@ -2599,7 +2599,7 @@ mod tests {
             "0 0 72 36",
             "/Resources << /ExtGState << /GS0 << /Font [5 0 R /Big] >> >> >>",
             b"/GS0 gs BT 5 10 Td (Hi) Tj ET",
-            &[arial.clone()],
+            std::slice::from_ref(&arial),
         );
         let lost = read_bytes("x", bad_size, None, true).unwrap().lost;
         assert!(!lost.texts().any(|t| t.contains("Arial")), "{lost:?}");
