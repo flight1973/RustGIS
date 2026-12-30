@@ -1030,10 +1030,20 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                     }
                 }
             }));
-        let ready = Arc::new(Mutex::new(Vec::new()));
-        let reload = ready.clone();
-        services.overtaken_prefs = Some(Box::new(move || std::mem::take(&mut *reload.lock().unwrap_or_else(|e| e.into_inner()))));
-        let pending_reload = Mutex::new(Vec::new());
+        let overtaken = reread.clone();
+        services.overtaken_prefs = Some(Box::new(move || {
+            let read = rustgis_engine::prefs::read_overtaken().map_err(|unread| {
+                if unread.changed {
+                    log::warn!("settings another copy saved can't be read yet: {}", unread.error);
+                    settings_problem(rustgis_ui_egui::settings_not_read_yet(&unread.error));
+                }
+                rustgis_ui_egui::PrefsLeft::Failed
+            })?;
+            if let Some(read) = &read {
+                *overtaken.lock().unwrap_or_else(|e| e.into_inner()) = Some(read.stored.clone());
+            }
+            Ok(read.map(Into::into))
+        }));
         services.retry_prefs = Some(Box::new(move |wait: std::time::Duration| {
             use rustgis_engine::prefs::Retried;
             let (results, left) = rustgis_engine::prefs::retry_pending(wait);
@@ -1060,20 +1070,6 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                     "{count} settings changed here weren't saved: another copy of RustGIS saved them since, so that copy's values are kept.",
                     &[("count", &count.to_string())],
                 )),
-            }
-            let mut pending = pending_reload.lock().unwrap_or_else(|e| e.into_inner());
-            pending.extend(rustgis_engine::prefs::take_overtaken());
-            if !pending.is_empty() {
-                match rustgis_engine::prefs::read() {
-                    Ok(prefs) => {
-                        *reread.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
-                        ready.lock().unwrap_or_else(|e| e.into_inner()).append(&mut pending);
-                    }
-                    Err(error) => {
-                        settings_saved(Err(error));
-                        return Some(rustgis_ui_egui::PrefsLeft::Failed);
-                    }
-                }
             }
             left.map(|why| match why {
                 rustgis_engine::prefs::Left::Busy => rustgis_ui_egui::PrefsLeft::Busy,
@@ -1432,6 +1428,59 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "shell::tests::a_busy_read_budget_save_is_shown_on_the_phone"])
+            .env("RUSTGIS_CONFIG_DIR", &dir)
+            .env(CHILD, "1")
+            .output();
+        std::fs::remove_dir_all(dir).unwrap();
+        let result = result.unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}");
+    }
+
+    /// As on the desktop, a setting another copy saved meanwhile waits while the settings can't be
+    /// read; the read that works is also what the phone's own reads of them then give.
+    #[test]
+    fn a_failed_read_keeps_the_settings_another_copy_saved_waiting_on_the_phone() {
+        // A child owns the settings directory and the process-wide settings notices.
+        const CHILD: &str = "RUSTGIS_TEST_PHONE_OVERTAKEN_READ";
+        if std::env::var_os(CHILD).is_some() {
+            use rustgis_engine::{data::dirs, prefs};
+            let path = dirs::config_dir().unwrap().join(prefs::FILE);
+            std::fs::write(&path, r#"{"language":"en"}"#).unwrap();
+            let lock = std::fs::File::create(path.with_extension("json.lock")).unwrap();
+            lock.try_lock().unwrap();
+            let hooks = services(true, None);
+            hooks.save_pref.as_ref().unwrap()("language", "de");
+            std::fs::write(&path, r#"{"language":"fr"}"#).unwrap();
+            drop(lock);
+            assert_eq!(hooks.retry_prefs.as_ref().unwrap()(std::time::Duration::ZERO), None);
+            let overtaken = hooks.overtaken_prefs.as_ref().unwrap();
+            // A folder in the file's place can't be read as one.
+            std::fs::rename(&path, path.with_extension("away")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::mem::take(&mut *settings_notices());
+            assert!(matches!(overtaken(), Err(rustgis_ui_egui::PrefsLeft::Failed)));
+            assert!(matches!(overtaken(), Err(rustgis_ui_egui::PrefsLeft::Failed)));
+            let why = prefs::read().unwrap_err();
+            let said = std::mem::take(&mut *settings_notices());
+            assert_eq!(said, [SettingsNotice::Problem(rustgis_ui_egui::settings_not_read_yet(&why))], "said once");
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(path.with_extension("away"), &path).unwrap();
+            assert_eq!((overtaken().unwrap().unwrap().load)("language").as_deref(), Some("fr"));
+            assert_eq!(hooks.load_pref.as_ref().unwrap()("language").as_deref(), Some("fr"));
+            assert!(matches!(overtaken(), Ok(None)));
+            assert!(settings_notices().is_empty(), "nothing more to say");
+            // A save that then fails with the same words is said: the failed read wasn't a save's.
+            settings_saved(Err(why));
+            assert_eq!(settings_notices().len(), 1);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustgis-phone-overtaken-read-{}", std::process::id()));
+        // One a run that stopped partway left.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shell::tests::a_failed_read_keeps_the_settings_another_copy_saved_waiting_on_the_phone"])
             .env("RUSTGIS_CONFIG_DIR", &dir)
             .env(CHILD, "1")
             .output();

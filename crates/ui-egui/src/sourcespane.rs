@@ -369,12 +369,14 @@ pub fn retry_prefs(app: &mut RustGisApp) -> Option<std::time::Duration> {
     if !state.due(now) {
         return state.wait(now);
     }
-    let left = retry(std::time::Duration::ZERO).is_some();
+    let mut left = retry(std::time::Duration::ZERO).is_some();
     // A change dropped because another copy saved the setting meanwhile: what the window keeps of
-    // it is read again, so it isn't written back later.
-    let overtaken = app.services.overtaken_prefs.as_ref().map(|take| take()).unwrap_or_default();
-    if !overtaken.is_empty() {
-        app.reload_prefs(&overtaken);
+    // it is read again, so it isn't written back later. Preferences that can't be read leave it
+    // as it is, and are tried again like a save.
+    match app.services.overtaken_prefs.as_ref().map(|read| read()) {
+        Some(Ok(Some(overtaken))) => app.reload_overtaken(overtaken),
+        Some(Err(_)) => left = true,
+        Some(Ok(None)) | None => {}
     }
     // Timed from when the write returned, as `attempt` does.
     let after = web_time::Instant::now();
@@ -861,6 +863,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustgis_engine::prefs::Overtaken;
 
     /// A saved package layer with a relative address, asked for while a project opens, is read
     /// from that project's folder, with the folder to unpack in asked for or not (#5086).
@@ -977,6 +980,103 @@ mod tests {
         assert!(wakes(&mut app), "its retry asked for");
     }
 
+    /// While the preferences can't be read, the settings another copy saved stay as the window has
+    /// them, and are asked for again; the next read that works sets them, from that read alone
+    /// (every other one fails here), and one it doesn't have goes back to its default.
+    #[test]
+    fn settings_another_copy_saved_wait_for_a_read_that_works() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let result: Rc<RefCell<Result<Option<Overtaken>, _>>> = Rc::new(RefCell::new(Err(crate::PrefsLeft::Failed)));
+        let next = result.clone();
+        let services = crate::Services {
+            load_pref: Some(Box::new(|_| None)),
+            retry_prefs: Some(Box::new(|_| None)),
+            overtaken_prefs: Some(Box::new(move || next.borrow().clone().map(|read| read.map(Into::into)))),
+            ..Default::default()
+        };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        app.ui.start_with = crate::StartWith::Blank;
+        app.ui.last_project = Some("/mine.rgis".into());
+        app.ui.ask_layers = false;
+        let kept = |app: &RustGisApp| (app.ui.start_with == crate::StartWith::Blank, app.ui.last_project.clone(), app.ui.ask_layers);
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            assert!(retry_prefs(&mut app).is_some(), "tried again");
+            waits.push(app.ui.sources.prefs_retry.last.as_millis());
+            app.ui.sources.prefs_retry.at = None;
+        }
+        assert_eq!(waits, [250, 500, 1000, 2000, 4000, 5000, 5000], "less and less often");
+        // Closing then says nothing: no setting changed here is lost.
+        let mark = app.session.notice_mark();
+        save_prefs_at_exit(&mut app, std::time::Duration::ZERO);
+        assert!(app.session.notices_since(mark).is_empty());
+        assert_eq!(kept(&app), (true, Some("/mine.rgis".into()), false), "left as they are");
+        let stored = serde_json::json!({"start_project": "blank", "last_project": "/theirs.rgis"}).as_object().cloned().unwrap();
+        let keys = ["start_project", "last_project", "ask_file_layers"].map(String::from).to_vec();
+        *result.borrow_mut() = Ok(Some(Overtaken { keys, stored }));
+        app.ui.sources.prefs_retry.at = None;
+        assert!(retry_prefs(&mut app).is_none(), "nothing left");
+        assert_eq!(kept(&app), (true, Some("/theirs.rgis".into()), true), "theirs, and the default of the one not set");
+        assert_eq!(app.services.load_pref.as_ref().unwrap()("last_project"), None, "the window's own reads are back");
+    }
+
+    /// Every setting the engine drops when another copy saved it is read again from the one read
+    /// that worked, never from the window's own reads, which can fail.
+    #[test]
+    fn every_setting_dropped_is_read_again_from_the_one_read() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let own: Rc<RefCell<Vec<String>>> = Rc::default();
+        let mut app = RustGisApp::with_sample();
+        let asked_here = own.clone();
+        app.services.load_pref = Some(Box::new(move |key| {
+            asked_here.borrow_mut().push(key.to_string());
+            None
+        }));
+        for key in rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN {
+            let asked: Rc<RefCell<Vec<String>>> = Rc::default();
+            let read = asked.clone();
+            // Following the system, so the brightness used when it is unknown is read too.
+            let load = Box::new(move |key: &str| {
+                read.borrow_mut().push(key.to_string());
+                (key == "dark").then(|| "auto".to_string())
+            });
+            app.reload_overtaken(crate::OvertakenPrefs { keys: vec![key.to_string()], load });
+            assert!(asked.borrow().iter().any(|k| k == key), "{key} read again from the read");
+        }
+        assert_eq!(own.borrow().as_slice(), [] as [String; 0], "none from the window's own reads");
+    }
+
+    /// The settings read again together, as the engine has them (`READ_AGAIN_TOGETHER`, which
+    /// keeps a choice made while one of them waits for them all): reading one again reads the
+    /// others of its group, and no other setting the engine drops reads another.
+    #[test]
+    fn settings_read_again_together_are_the_engines() {
+        use rustgis_engine::prefs::{DROPPED_WHEN_OVERTAKEN, READ_AGAIN_TOGETHER};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut app = RustGisApp::with_sample();
+        for key in DROPPED_WHEN_OVERTAKEN {
+            let asked: Rc<RefCell<Vec<String>>> = Rc::default();
+            let read = asked.clone();
+            // Following the system, so the brightness used when it is unknown is read too.
+            let load = Box::new(move |key: &str| {
+                read.borrow_mut().push(key.to_string());
+                (key == "dark").then(|| "auto".to_string())
+            });
+            app.reload_overtaken(crate::OvertakenPrefs { keys: vec![key.to_string()], load });
+            let group = READ_AGAIN_TOGETHER.iter().find(|group| group.contains(key)).copied().unwrap_or(&[]);
+            let mut others: Vec<String> =
+                asked.borrow().iter().filter(|k| *k != key && DROPPED_WHEN_OVERTAKEN.contains(&k.as_str())).cloned().collect();
+            others.sort();
+            others.dedup();
+            let mut want: Vec<String> = group.iter().filter(|k| *k != key).map(|k| k.to_string()).collect();
+            want.sort();
+            assert_eq!(others, want, "{key}");
+        }
+    }
+
     /// Single settings whose change here was dropped, as another copy saved them meanwhile, are
     /// read again into what the window keeps, so a later save doesn't write the dropped value
     /// back; the connections, never dropped, are left as they are.
@@ -985,11 +1085,15 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let store: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
         let dropped: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (load, take) = (store.clone(), dropped.clone());
+        let (load, take, stored) = (store.clone(), dropped.clone(), store.clone());
         let services = crate::Services {
             load_pref: Some(Box::new(move |key| load.lock().unwrap().get(key).cloned())),
             retry_prefs: Some(Box::new(|_| None)),
-            overtaken_prefs: Some(Box::new(move || std::mem::take(&mut *take.lock().unwrap()))),
+            overtaken_prefs: Some(Box::new(move || {
+                let keys = std::mem::take(&mut *take.lock().unwrap());
+                let stored = stored.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect();
+                Ok((!keys.is_empty()).then(|| Overtaken { keys, stored }.into()))
+            })),
             ..Default::default()
         };
         let mut app = RustGisApp::with_sample().with_services(services);

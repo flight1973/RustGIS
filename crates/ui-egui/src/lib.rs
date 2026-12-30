@@ -121,7 +121,7 @@ mod readbudgetui;
 mod scalelistui;
 mod setup;
 #[cfg(not(target_arch = "wasm32"))]
-pub use readbudgetui::read_budget_save_pending;
+pub use readbudgetui::{read_budget_save_pending, settings_not_read_yet};
 pub use setup::file_too_large as setup_file_too_large;
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
@@ -1078,6 +1078,21 @@ pub enum PrefsLeft {
     Failed,
 }
 
+/// Settings whose change here was dropped, as another copy of the app saved them meanwhile
+/// ([`Services::overtaken_prefs`]), with what they are now, from one read of the preferences.
+pub struct OvertakenPrefs {
+    pub keys: Vec<String>,
+    /// What a setting is now, as [`Services::load_pref`] gives it; this one can't fail.
+    pub load: Box<dyn Fn(&str) -> Option<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<rustgis_engine::prefs::Overtaken> for OvertakenPrefs {
+    fn from(overtaken: rustgis_engine::prefs::Overtaken) -> Self {
+        Self { keys: overtaken.keys.clone(), load: Box::new(move |key| overtaken.load(key)) }
+    }
+}
+
 /// What a [`Services::update_pref`] came to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PrefUpdate {
@@ -1149,10 +1164,12 @@ pub struct Services {
     /// a little as the app closes); whether any is still left. `None` where nothing is ever
     /// left (the browser).
     pub retry_prefs: Option<Box<dyn Fn(std::time::Duration) -> Option<PrefsLeft>>>,
-    /// The keys whose change `retry_prefs` dropped since the last call, as another copy of the
-    /// app saved them meanwhile: what the window keeps of them is read again
-    /// ([`RustGisApp::reload_prefs`]). `None` where none is ever dropped (the browser).
-    pub overtaken_prefs: Option<Box<dyn Fn() -> Vec<String>>>,
+    /// The settings whose change `retry_prefs` dropped, as another copy of the app saved them
+    /// meanwhile, with what is stored: what the window keeps of them is set from it
+    /// ([`RustGisApp::reload_overtaken`]). An error when the preferences can't be read (the hook
+    /// said why): the settings wait for the next call. `None` where none is ever dropped (the
+    /// browser).
+    pub overtaken_prefs: Option<Box<dyn Fn() -> Result<Option<OvertakenPrefs>, PrefsLeft>>>,
     /// Reads an assistant access preference. Returns `None` only for a known absent key.
     /// If omitted, assistant access uses `load_pref`.
     pub load_access_pref: Option<Box<dyn Fn(&str) -> Option<String>>>,
@@ -4883,6 +4900,14 @@ impl RustGisApp {
         })
     }
 
+    /// [`Self::reload_prefs`] of the settings `overtaken`, all from the one read of the
+    /// preferences it holds: a later read could fail, which looks like a setting never saved.
+    pub(crate) fn reload_overtaken(&mut self, overtaken: OvertakenPrefs) {
+        let load_pref = self.services.load_pref.replace(overtaken.load);
+        self.reload_prefs(&overtaken.keys);
+        self.services.load_pref = load_pref;
+    }
+
     /// Reads again the settings `keys` the window keeps in memory from the preferences, after a
     /// change made here was dropped because another copy of the app saved them meanwhile
     /// (`Services::overtaken_prefs`), so what the window shows and saves next is that copy's:
@@ -4893,7 +4918,9 @@ impl RustGisApp {
         let (mut look, mut worldview) = (false, false);
         for key in keys {
             match key.as_str() {
-                // Once for both, and without saying again an interface scale held at start.
+                // Once for both, and without saying again an interface scale held at start. The
+                // engine keeps a choice made here while one of these waits for all of them
+                // (`rustgis_engine::prefs::READ_AGAIN_TOGETHER`).
                 "theme" | "dark" | "dark_fallback" | "ui_scale" => look = true,
                 "language" => {
                     let lang = load(self, key).unwrap_or_else(|| i18n::AUTO.into());
