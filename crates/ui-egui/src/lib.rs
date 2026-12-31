@@ -1170,6 +1170,10 @@ pub struct Services {
     /// said why): the settings wait for the next call. `None` where none is ever dropped (the
     /// browser).
     pub overtaken_prefs: Option<Box<dyn Fn() -> Result<Option<OvertakenPrefs>, PrefsLeft>>>,
+    /// Whether a setting waits to be read again from what another copy of the app saved
+    /// (`overtaken_prefs`): the window doesn't save its own correction of one meanwhile, as a save
+    /// that fails then is kept as a choice. `None` where none ever waits (the browser).
+    pub pref_waits: Option<Box<dyn Fn(&str) -> bool>>,
     /// Reads an assistant access preference. Returns `None` only for a known absent key.
     /// If omitted, assistant access uses `load_pref`.
     pub load_access_pref: Option<Box<dyn Fn(&str) -> Option<String>>>,
@@ -4855,7 +4859,11 @@ impl RustGisApp {
         if let Some(dark) = self.themes.iter().find(|t| t.name == self.ui.theme_name).map(|t| t.dark) {
             if self.ui.dark != dark {
                 self.ui.dark = dark;
-                self.save_pref("dark", if dark { "true" } else { "false" });
+                // The window's own correction, not a choice: not saved while another copy's look
+                // waits to be read again, which then sets it.
+                if !self.services.pref_waits.as_ref().is_some_and(|waits| waits("dark")) {
+                    self.save_pref("dark", if dark { "true" } else { "false" });
+                }
             }
             // The loaded theme owns its brightness; following the platform would overwrite it.
             self.ui.dark_follows_system = false;
@@ -18163,6 +18171,29 @@ mod look_tests {
         app.themes = vec![file];
         app.sync_named_brightness();
         assert!(!app.ui.dark, "the interface takes the brightness of the theme it names");
+    }
+
+    /// The brightness the window corrects to match a theme file isn't saved while another copy's
+    /// look waits to be read again (a save failing then would be kept as a choice); a theme the
+    /// user picks still is.
+    #[test]
+    fn a_corrected_brightness_waits_while_another_copys_look_is_read_again() {
+        use std::sync::{Arc, Mutex};
+        let saved: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = saved.clone();
+        let mut app = app_with(&[]);
+        app.services.save_pref = Some(Box::new(move |key: &str, _: &str| log.lock().unwrap().push(key.to_string())));
+        app.services.pref_waits = Some(Box::new(|key: &str| key == "dark"));
+        let mut file = builtin(true);
+        file.name = "Mine".to_string();
+        file.dark = false;
+        app.themes = vec![file];
+        app.ui.theme_name = "Mine".to_string();
+        app.ui.dark = true;
+        app.sync_named_brightness();
+        assert!(!app.ui.dark && saved.lock().unwrap().is_empty(), "corrected, not saved");
+        app.use_theme("Mine").unwrap();
+        assert_eq!(saved.lock().unwrap().as_slice(), ["theme", "dark"], "the user's pick is saved");
     }
 
     #[test]

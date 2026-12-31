@@ -109,6 +109,8 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
     // one is left to save in its place (with the earlier one's baseline), so neither is lost.
     // So is one whose key, or one read again together with it, waits to be read again
     // ([`read_overtaken`]): it was chosen after the other copy's, which would else replace it.
+    // Only a choice is saved then: the window's own corrections of such a setting wait
+    // ([`waits_to_be_read_again`]).
     // Its baseline is the first read that works after it (the retry's, or `read_overtaken`'s),
     // so a save the other copy makes between this choice and that read can't be told from one
     // made before it: this choice is then written over it, as there was nothing to compare with.
@@ -120,7 +122,9 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
     }
     match done {
         Err(_) if keep_left => {
-            if !superseded && let Some(base) = base {
+            // This read's baseline, newer than one an earlier value left kept; that one only
+            // when this read failed.
+            if let Some(base) = base {
                 bases.insert(id.clone(), base);
             }
             pending.insert(id, value.to_string());
@@ -252,6 +256,13 @@ fn overtaken_waiting(path: &Path, key: &str) -> bool {
     let group = READ_AGAIN_TOGETHER.iter().find(|group| group.contains(&key)).copied().unwrap_or_default();
     let overtaken = OVERTAKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     overtaken.iter().any(|(p, k)| p == path && (k == key || group.contains(&k.as_str())))
+}
+
+/// Whether `key`, or one the window reads again together with it, waits to be read again from
+/// the preferences ([`read_overtaken`]). The window doesn't save its own correction of such a
+/// setting meanwhile: a failed save of it would be kept as a choice (see `write_in`).
+pub fn waits_to_be_read_again(key: &str) -> bool {
+    rustgis_data::dirs::config_dir().is_some_and(|dir| overtaken_waiting(&dir.join(FILE), key))
 }
 
 /// Why [`read_overtaken`] couldn't read the preferences at each path when last asked.
@@ -1383,6 +1394,37 @@ mod tests {
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
         assert_eq!((said, left), (vec![Retried::Overtaken("language".into())], false));
         assert_eq!(read_at(&path).unwrap()["language"], "es", "theirs kept");
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A value that replaces one left to save, and is kept as its own write fails, takes the
+    /// baseline that write read, not the earlier one's: a save another copy made between the two
+    /// was seen by this choice, which is then saved over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_value_takes_the_baseline_its_own_write_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-fresh-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        forget_values(&path);
+        std::fs::write(&path, r#"{"language":"x"}"#).unwrap();
+        let lock = std::fs::File::create(path.with_extension("json.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(write_in(&path, "language", "a"), Ok(Updated::Busy));
+        // Another copy saves; then a write here fails before the file is replaced.
+        std::fs::write(&path, r#"{"language":"y"}"#).unwrap();
+        drop(lock);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = write_in(&path, "language", "b");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(pending_in(&path, "language").as_deref(), Some("b"), "kept");
+        let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
+        assert_eq!((said, left), (vec![Retried::Saved(None)], false));
+        assert_eq!(read_at(&path).unwrap()["language"], "b");
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
     }
