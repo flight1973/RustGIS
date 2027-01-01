@@ -1037,7 +1037,7 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                     }
                 }
             }));
-        services.prefs_unreadable = Some(Box::new(|| rustgis_engine::prefs::read().is_err()));
+        services.read_pref = Some(Box::new(rustgis_engine::prefs::read_one));
         services.pref_waits = Some(Box::new(rustgis_engine::prefs::waits_to_be_read_again));
         let overtaken = reread.clone();
         services.overtaken_prefs = Some(Box::new(move || {

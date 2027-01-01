@@ -1161,9 +1161,9 @@ pub struct Services {
     /// waits for another copy: [`PrefUpdate::Busy`] instead. `None` where one copy of the app
     /// keeps its preferences (the browser): `save_pref` is used.
     pub update_pref: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Option<String>) -> PrefUpdate>>,
-    /// Whether the preferences are there but can't be read now, so a setting `load_pref` gives
-    /// nothing for may be saved. `None` where a read never fails (the browser).
-    pub prefs_unreadable: Option<Box<dyn Fn() -> bool>>,
+    /// Like `load_pref`, telling preferences that can't be read now (why) from a setting that isn't
+    /// saved. `None` where a read never fails (the browser).
+    pub read_pref: Option<Box<dyn Fn(&str) -> Result<Option<String>, String>>>,
     /// Like [`Services::update_pref`], letting the callback refuse to overwrite an unreadable or
     /// newer-build value (`Err(())` -> [`PrefUpdate::Refused`]). On native desktop and mobile,
     /// validates and writes under the cross-process settings lock (falling back to unlocked writes

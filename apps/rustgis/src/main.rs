@@ -238,7 +238,7 @@ mod prefs {
                     rustgis_ui_egui::PrefsLeft::Failed
                 })
             })),
-            prefs_unreadable: Some(Box::new(|| rustgis_engine::prefs::read().is_err())),
+            read_pref: Some(Box::new(rustgis_engine::prefs::read_one)),
             pref_waits: Some(Box::new(rustgis_engine::prefs::waits_to_be_read_again)),
             update_pref: Some(Box::new(|key: &str, value: &mut dyn FnMut(Option<&str>) -> Option<String>| {
                 use rustgis_engine::prefs::Updated;

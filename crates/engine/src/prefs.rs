@@ -46,6 +46,24 @@ pub fn read() -> Result<Map<String, Value>, String> {
     }
 }
 
+/// Setting `key`: a value left to save ([`pending`]), else what is stored; none when it isn't
+/// saved. An error when the file is there but can't be read now, so the setting may be saved. In a
+/// malformed file none is: the next save sets it aside ([`write`]).
+pub fn read_one(key: &str) -> Result<Option<String>, String> {
+    rustgis_data::dirs::config_dir().map_or(Ok(None), |dir| read_one_in(&dir.join(FILE), key))
+}
+
+fn read_one_in(path: &Path, key: &str) -> Result<Option<String>, String> {
+    if let Some(value) = pending_in(path, key) {
+        return Ok(Some(value));
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(parse_preferences(&bytes).ok().and_then(|map| map.get(key)?.as_str().map(str::to_string))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("could not read preferences: {error}")),
+    }
+}
+
 fn read_at(path: &Path) -> Result<Map<String, Value>, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -1398,6 +1416,25 @@ mod tests {
         assert_eq!(read.keys, ["language", "theme"]);
         assert_eq!((&read.stored["language"], &read.stored["theme"]), (&Value::from("it"), &Value::from("Dark")));
         forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A setting of a file that can't be read isn't taken for one that isn't saved; one of a
+    /// missing or a malformed file, which a save starts anew, is.
+    #[test]
+    fn a_setting_that_cant_be_read_is_not_one_that_isnt_saved() {
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-read-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        assert_eq!(read_one_in(&path, "language"), Ok(None));
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_one_in(&path, "language").is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(read_one_in(&path, "language"), Ok(None));
+        std::fs::write(&path, r#"{"language":"fr"}"#).unwrap();
+        assert_eq!((read_one_in(&path, "language"), read_one_in(&path, "theme")), (Ok(Some("fr".into())), Ok(None)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
