@@ -954,7 +954,11 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                 return Some(value);
             }
             let mut kept = read.lock().unwrap_or_else(|e| e.into_inner());
-            kept.get_or_insert_with(read_settings).get(key).and_then(serde_json::Value::as_str).map(str::to_string)
+            // A read that failed isn't kept: the next ask reads again, as on the desktop.
+            if kept.is_none() {
+                *kept = read_settings();
+            }
+            kept.as_ref()?.get(key).and_then(serde_json::Value::as_str).map(str::to_string)
         }));
         let reread = kept.clone();
         services.save_pref = Some(Box::new(move |key: &str, value: &str| {
@@ -1099,9 +1103,10 @@ fn settings_problem(text: String) {
 }
 
 /// The saved settings, or none when the file can't be read: said once a run.
-fn read_settings() -> serde_json::Map<String, serde_json::Value> {
+fn read_settings() -> Option<serde_json::Map<String, serde_json::Value>> {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    rustgis_engine::prefs::read().unwrap_or_else(|error| {
+    let read = rustgis_engine::prefs::read();
+    read.map_err(|error| {
         if !SAID.swap(true, Ordering::Relaxed) {
             log::warn!("{error}");
             settings_problem(i18n::fmt(
@@ -1109,8 +1114,8 @@ fn read_settings() -> serde_json::Map<String, serde_json::Value> {
                 &[("error", &error)],
             ));
         }
-        serde_json::Map::new()
     })
+    .ok()
 }
 
 /// Says what a save of the settings came to: an unreadable file set aside, or a failure, said
@@ -1459,6 +1464,8 @@ mod tests {
             // A folder in the file's place can't be read as one.
             std::fs::rename(&path, path.with_extension("away")).unwrap();
             std::fs::create_dir(&path).unwrap();
+            let load = hooks.load_pref.as_ref().unwrap();
+            assert_eq!(load("language"), None);
             std::mem::take(&mut *settings_notices());
             assert!(matches!(overtaken(), Err(rustgis_ui_egui::PrefsLeft::Failed)));
             assert!(matches!(overtaken(), Err(rustgis_ui_egui::PrefsLeft::Failed)));
@@ -1467,8 +1474,9 @@ mod tests {
             assert_eq!(said, [SettingsNotice::Problem(rustgis_ui_egui::settings_not_read_yet(&why))], "said once");
             std::fs::remove_dir(&path).unwrap();
             std::fs::rename(path.with_extension("away"), &path).unwrap();
+            assert_eq!(load("language").as_deref(), Some("fr"), "the read that failed isn't kept");
             assert_eq!((overtaken().unwrap().unwrap().load)("language").as_deref(), Some("fr"));
-            assert_eq!(hooks.load_pref.as_ref().unwrap()("language").as_deref(), Some("fr"));
+            assert_eq!(load("language").as_deref(), Some("fr"));
             assert!(matches!(overtaken(), Ok(None)));
             assert!(settings_notices().is_empty(), "nothing more to say");
             // A save that then fails with the same words is said: the failed read wasn't a save's.

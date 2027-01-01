@@ -400,10 +400,25 @@ pub fn load_connections(app: &mut RustGisApp) {
         let imported =
             Connections::import(&Sources::from_json(&load(PREF).unwrap_or_default()), &load(crate::s3ui::SAVED).unwrap_or_default());
         // Even an empty import is saved, so removing everything cannot re-import old entries.
-        if let Some(save) = &app.services.save_pref {
-            save(rustgis_engine::connections::PREF, &imported.to_json());
+        let text = imported.to_json();
+        let mut held = None;
+        if let Some(update) = &app.services.update_pref {
+            // A read that failed looks like none saved: what is stored, read again as this is
+            // saved, stays and is used.
+            update(rustgis_engine::connections::PREF, &mut |stored| match stored {
+                Some(stored) => {
+                    held = Some(stored.to_string());
+                    None
+                }
+                None => Some(text.clone()),
+            });
+        } else if let Some(save) = &app.services.save_pref {
+            save(rustgis_engine::connections::PREF, &text);
         }
-        app.session.connections = imported;
+        match held {
+            Some(held) => app.session.load_connections(&held),
+            None => app.session.connections = imported,
+        }
     }
     app.ui.connections_saved = app.session.connections.generation;
 }
@@ -1019,6 +1034,45 @@ mod tests {
         assert!(retry_prefs(&mut app).is_none(), "nothing left");
         assert_eq!(kept(&app), (true, Some("/theirs.rgis".into()), true), "theirs, and the default of the one not set");
         assert_eq!(app.services.load_pref.as_ref().unwrap()("last_project"), None, "the window's own reads are back");
+    }
+
+    /// The saved connections survive a read at the start that fails (Windows refuses one while
+    /// another program has the file open): the save of the imported ones finds and uses them.
+    #[test]
+    fn connections_a_failed_read_missed_are_not_saved_over() {
+        use rustgis_engine::connections::{Connections, PREF};
+        use rustgis_engine::sources::Sources;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let source = json!({"saved": [{"kind": "service", "name": "Mine", "address": "https://w.example/wms", "extra": {"type": "wms"}}]});
+        let mine = Connections::import(&Sources::from_json(&source.to_string()), "").to_json();
+        for stored in [Some(mine.clone()), None] {
+            let file = Rc::new(RefCell::new(stored.clone()));
+            let held = file.clone();
+            let services = crate::Services {
+                load_pref: Some(Box::new(|_| None)),
+                update_pref: Some(Box::new(move |key, value| {
+                    if key != PREF {
+                        return crate::PrefUpdate::Unchanged;
+                    }
+                    let next = value(held.borrow().as_deref());
+                    match next {
+                        Some(next) => {
+                            *held.borrow_mut() = Some(next);
+                            crate::PrefUpdate::Saved
+                        }
+                        None => crate::PrefUpdate::Unchanged,
+                    }
+                })),
+                ..Default::default()
+            };
+            let app = RustGisApp::with_sample().with_services(services);
+            let names: Vec<&str> = app.session.connections.connections.iter().map(|c| c.name.as_str()).collect();
+            match stored {
+                Some(_) => assert_eq!((names, file.borrow().as_deref()), (vec!["Mine"], Some(mine.as_str())), "kept and used"),
+                None => assert!(names.is_empty() && file.borrow().is_some(), "the import is saved, so it isn't done again"),
+            }
+        }
     }
 
     /// Every setting the engine drops when another copy saved it is read again from the one read
