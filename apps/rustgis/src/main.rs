@@ -238,6 +238,7 @@ mod prefs {
                     rustgis_ui_egui::PrefsLeft::Failed
                 })
             })),
+            prefs_unreadable: Some(Box::new(|| rustgis_engine::prefs::read().is_err())),
             pref_waits: Some(Box::new(rustgis_engine::prefs::waits_to_be_read_again)),
             update_pref: Some(Box::new(|key: &str, value: &mut dyn FnMut(Option<&str>) -> Option<String>| {
                 use rustgis_engine::prefs::Updated;
@@ -1444,6 +1445,50 @@ mod tests {
         let _cleanup = TempDir(dir.clone());
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::a_kept_choice_does_not_go_over_a_save_made_after_the_file_is_read_again"])
+            .env("RUSTGIS_CONFIG_DIR", &dir)
+            .env("RUSTGIS_APP_DATA_DIR", &dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}");
+    }
+
+    /// Saved connections that couldn't be read as the app started are loaded once the file can be
+    /// read, and nothing is written over them meanwhile.
+    #[test]
+    fn connections_unread_at_the_start_are_loaded_later() {
+        // A child owns the settings directory and the process-wide settings state.
+        const CHILD: &str = "RUSTGIS_TEST_CONNECTIONS_UNREAD";
+        if std::env::var_os(CHILD).is_some() {
+            let path = prefs::dir().unwrap().join(rustgis_engine::prefs::FILE);
+            let stored = r#"{"connections":"{\"version\":1,\"next\":2,\"connections\":[{\"id\":\"c1\",\"kind\":\"wms\",\"name\":\"Mine\",\"address\":\"https://w.example/wms\"}]}"}"#;
+            let key = rustgis_engine::connections::PREF;
+            let stored = stored.replacen("connections", key, 1);
+            // A folder in the file's place can't be read as one.
+            std::fs::create_dir(&path).unwrap();
+            let mut app = super::RustGisApp::with_sample().with_services(prefs::services());
+            let ctx = egui::Context::default();
+            app.logic(&ctx);
+            assert!(app.session.connections.connections.is_empty());
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, &stored).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while app.session.connections.connections.is_empty() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the window's retry delay.
+                app.logic(&ctx);
+            }
+            assert_eq!(app.session.connections.connections[0].name, "Mine");
+            let want: serde_json::Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(rustgis_engine::prefs::read().unwrap()[key], want[key], "as it was stored");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustgis-connections-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = TempDir(dir.clone());
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::connections_unread_at_the_start_are_loaded_later"])
             .env("RUSTGIS_CONFIG_DIR", &dir)
             .env("RUSTGIS_APP_DATA_DIR", &dir)
             .env(CHILD, "1")

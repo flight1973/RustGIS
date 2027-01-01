@@ -948,15 +948,18 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
         // still replaced the file, has it read again at the next ask.
         let kept: Arc<Mutex<Option<serde_json::Map<String, serde_json::Value>>>> = Arc::default();
         let read = kept.clone();
+        // When a read failed: not tried again on every frame that asks for a setting.
+        let failed = std::cell::Cell::new(None::<std::time::Instant>);
         services.load_pref = Some(Box::new(move |key: &str| {
             // A value left to save is newer than the file's: it is what the setting is.
             if let Some(value) = rustgis_engine::prefs::pending(key) {
                 return Some(value);
             }
             let mut kept = read.lock().unwrap_or_else(|e| e.into_inner());
-            // A read that failed isn't kept: the next ask reads again, as on the desktop.
-            if kept.is_none() {
+            // A read that failed isn't kept for the session: an ask a little later reads again.
+            if kept.is_none() && failed.get().is_none_or(|at| at.elapsed() >= READ_AGAIN) {
                 *kept = read_settings();
+                failed.set(kept.is_none().then(std::time::Instant::now));
             }
             kept.as_ref()?.get(key).and_then(serde_json::Value::as_str).map(str::to_string)
         }));
@@ -1034,6 +1037,7 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                     }
                 }
             }));
+        services.prefs_unreadable = Some(Box::new(|| rustgis_engine::prefs::read().is_err()));
         services.pref_waits = Some(Box::new(rustgis_engine::prefs::waits_to_be_read_again));
         let overtaken = reread.clone();
         services.overtaken_prefs = Some(Box::new(move || {
@@ -1101,6 +1105,9 @@ fn settings_notices() -> std::sync::MutexGuard<'static, Vec<SettingsNotice>> {
 fn settings_problem(text: String) {
     settings_notices().push(SettingsNotice::Problem(text));
 }
+
+/// How long after the settings couldn't be read they are read again, when one is asked for.
+const READ_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The saved settings, or none when the file can't be read: said once a run.
 fn read_settings() -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -1474,6 +1481,8 @@ mod tests {
             assert_eq!(said, [SettingsNotice::Problem(rustgis_ui_egui::settings_not_read_yet(&why))], "said once");
             std::fs::remove_dir(&path).unwrap();
             std::fs::rename(path.with_extension("away"), &path).unwrap();
+            assert_eq!(load("language"), None, "not read again at once");
+            std::thread::sleep(READ_AGAIN); // test-wait: the delay after a read that failed.
             assert_eq!(load("language").as_deref(), Some("fr"), "the read that failed isn't kept");
             assert_eq!((overtaken().unwrap().unwrap().load)("language").as_deref(), Some("fr"));
             assert_eq!(load("language").as_deref(), Some("fr"));

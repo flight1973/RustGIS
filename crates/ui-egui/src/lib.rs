@@ -1161,6 +1161,9 @@ pub struct Services {
     /// waits for another copy: [`PrefUpdate::Busy`] instead. `None` where one copy of the app
     /// keeps its preferences (the browser): `save_pref` is used.
     pub update_pref: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Option<String>) -> PrefUpdate>>,
+    /// Whether the preferences are there but can't be read now, so a setting `load_pref` gives
+    /// nothing for may be saved. `None` where a read never fails (the browser).
+    pub prefs_unreadable: Option<Box<dyn Fn() -> bool>>,
     /// Like [`Services::update_pref`], letting the callback refuse to overwrite an unreadable or
     /// newer-build value (`Err(())` -> [`PrefUpdate::Refused`]). On native desktop and mobile,
     /// validates and writes under the cross-process settings lock (falling back to unlocked writes
@@ -11909,6 +11912,9 @@ impl RustGisApp {
         // too: a generation compared each frame. So is a default raster style it set.
         sourcespane::save(self);
         if let Some(retry) = sourcespane::retry_in(self) {
+            ctx.request_repaint_after(retry);
+        }
+        if let Some(retry) = sourcespane::retry_connections(self) {
             ctx.request_repaint_after(retry);
         }
         sourcespane::save_connections(self);
