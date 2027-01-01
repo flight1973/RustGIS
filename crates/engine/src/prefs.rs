@@ -122,8 +122,8 @@ fn write_in(path: &Path, key: &str, value: &str) -> Result<Updated, String> {
     }
     match done {
         Err(_) if keep_left => {
-            // This read's baseline, newer than one an earlier value left kept; that one only
-            // when this read failed.
+            // The baseline this write read before the lock, when it could be read. When it
+            // couldn't, the one an earlier value left to save has stays.
             if let Some(base) = base {
                 bases.insert(id.clone(), base);
             }
@@ -247,7 +247,7 @@ static OVERTAKEN: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 /// Settings the window reads again together when one of them is read again (its look:
 /// `RustGisApp::reload_prefs`, whose test holds it to this list): the theme's three
-/// ([`SAVED_TOGETHER`]) and the interface scale.
+/// ([`SAVED_TOGETHER`]) and the interface scale, which is read with the look but saved alone.
 pub const READ_AGAIN_TOGETHER: &[&[&str]] = &[&["theme", "dark", "dark_fallback", "ui_scale"]];
 
 /// Whether `key`, or one the window reads again together with it ([`READ_AGAIN_TOGETHER`]), waits
@@ -299,8 +299,8 @@ impl Overtaken {
 pub struct Unread {
     pub error: String,
     /// Whether it is another reason than the last call's, or the first since one that read: said
-    /// and logged then, not on every try. Apart from what failed saves say, whose text can be the
-    /// same.
+    /// and logged then, not on every try. A failed save isn't counted, even one with the same
+    /// error: that is said as a failed save.
     pub changed: bool,
 }
 
@@ -1321,8 +1321,16 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Settings saved together are read again together: the window takes a dropped group whole.
+    #[test]
+    fn settings_saved_together_are_read_again_together() {
+        for group in SAVED_TOGETHER {
+            assert!(READ_AGAIN_TOGETHER.iter().any(|again| group.iter().all(|key| again.contains(key))), "{group:?}");
+        }
+    }
+
     /// The keys [`read_overtaken_in`] gives, of a file that can be read.
-    fn take_overtaken_in(path: &Path) -> Vec<String> {
+    fn keys_read_in(path: &Path) -> Vec<String> {
         read_overtaken_in(path).unwrap().map(|o| o.keys).unwrap_or_default()
     }
 
@@ -1357,14 +1365,14 @@ mod tests {
         assert_eq!(read_overtaken_in(&path), Ok(None), "given once");
         overtaken("language");
         assert!(changed(), "said again after a read that worked");
-        take_overtaken_after(&path, "{}");
+        keys_read_after(&path, "{}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Writes `text` to the preferences at `path` and gives what was overtaken.
-    fn take_overtaken_after(path: &Path, text: &str) -> Vec<String> {
+    fn keys_read_after(path: &Path, text: &str) -> Vec<String> {
         std::fs::write(path, text).unwrap();
-        take_overtaken_in(path)
+        keys_read_in(path)
     }
 
     /// The window's order: the retry runs before the read. A choice kept while the file couldn't be
@@ -1390,7 +1398,7 @@ mod tests {
         assert!(said.is_empty() && left, "busy: {said:?}");
         std::fs::write(&path, r#"{"language":"es"}"#).unwrap();
         drop(lock);
-        assert_eq!(take_overtaken_in(&path), ["language"]);
+        assert_eq!(keys_read_in(&path), ["language"]);
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
         assert_eq!((said, left), (vec![Retried::Overtaken("language".into())], false));
         assert_eq!(read_at(&path).unwrap()["language"], "es", "theirs kept");
@@ -1446,7 +1454,7 @@ mod tests {
         let (said, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
         assert_eq!((said, left), (vec![Retried::Saved(None)], false));
         assert_eq!(read_at(&path).unwrap()["start_project"], "last");
-        assert_eq!(take_overtaken_in(&path), ["start_project"]);
+        assert_eq!(keys_read_in(&path), ["start_project"]);
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1468,13 +1476,13 @@ mod tests {
         assert_eq!(pending_in(&path, "language").as_deref(), Some("it"), "kept");
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, r#"{"language":"fr"}"#).unwrap();
-        assert_eq!(take_overtaken_in(&path), ["language"]);
+        assert_eq!(keys_read_in(&path), ["language"]);
         // The other copy saves Spanish before this one's retry.
         std::fs::write(&path, r#"{"language":"es"}"#).unwrap();
         let (said, _) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
         assert_eq!(said, [Retried::Overtaken("language".into())]);
         assert_eq!(read_at(&path).unwrap()["language"], "es", "theirs kept");
-        assert_eq!(take_overtaken_in(&path), ["language"], "and read again");
+        assert_eq!(keys_read_in(&path), ["language"], "and read again");
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1544,8 +1552,8 @@ mod tests {
         assert_eq!(theme(&path), Some(Value::from("blue")), "the other copy's later value stays");
         assert_eq!(read_at(&path).unwrap().get("size").and_then(Value::as_str), Some("2"), "a key it didn't save is written");
         assert_eq!(pending_in(&path, "theme"), None, "read as what is stored");
-        assert_eq!(take_overtaken_in(&path), ["theme"]);
-        assert!(take_overtaken_in(&path).is_empty());
+        assert_eq!(keys_read_in(&path), ["theme"]);
+        assert!(keys_read_in(&path).is_empty());
         // A change made here after the other copy's save is over that save: written.
         let held = lock(&path).unwrap();
         assert_eq!(write_in(&path, "theme", "dark").unwrap(), Updated::Busy);
@@ -1588,7 +1596,7 @@ mod tests {
         let (said, _) = retry(&path);
         assert_eq!(said, [Retried::Overtaken("dark".into())]);
         assert_eq!(read_at(&path).unwrap().get("dark"), Some(&Value::Bool(false)));
-        assert_eq!(take_overtaken_in(&path), ["dark"]);
+        assert_eq!(keys_read_in(&path), ["dark"]);
         // A setting saved whole from what the window holds (connections) isn't dropped: retried
         // as before, written over the other copy's.
         std::fs::write(&path, r#"{"connections":"ours then"}"#).unwrap();
@@ -1599,7 +1607,7 @@ mod tests {
         let (said, _) = retry(&path);
         assert_eq!(said, [Retried::Saved(None)]);
         assert_eq!(read_at(&path).unwrap().get("connections").and_then(Value::as_str), Some("ours"));
-        assert!(take_overtaken_in(&path).is_empty());
+        assert!(keys_read_in(&path).is_empty());
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1637,7 +1645,7 @@ mod tests {
         assert_eq!(get(&path, "dark").as_deref(), Some("false"), "not this copy's \"auto\" beside the other's theme");
         assert_eq!(get(&path, "dark_fallback"), None);
         assert_eq!(get(&path, "size").as_deref(), Some("2"), "a setting outside the group is written");
-        let mut reread = take_overtaken_in(&path);
+        let mut reread = keys_read_in(&path);
         reread.sort_unstable();
         assert_eq!(reread, ["dark", "dark_fallback", "theme"]);
         // Another copy saved only a setting outside the group: the three are written.
@@ -1653,7 +1661,7 @@ mod tests {
         assert_eq!(get(&path, "theme").as_deref(), Some(""));
         assert_eq!(get(&path, "dark").as_deref(), Some("auto"));
         assert_eq!(get(&path, "dark_fallback").as_deref(), Some("false"));
-        assert!(take_overtaken_in(&path).is_empty());
+        assert!(keys_read_in(&path).is_empty());
         forget_values(&path);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1703,7 +1711,7 @@ mod tests {
         assert_eq!(get(&path, "theme").as_deref(), Some("Light"), "not this copy's \"\" beside the other's dark look");
         assert_eq!(get(&path, "dark").as_deref(), Some("true"));
         assert_eq!(get(&path, "dark_fallback"), None);
-        let mut reread = take_overtaken_in(&path);
+        let mut reread = keys_read_in(&path);
         reread.sort_unstable();
         assert_eq!(reread, ["dark", "dark_fallback", "theme"]);
         forget_values(&path);

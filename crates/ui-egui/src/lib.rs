@@ -4965,8 +4965,9 @@ impl RustGisApp {
 
     /// [`Self::reload_prefs`] of the settings `overtaken`, all from the one read of the
     /// preferences it holds: a later read could fail, which looks like a setting never saved.
+    /// What a setup in use names still comes from it, as in any read of the preferences.
     pub(crate) fn reload_overtaken(&mut self, overtaken: OvertakenPrefs) {
-        let load_pref = self.services.load_pref.replace(overtaken.load);
+        let load_pref = self.services.load_pref.replace(self.setup.over(overtaken.load));
         self.reload_prefs(&overtaken.keys);
         self.services.load_pref = load_pref;
     }
