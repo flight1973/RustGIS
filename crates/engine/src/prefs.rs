@@ -1369,6 +1369,38 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Windows refuses to read the file while another program has it open for itself: the other
+    /// copy's setting waits, one chosen here meanwhile is kept, and both are there once it is let go.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_holds_keeps_settings_waiting() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("rustgis-preferences-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        forget_values(&path);
+        let text = r#"{"language":"fr","theme":"Dark"}"#;
+        std::fs::write(&path, text).unwrap();
+        for key in ["language", "theme"] {
+            OVERTAKEN.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), key.to_string()));
+        }
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(read_overtaken_in(&path).unwrap_err().changed);
+        assert!(!read_overtaken_in(&path).unwrap_err().changed, "said once");
+        assert!(write_in(&path, "language", "it").is_err());
+        let (_, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
+        assert!(left, "the choice is still left to save");
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "nothing written over it");
+        assert_eq!(retry_pending_in(Some(&path), std::time::Duration::ZERO), (vec![Retried::Saved(None)], false));
+        let read = read_overtaken_in(&path).unwrap().unwrap();
+        assert_eq!(read.keys, ["language", "theme"]);
+        assert_eq!((&read.stored["language"], &read.stored["theme"]), (&Value::from("it"), &Value::from("Dark")));
+        forget_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Writes `text` to the preferences at `path` and gives what was overtaken.
     fn keys_read_after(path: &Path, text: &str) -> Vec<String> {
         std::fs::write(path, text).unwrap();
