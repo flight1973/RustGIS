@@ -396,8 +396,8 @@ pub fn retry_prefs(app: &mut RustGisApp) -> Option<std::time::Duration> {
 }
 
 /// Loads connections before commands can run, importing legacy saved endpoints only once. When
-/// the preferences can't be read, which isn't the same as none saved, there are none yet and
-/// [`retry_connections`] loads them later.
+/// the preferences can't be read, which isn't the same as none saved, or another copy of the app is
+/// saving its own, there are none yet and [`retry_connections`] loads them later.
 pub fn load_connections(app: &mut RustGisApp) {
     use rustgis_engine::{connections::Connections, sources::Sources};
     let services = &app.services;
@@ -419,19 +419,25 @@ pub fn load_connections(app: &mut RustGisApp) {
             let (sources, s3) = old.unwrap_or_default();
             let imported = Connections::import(&Sources::from_json(&sources.unwrap_or_default()), &s3.unwrap_or_default());
             // Even an empty import is saved, so removing everything cannot re-import old entries.
-            if let Some(save) = &app.services.save_pref {
-                save(rustgis_engine::connections::PREF, &imported.to_json());
+            let (text, mut held) = (imported.to_json(), None);
+            if let Some(update) = &app.services.update_pref {
+                // Only while none are stored: another copy of the app may have saved some since.
+                let outcome = update(rustgis_engine::connections::PREF, &mut |stored| {
+                    held = stored.map(str::to_string);
+                    stored.is_none().then(|| text.clone())
+                });
+                if outcome == crate::PrefUpdate::Busy {
+                    return wait_for_connections(app);
+                }
+            } else if let Some(save) = &app.services.save_pref {
+                save(rustgis_engine::connections::PREF, &text);
             }
-            app.session.connections = imported;
+            match held {
+                Some(held) => app.session.load_connections(&held),
+                None => app.session.connections = imported,
+            }
         }
-        Err(_) => {
-            let state = &mut app.ui.sources;
-            state.connections_unread = true;
-            state.connections_retry.failed(web_time::Instant::now(), BUSY_RETRY.0, BUSY_RETRY.1);
-            app.session.connections =
-                Connections::not_read_yet(crate::tl!("the saved connections can't be read yet, and are being tried again"));
-            return;
-        }
+        Err(_) => return wait_for_connections(app),
     }
     if std::mem::take(&mut app.ui.sources.connections_unread) {
         app.ui.sources.connections_retry.done();
@@ -439,6 +445,16 @@ pub fn load_connections(app: &mut RustGisApp) {
         app.ui.sources.connections = None;
     }
     app.ui.connections_saved = app.session.connections.generation;
+}
+
+/// No connections yet, and none to be added or saved, until [`retry_connections`] loads them.
+fn wait_for_connections(app: &mut RustGisApp) {
+    let state = &mut app.ui.sources;
+    state.connections_unread = true;
+    state.connections_retry.failed(web_time::Instant::now(), BUSY_RETRY.0, BUSY_RETRY.1);
+    app.session.connections = rustgis_engine::connections::Connections::not_read_yet(crate::tl!(
+        "the saved connections can't be read yet, and are being tried again"
+    ));
 }
 
 /// Loads the connections that couldn't be read at the start, when they are due to be tried
@@ -1115,6 +1131,54 @@ mod tests {
             let now = file.borrow()[PREF].clone();
             assert!(now.contains("w.example") && now.contains("other.example"), "{now}");
         }
+    }
+
+    /// Older sources are imported only while no connections are stored: those another copy saves
+    /// as this one starts are kept and used.
+    #[test]
+    fn connections_another_copy_saves_as_this_one_starts_are_kept() {
+        use crate::PrefUpdate;
+        use rustgis_engine::connections::{Connections, PREF};
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        let mut theirs = Connections::default();
+        let c = Connection { kind: "wms".into(), name: "Theirs".into(), address: "https://w.example/wms".into(), ..Default::default() };
+        theirs.add(c, false).unwrap();
+        let theirs = theirs.to_json();
+        let (busy, file) = (Rc::new(Cell::new(true)), Rc::new(RefCell::new(None::<String>)));
+        let (held, lock, read) = (file.clone(), busy.clone(), file.clone());
+        let services = crate::Services {
+            load_pref: Some(Box::new(|_| None)),
+            // What it read is from before the other copy's save.
+            read_pref: Some(Box::new(|_| Ok(None))),
+            save_pref: Some(Box::new(move |key, value| {
+                if key == PREF {
+                    *held.borrow_mut() = Some(value.to_string());
+                }
+            })),
+            update_pref: Some(Box::new(move |key, value| {
+                if key != PREF || lock.get() {
+                    return PrefUpdate::Busy;
+                }
+                let next = value(read.borrow().as_deref());
+                match next {
+                    Some(next) => {
+                        *read.borrow_mut() = Some(next);
+                        PrefUpdate::Saved
+                    }
+                    None => PrefUpdate::Unchanged,
+                }
+            })),
+            ..Default::default()
+        };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        assert_eq!(*file.borrow(), None, "nothing left to save over theirs");
+        *file.borrow_mut() = Some(theirs.clone());
+        busy.set(false);
+        app.ui.sources.connections_retry.at = None;
+        assert!(retry_connections(&mut app).is_none());
+        assert_eq!(connections_snapshot(&mut app)[0].name, "Theirs");
+        assert_eq!(file.borrow().as_deref(), Some(theirs.as_str()), "kept");
     }
 
     /// Every setting the engine drops when another copy saved it is read again from the one read
